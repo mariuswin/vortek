@@ -153,6 +153,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     println!(
+        "   skewness max {:.2} mean {:.3}, >4: {}",
+        q.max_skewness, q.mean_skewness, q.n_skew_4
+    );
+    println!(
         "   non-ortho max {:.1} mean {:.1}, >70: {:?}\n   bad pyramids {}: {:?}",
         q.max_non_ortho_deg,
         q.mean_non_ortho_deg,

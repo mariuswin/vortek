@@ -332,6 +332,13 @@ pub struct Quality {
     pub bad_pyramid_faces: Vec<usize>,
     /// Faces with non-orthogonality above 70 degrees.
     pub severe_non_ortho_faces: Vec<usize>,
+    /// OpenFOAM skewness: distance from the face centre to where the line
+    /// between the cell centres crosses the face plane, over the face's
+    /// extent in that direction (at least 0.2 of the centre distance).
+    pub max_skewness: f64,
+    pub mean_skewness: f64,
+    /// Faces above checkMesh's limit of 4.
+    pub n_skew_4: usize,
 }
 
 pub fn quality(mesh: &PolyMesh, g: &Geometry) -> Quality {
@@ -361,5 +368,33 @@ pub fn quality(mesh: &PolyMesh, g: &Geometry) -> Quality {
         }
     }
     q.mean_non_ortho_deg = sum / ni.max(1) as f64;
+
+    let mut ssum = 0.0;
+    for f in 0..mesh.faces.len() {
+        let Some(n) = crate::geom::normalize(g.face_areas[f]) else { continue };
+        let fc = g.face_centres[f];
+        let co = g.cell_centres[mesh.owner[f] as usize];
+        // OpenFOAM faceSkewness / boundaryFaceSkewness.
+        let a = g.face_areas[f];
+        let cpf = sub(fc, co);
+        let d = if f < ni {
+            sub(g.cell_centres[mesh.neighbour[f] as usize], co)
+        } else {
+            scale(n, dot(n, cpf))
+        };
+        let sv = sub(cpf, scale(d, dot(a, cpf) / (dot(a, d) + 1e-300)));
+        let sv_hat = scale(sv, 1.0 / (norm(sv) + 1e-300));
+        let mut fd = 0.2 * norm(d) + 1e-300;
+        for &p in &mesh.faces[f] {
+            fd = fd.max(dot(sv_hat, sub(mesh.points[p as usize], fc)).abs());
+        }
+        let skew = norm(sv) / fd;
+        ssum += skew;
+        q.max_skewness = q.max_skewness.max(skew);
+        if skew > 4.0 {
+            q.n_skew_4 += 1;
+        }
+    }
+    q.mean_skewness = ssum / mesh.faces.len().max(1) as f64;
     q
 }
