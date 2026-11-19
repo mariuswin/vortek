@@ -1,29 +1,31 @@
 # Reference geometries
 
-Copied from the OpenFOAM v2606 tutorial resources
-(`share/openfoam/tutorials/resources/geometry/`). They are gzipped STL,
-some of them ascii, some binary; the reader has to deal with both.
+These are the shapes the tests and examples run on. All of them are gzipped
+STL files, some ascii and some binary, because real input comes in both
+flavours and the reader has to cope with each.
 
-Closed: sphere, cone, blob, simpleCar. Open: cyclone (54 open edges at the
-in/outlet stubs, an internal-flow part), wigley (392, the hull ends at the
-waterline and needs a symmetry plane to close it), aerofoil (512 of 1024
-edges: an extruded 2D section without end caps). The domain box does not
-close an open surface for the flood fill; the fill reports a leak instead.
+Most of them come from the OpenFOAM v2606 tutorial resources
+(`tutorials/resources/geometry/`). They are real files with real
+imperfections, which is exactly what makes them useful.
 
-| file | source | faces | bbox (x, y, z) | why it is here |
-|---|---|---|---|---|
-| `sphere.stl.gz` | `simpleShapes/sphere.stl.gz` | 720 | [0.10 1.10], [-0.20 0.80], [-0.50 0.50] | smooth, no features, curved refinement criteria |
-| `cone.stl.gz` | `simpleShapes/cone.stl.gz` | 118 | [-0.5 0.5]^3 | one sharp circular edge and a tip: feature extraction |
-| `aerofoil.stl.gz` | `airfoilWithLayers/aerofoil.stl.gz` | 512 | [0 1], [-1 0], [-0.06 0.06] | closed teardrop, thin trailing edge, layer collision |
-| `cyclone.stl.gz` | `cyclone.stl.gz` | 670 | [-0.5 0.55], [-0.5 0.5], [-1.0 1.1] | open in/outlet stubs, rotational, concave regions |
-| `blob.stl.gz` | `blob.stl.gz` | 3072 | [-1.24 0.58], [-1.06 0.75], [-1.35 0.49] | genuinely non-convex, random-ish curvature |
-| `simpleCar.stl.gz` | `simpleCar.stl.gz` | 3154 | [-1.45 0.5], [-1.5 1.5], [0 2.5] | many flat patches meeting at hard edges: templates |
-| `wigley.stl.gz` | `wigley.stl.gz` | 12896 | [-0.5 0.5], [-0.05 0.05], [-0.062 0.04] | thin, curved, ships' usual layer trouble |
+## Closed surfaces (meshed end to end today)
 
-The planned "unit box" and "L-bracket" cases are not here on purpose: we
-generate those in code, they are more useful as a test we control than as an
-imported file.
+| file | faces | what it is good for |
+|---|---|---|
+| `sphere.stl.gz` | 720 | Smooth and featureless. The baseline: if this one looks wrong, everything does. |
+| `cone.stl.gz` | 118 | One sharp circular edge and a sharp tip. Tests feature handling and the layers at a spike. |
+| `blob.stl.gz` | 3072 | Properly non-convex with uneven curvature. |
+| `simpleCar.stl.gz` | 3154 | Two boxy parts with many flat faces and hard edges. One of them is wound inside out in the original file, which the healing step fixes. |
 
-`tests/reference/expected/` (not written yet) will hold the mesh quality
-metrics we get from cfMesh/snappy/engrid for these, so "good enough" is a
-comparison and not a feeling.
+## Open surfaces (need features we do not have yet)
+
+| file | faces | what is missing |
+|---|---|---|
+| `onera_m6_lower.stl.gz`, `onera_m6_upper.stl.gz` | 4608 + 4608 | The ONERA M6 half wing, lower and upper surface as two files. Together they are closed except at the root (z = 0), where the wing sits on the symmetry plane. Needs symmetry-plane support. |
+| `wigley.stl.gz` | 12896 | Ship hull that ends at the waterline. Also needs a symmetry plane. |
+| `cyclone.stl.gz` | 670 | Inlet and outlet stubs are open; this is an internal-flow part. |
+| `aerofoil.stl.gz` | 512 | An extruded 2D section without end caps. |
+
+The mesher refuses open surfaces on purpose: the flood fill that decides
+what is fluid would leak through the holes, and it says so instead of
+producing a mesh that is silently wrong.

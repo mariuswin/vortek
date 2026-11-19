@@ -1,4 +1,17 @@
-/target
-/tests/reference/out/
-*.stl.bak
-.flake8
+# Build output
+/target/
+
+# Meshes, pictures and TetGen files written by the examples
+/tests/output/
+
+# Downloaded archives (geometry goes into tests/reference/geometries, gzipped)
+*.tar.xz
+*.tar.gz
+*.zip
+
+# Editors and OS
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store

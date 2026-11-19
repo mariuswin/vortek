@@ -1,4 +1,4 @@
-//! Topology and geometry checks on a `PolyMesh` (milestone M2.5).
+//! Topology and geometry checks on a `PolyMesh`.
 //!
 //! Meant to run after every stage in tests, so it reports instead of
 //! panicking. The checks are the ones OpenFOAM's checkMesh would fail on,

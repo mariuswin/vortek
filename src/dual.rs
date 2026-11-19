@@ -1,12 +1,11 @@
-//! Dual conversion and assembly into one poly-hexcore mesh (milestone M6).
+//! Dual conversion and assembly into one poly-hexcore mesh.
 //!
 //! Three kinds of cells, one polyMesh:
 //!
-//! - **Core**: the hexes, unchanged. Their faces towards the gap are
-//!   replaced by dual pieces, so one core face is shared with several
-//!   transition cells (decision A, 2026-11-19). Edge midpoints this puts on
-//!   core edges are inserted into neighbouring core faces, like hanging
-//!   nodes.
+//! - **Core**: the hexes, unchanged in shape. Their faces towards the gap
+//!   are replaced by dual pieces, so one hex face can border several
+//!   transition cells. Edge midpoints this puts on core edges are inserted
+//!   into the neighbouring core faces, the same way hanging nodes are.
 //! - **Layers**: poly-prism columns. The cross-section of the column of wall
 //!   vertex `v` is its median-dual polygon (centroids of the triangles
 //!   around `v`, midpoints of its edges), lifted level by level.
@@ -30,7 +29,7 @@
 //! normal points most towards the tet.
 //!
 //! Sharp wall edges: a wall vertex on two or more of them gets its column
-//! cross-section split into sectors through the vertex itself (M7), so the
+//! cross-section split into sectors through the vertex itself, so the
 //! wall keeps its edges and corners exactly.
 
 use crate::geom::{add, cross, dot, normalize, scale, sub};
@@ -41,7 +40,7 @@ use std::collections::HashMap;
 
 const NONE: u32 = u32::MAX;
 const SECTOR_ANGLE_DEG: f64 = 45.0;
-/// Wall edges sharper than this are kept in the poly-prism columns (M7).
+/// Wall edges sharper than this are kept in the poly-prism columns.
 const WALL_FEATURE_ANGLE_DEG: f64 = 45.0;
 
 pub const PATCH_OUT_DOMAIN: usize = 0;
@@ -379,7 +378,7 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill) -> (PolyMesh, 
 
     // ---- sectors and cells
     let n_core = core.n_cells as u32;
-    // Wall fans and sharp wall edges (M7). A wall vertex on two or more
+    // Wall fans and sharp wall edges. A wall vertex on two or more
     // sharp edges gets one column per sector between them: its cross
     // section runs through the vertex, so the wall keeps its edges, and
     // each column stays a straight slab (a single column folded round the

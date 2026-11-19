@@ -1,4 +1,4 @@
-//! Tet fill of the gap between layer top and hex core (milestone M5).
+//! Tet fill of the gap between layer top and hex core.
 //!
 //! Temporary: runs the external TetGen (AGPL, so never linked, see
 //! docs/DESIGN.md "Licence") to prove the pipeline before we write our own
@@ -127,7 +127,7 @@ pub fn write_poly(path: &Path, b: &GapBoundary) -> std::io::Result<()> {
 pub enum FillError {
     Io(std::io::Error),
     /// TetGen could not be started; it is looked up as `$TETGEN` or
-    /// `tetgen` on the PATH (`nix-shell -p tetgen`).
+    /// `tetgen` on the PATH.
     NoTetgen(std::io::Error),
     TetgenFailed(String),
     Parse(String),

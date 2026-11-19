@@ -2,15 +2,19 @@
 name = "hexcoremesher"
 version = "0.1.0"
 edition = "2021"
-description = "Hexahedral-dominant volume mesher with polyhedral transition and prism boundary layers"
+authors = ["Marius Winkler"]
+description = "Poly-hexcore volume mesher for CFD: octree hex core, poly-prism boundary layers and a polyhedral transition, written as an OpenFOAM polyMesh"
 license = "MIT OR Apache-2.0"
+readme = "README.md"
+keywords = ["mesh", "cfd", "openfoam", "hexahedral", "polyhedral"]
+categories = ["science", "mathematics"]
+exclude = ["tests/output/*"]
 
 [dependencies]
-# Only used by the reference-geometry loader: the tutorial STLs are gzipped.
+# STL files are often gzipped, and the PNG writer needs deflate.
 flate2 = "1"
 
 [profile.release]
-# Mesh building is a lot of small vector math in tight loops; keep debug
-# symbols in release builds so a crash in a deeply nested refinement pass is
-# readable.
+# Keep line information in release builds: a panic deep inside a
+# refinement pass is much easier to read with it.
 debug = 1

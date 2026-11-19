@@ -1,4 +1,4 @@
-//! Quality pass (milestone M9): move free points to lower the worst
+//! Quality pass: move free points to lower the worst
 //! non-orthogonality and skewness, and to repair face pyramids.
 //!
 //! Solver stability is the goal (docs/DESIGN.md "Quality goals"), so the

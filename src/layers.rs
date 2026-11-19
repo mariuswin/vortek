@@ -1,5 +1,4 @@
-//! Prism layers grown from the wall triangles (milestone M4, no collision
-//! handling yet).
+//! Prism layers grown from the wall triangles.
 //!
 //! Robustness first; when in doubt this follows engrid and SALOME's viscous
 //! layers. Per wall vertex:
@@ -18,7 +17,7 @@
 //!    such dot product keeps the layer at least `H` thick everywhere, capped
 //!    at `MAX_STRETCH` so sharp edges do not shoot out.
 //!
-//! 4. **Local compression** (M8, SALOME-style: thinner, not fewer layers):
+//! 4. **Local compression** (as in SALOME: thinner, not fewer layers):
 //!    a thickness factor per vertex, limited where a ray along the normal
 //!    meets the wall again (the stack may fill `PROXIMITY_FILL` of that
 //!    distance), changing by at most `MAX_SIGMA_STEP` between neighbours,
@@ -279,7 +278,7 @@ pub fn grow(wall: &TriSurface, spec: &LayerSpec) -> (Layers, LayerReport) {
     let n_layers = spec.layers as usize;
     let full = heights[n_layers];
 
-    // 4. Local compression (M8). Thickness factor per vertex, limited by
+    // 4. Local compression. Thickness factor per vertex, limited by
     //    proximity to the wall ahead, kept gradual, and lowered until every
     //    prism is valid.
     let bvh = crate::bvh::TriangleBvh::build(wall);

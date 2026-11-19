@@ -226,9 +226,41 @@ pub fn read_stl_gz_file(path: impl AsRef<std::path::Path>) -> Result<(TriSurface
     read_stl(&bytes)
 }
 
+/// Read an STL from disk: ascii or binary, plain or gzipped (recognised
+/// by the gzip magic bytes, not the file name).
+pub fn read_stl_file(path: impl AsRef<std::path::Path>) -> Result<(TriSurface, LoadStats), StlError> {
+    let bytes = std::fs::read(path)?;
+    if bytes.starts_with(&[0x1f, 0x8b]) {
+        use std::io::Read;
+        let mut out = Vec::new();
+        flate2::read::GzDecoder::new(&bytes[..]).read_to_end(&mut out)?;
+        read_stl(&out)
+    } else {
+        read_stl(&bytes)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_and_gzipped_files_read_the_same() {
+        use std::io::Write;
+        let tri = [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let raw = binary_stl(&[tri]);
+        let dir = std::env::temp_dir().join(format!("hcm-stl-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.stl"), &raw).unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(&raw).unwrap();
+        std::fs::write(dir.join("a.stl.gz"), gz.finish().unwrap()).unwrap();
+        let (p, _) = read_stl_file(dir.join("a.stl")).unwrap();
+        let (g, _) = read_stl_file(dir.join("a.stl.gz")).unwrap();
+        assert_eq!(p.points, g.points);
+        assert_eq!(p.num_tris(), 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
 
     fn binary_stl(tris: &[[[f32; 3]; 3]]) -> Vec<u8> {
         let mut out = vec![0u8; 80];

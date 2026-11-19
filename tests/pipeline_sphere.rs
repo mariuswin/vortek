@@ -1,7 +1,7 @@
 //! End to end on a coarse sphere: remesh, layers, core, TetGen fill, dual,
 //! one mesh. Needs TetGen (`$TETGEN` or on the PATH); skipped otherwise.
 //!
-//!     nix-shell -p cargo rustc tetgen --run 'cargo test --release --test pipeline_sphere'
+//!     cargo test --release --test pipeline_sphere
 
 use hexcoremesher::bvh::TriangleBvh;
 use hexcoremesher::classify;
@@ -17,7 +17,7 @@ fn tetgen_available() -> bool {
 #[test]
 fn coarse_sphere_end_to_end() {
     if !tetgen_available() {
-        eprintln!("tetgen not found, skipping (nix-shell -p tetgen)");
+        eprintln!("tetgen not found, skipping (install TetGen or set TETGEN)");
         return;
     }
     let geo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/reference/geometries/sphere.stl.gz");

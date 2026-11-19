@@ -1,57 +1,210 @@
 # hexcoremesher
 
-A hexahedral-dominant volume mesher. Octree hex core, poly-prism boundary
-layers, and a polyhedral transition built as the dual of a tet fill of the
-gap; OpenFOAM polyMesh output. Target look is Ansys Fluent poly-hexcore
-(mosaic). We never snap hex vertices to the surface.
+A volume mesher for CFD, written in Rust, that builds *poly-hexcore* meshes:
+plain hexahedra in the far field, layers of polygonal prisms on the walls,
+and a thin band of polyhedra that joins the two. The result is written as an
+OpenFOAM `polyMesh` and is meant to pass `checkMesh` without complaints.
 
-Status: early. Currently in the repo: the design notes, geometry helpers,
-an STL reader, surface healing and isotropic remeshing, a linear octree
-with 2:1 balancing, flood fill and gap carving, and the hex core written
-as a checked OpenFOAM polyMesh, prism layers, and a tet fill of the gap
-through an external TetGen (temporary). The dual conversion that turns it
-into one poly-hexcore mesh is next.
+<!-- screenshot: a cut through the finished sphere mesh, layers + polyhedra + hexes -->
 
-The pipeline example needs TetGen on the PATH:
+It is young. It meshes closed surfaces in external flow, end to end, in
+well under half a minute for the reference geometries. A lot is still
+missing (see [Limitations](#limitations)), but what is there is tested and
+measured.
+
+## What it does
+
+Starting from an STL file, the mesher
+
+1. heals the surface and remeshes it into evenly sized triangles, keeping
+   sharp edges and corners;
+2. grows prism layers from the wall, thinning them where they would not fit;
+3. builds an octree of hexahedra around the body and carves out a gap next
+   to the wall;
+4. fills that gap with tetrahedra;
+5. turns the tets and prisms into polyhedra (their *dual*), so the wall is
+   covered in polygons and nothing but polyhedra sits between layers and
+   hexes;
+6. moves the free points of those polyhedra to bring non-orthogonality and
+   skewness down;
+7. writes everything as one OpenFOAM mesh.
+
+You set one number, the height of the first layer. The size of the hexes
+next to the layers, the wall triangle size, how far the core keeps away from
+the wall and so on are all derived from it, and printed so you can see what
+was chosen.
+
+[docs/DESIGN.md](docs/DESIGN.md) explains how each step works and why, and
+lists what was tried and dropped along the way.
+
+## Getting started
+
+You need:
+
+- a recent stable Rust toolchain (`cargo`),
+- [TetGen](https://wias-berlin.de/software/tetgen/) 1.6 on your `PATH`,
+  or the `TETGEN` environment variable pointing at the binary. Most Linux
+  distributions package it as `tetgen`.
+- optionally OpenFOAM (for `checkMesh`) and ParaView to look at the result.
+
+Build and run the tests:
 
 ```
-nix-shell -p cargo rustc tetgen --run 'cargo run --release --example pipeline -- sphere'
+cargo test --release
 ```
+
+The end-to-end test meshes a coarse sphere through TetGen. If TetGen is not
+found it says so and skips itself; everything else runs without it.
+
+## A short tutorial
+
+### Mesh the sphere
+
+```
+cargo run --release --example mesh -- sphere
+```
+
+`sphere` is one of the reference geometries in `tests/reference/geometries`.
+The output tells you what it derived and how each step went:
+
+```
+sphere: 720 triangles, first layer 4.000e-3
+layer stack   2.9766e-2 (top layer 8.2944e-3)
+wall cell     1.5625e-2 (level 8)
+coarse cell   2.5000e-1 (level 4)
+keep-out      4.5391e-2, 2 buffer layers
+surface edge  1.5625e-2
+
+      wall    2.05s  27786 triangles, 99% of edges within 20% of target
+    layers  344.74ms  138930 prisms, 0 invalid, 0 vertices compressed
+  hex core    1.66s  75682 hexes
+  gap fill    1.50s  125469 tets
+ polyhedra    2.07s  198844 cells (75682 hex, 69475 layer, 53687 transition)
+   quality    6.49s  3863 points moved, 1 cell pairs merged
+
+points 1002456  faces 881239 (internal 865808)  cells 198843
+...
+mesh OK
+non-orthogonality max 50.0 mean 11.6 deg, skewness max 2.37, failed face pyramids 0
+
+done in 16.0s, written to .../tests/output/sphere
+```
+
+The first block is what was derived from the first layer height: the
+height of the whole stack, the size of the hexes next to the layers, the
+coarsest hexes, how far the core stays away from the wall, and the target
+edge length on the wall. The last lines are the checks; `mesh OK` is our
+own validity check, the line after it the numbers `checkMesh` will report.
+
+(The exact numbers depend on the TetGen version.)
+
+Everything ends up in `tests/output/sphere/`:
+
+| file | what it is |
+|---|---|
+| `mesh/` | the OpenFOAM case |
+| `wall.png` | the remeshed wall |
+| `parts_y.png`, `parts_z.png` | cuts through the pieces before they are joined: hexes in blue, prism layers in red, the gap's tets in green |
+| `mesh_y.png`, `mesh_z.png` | the same cuts through the finished mesh |
+
+<!-- screenshot: parts_z.png next to mesh_z.png, zoomed in on the wall -->
+
+### Look at it
+
+Open `tests/output/sphere/mesh/case.foam` in ParaView. Show the `wall`
+patch to see the polygonal wall, and use a *Clip* with *Crinkle clip*
+switched on to see whole cells: the layer columns, the polyhedra and the
+hexes behind them.
+
+<!-- screenshot: ParaView, crinkle clip through the sphere mesh -->
+
+If you have OpenFOAM, check it:
+
+```
+cd tests/output/sphere/mesh
+checkMesh
+```
+
+It should end with `Mesh OK.`
+
+### Your own geometry
+
+Give it a path instead of a name, and optionally the first layer height
+(otherwise it uses 1/250 of the body size):
+
+```
+cargo run --release --example mesh -- path/to/body.stl 0.001
+```
+
+The surface has to be closed. The body is placed in the middle of a cube
+four times its size, and the flow is outside it. If the surface has a hole,
+the flood fill finds its way inside and the mesher stops with a message
+about a leak rather than producing something wrong.
+
+To see just what the remesher does with a surface:
+
+```
+cargo run --release --example remesh_surface -- path/to/body.stl
+```
+
+<!-- screenshot: remeshed simpleCar, sharp edges kept -->
+
+## How good are the meshes?
+
+On the closed reference geometries, with default settings:
+
+| geometry | cells | max non-orthogonality | max skewness | `checkMesh` |
+|---|---|---|---|---|
+| sphere | 199k | 50° | 2.4 | OK |
+| blob | 223k | 50° | 2.3 | OK |
+| simpleCar | 150k | 61° | 2.6 | OK |
+| cone | 166k | 64° | 5.4 | five skewed faces at the tip |
+
+The mean non-orthogonality is around 11–12° in all of them. Note that a
+2:1 step between hexes always has about 25°, as it does in snappyHexMesh.
+
+## Limitations
+
+- Closed surfaces and external flow only. No symmetry planes yet, so the
+  ONERA M6 wing in the reference set cannot be meshed yet.
+- The gap is filled by TetGen, called as an external program. TetGen is
+  AGPL licensed, so it is never linked into this crate; replacing it with
+  our own tet mesher is planned.
+- Layers get thinner where they do not fit, but never fewer.
+- The wall is remeshed with a single edge length; there is no
+  curvature-based sizing yet.
+- The domain is a cube around the body, and everything runs on one core.
 
 ## Layout
 
-- `docs/DESIGN.md` — the plan, decisions and milestones
-- `src/lib.rs` — crate root, bounding boxes
-- `src/geom.rs` — vector/triangle helpers, ray–triangle tests
-- `src/stl.rs` — STL reader (ascii + binary), degenerate facets dropped
-- `src/bvh.rs` — triangle BVH: closest point, ray counts, box queries
-- `src/inside.rs` — ray-vote inside/outside oracle (cross-check only)
-- `src/octree.rs` — linear octree, anchor+level Morton keys
-- `src/orthotree.rs` — face neighbours, 2:1 balance
-- `src/settings.rs` — user settings and the derived size chain
-- `src/heal.rs` — consistent outward orientation
-- `src/remesh.rs` — isotropic surface remesh, sharp edges kept
-- `src/classify.rs` — refinement, flood fill, gap carving, solid coarsening
-- `src/polymesh.rs`, `src/check.rs`, `src/foam.rs` — core mesh, validator,
-  OpenFOAM writer
-- `src/debug.rs` — VTK, PNG slices and surface renders for eyeballing
-- `src/layers.rs`, `src/tetfill.rs` — prism layers, gap tet fill (TetGen)
-- `examples/` — `pipeline` (whole chain so far), `remesh_surface`
-- `tests/reference/geometries/` — tutorial STLs used as test data
+| path | contents |
+|---|---|
+| `src/stl.rs`, `src/heal.rs` | STL reader, surface healing |
+| `src/remesh.rs` | isotropic surface remesher |
+| `src/layers.rs` | prism layer growth and compression |
+| `src/octree.rs`, `src/orthotree.rs` | linear octree, neighbours, 2:1 balance |
+| `src/classify.rs` | refinement, flood fill, carving the gap |
+| `src/settings.rs` | the user settings and everything derived from them |
+| `src/polymesh.rs` | the hex core as a polyMesh, and the mesh builder |
+| `src/tetfill.rs` | tet fill of the gap through TetGen |
+| `src/dual.rs` | polyhedra from tets and prisms, assembly into one mesh |
+| `src/optimize.rs` | quality optimisation |
+| `src/check.rs` | validity and quality checks, OpenFOAM style |
+| `src/foam.rs` | OpenFOAM writer |
+| `src/debug.rs` | PNG cuts and renders, VTK output |
+| `src/bvh.rs`, `src/geom.rs`, `src/inside.rs` | geometry helpers |
+| `examples/` | `mesh` (the whole pipeline) and `remesh_surface` |
+| `tests/` | integration tests and the reference geometries |
+| `docs/DESIGN.md` | how it works and why |
 
-## Build
+## Licence
 
-```
-cargo test
-cargo run --release -- <args>
-```
+Dual licensed under either of
 
-Needs a Rust toolchain. On NixOS none is installed system wide, so the
-usual wrapper is
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
 
-```
-nix-shell -p cargo rustc --run 'cargo test'
-nix-shell -p cargo rustc --run 'cargo build --release'
-```
+at your option.
 
-Do not run plain `cargo` outside the shell, it will not be found.
+The reference geometries mostly come from the OpenFOAM tutorials; see
+[tests/reference/geometries/README.md](tests/reference/geometries/README.md).

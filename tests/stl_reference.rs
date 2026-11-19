@@ -26,7 +26,7 @@ fn every_reference_geometry_loads() {
             continue;
         }
         let name = path.file_name().unwrap().to_string_lossy().to_string();
-        let (surface, _stats) = stl::read_stl_gz_file(&path)
+        let (surface, _stats) = stl::read_stl_file(&path)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
 
         assert!(surface.num_tris() > 0, "{name}: no triangles survived loading");
