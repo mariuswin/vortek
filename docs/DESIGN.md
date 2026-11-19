@@ -219,9 +219,16 @@ Closed surfaces only for now; symmetry planes and open geometry after M6.
   Result: all four closed geometries valid; checkMesh fails only on a few
   dozen faces of ~0.9M (sphere 29 bad pyramids, 6 faces > 90 deg
   non-orthogonal; car 8 and 3), all small faces between sector cells.
-- Next options: get those last faces to zero (bisector constraint facets
-  in the tet fill, or clipping wrap cells by the bisector plane), M7
-  sharp wall edges in the dual, M8 layer termination.
+- Quality report now includes OpenFOAM skewness (matches checkMesh).
+- M7 sharp wall edges: wall vertices on >= 2 sharp edges (> 45 deg) get one
+  poly-prism column per sector; cross-sections run through the vertex, side
+  faces across the edge split per side, separator faces up along the edge.
+  One folded column per vertex was tried first: wall exact, but the folded
+  thin cells are L-shaped (1.7k bad pyramids on the car). Car: 681 split
+  wall vertices, wall points exactly on the wall, 8 bad faces as before.
+- Next: M8 local layer termination (cone apex), then the M9 quality pass
+  (move dual points to cut the worst non-orthogonality/skewness, which
+  also targets the last bad faces).
 
 ## Milestones
 
@@ -236,7 +243,7 @@ Closed surfaces only for now; symmetry planes and open geometry after M6.
 - M6  dual conversion + polyMesh writer: first end-to-end poly-hexcore (done,
       a few dozen bad faces left)
       sphere
-- M7  feature edges/corners in the dual, curvature-adaptive remesh
+- M7  feature edges/corners in the dual (done), curvature-adaptive remesh
 - M8  collision handling and local layer termination
 - M9  own tet mesher, smoothing, quality optimisation, ONERA M6 wing
 - M10 parallel pass

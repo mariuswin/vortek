@@ -29,8 +29,9 @@
 //! of their boundary triangle if they have one, else to the sector whose
 //! normal points most towards the tet.
 //!
-//! Sharp wall edges come out chamfered for now (the wall polygons skip the
-//! wall vertices); keeping them is milestone M7.
+//! Sharp wall edges: a wall vertex on two or more of them gets its column
+//! cross-section split into sectors through the vertex itself (M7), so the
+//! wall keeps its edges and corners exactly.
 
 use crate::geom::{add, cross, dot, normalize, scale, sub};
 use crate::layers::Layers;
@@ -40,6 +41,8 @@ use std::collections::HashMap;
 
 const NONE: u32 = u32::MAX;
 const SECTOR_ANGLE_DEG: f64 = 45.0;
+/// Wall edges sharper than this are kept in the poly-prism columns (M7).
+const WALL_FEATURE_ANGLE_DEG: f64 = 45.0;
 
 pub const PATCH_OUT_DOMAIN: usize = 0;
 pub const PATCH_OUT_WALL: usize = 1;
@@ -176,6 +179,8 @@ pub struct DualReport {
     pub core_midpoints_inserted: usize,
     /// Quad groups that were not simple fans and went out quad by quad.
     pub fan_fallbacks: usize,
+    /// Wall vertices whose column cross-section is split at sharp edges.
+    pub wall_sector_vertices: usize,
 }
 
 /// A corner-region quad `[a, m(a,x), c(F), m(a,y)]` waiting to be merged:
@@ -369,8 +374,82 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill) -> (PolyMesh, 
 
     // ---- sectors and cells
     let n_core = core.n_cells as u32;
-    let n_layer = nl * nv;
-    let layer_cell = |k: u32, v: u32| n_core + k * nv + v;
+    // Wall fans and sharp wall edges (M7). A wall vertex on two or more
+    // sharp edges gets one column per sector between them: its cross
+    // section runs through the vertex, so the wall keeps its edges, and
+    // each column stays a straight slab (a single column folded round the
+    // edge would be L-shaped, centroid outside its own faces).
+    let mut around: Vec<Vec<(u32, u32, u32)>> = vec![Vec::new(); nv as usize];
+    for (t, tri) in wall.tris.iter().enumerate() {
+        for i in 0..3 {
+            around[tri[i] as usize].push((tri[(i + 1) % 3], tri[(i + 2) % 3], t as u32));
+        }
+    }
+    let mut edge_tris: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
+    for (t, tri) in wall.tris.iter().enumerate() {
+        for i in 0..3 {
+            edge_tris.entry(sorted2(tri[i], tri[(i + 1) % 3])).or_default().push(t as u32);
+        }
+    }
+    let cos_feat = WALL_FEATURE_ANGLE_DEG.to_radians().cos();
+    let wall_feature: std::collections::HashSet<(u32, u32)> = edge_tris
+        .iter()
+        .filter(|(_, ts)| {
+            ts.len() == 2
+                && dot(
+                    wall.normal(ts[0] as usize).unwrap_or([0.0; 3]),
+                    wall.normal(ts[1] as usize).unwrap_or([0.0; 3]),
+                ) < cos_feat
+        })
+        .map(|(&e, _)| e)
+        .collect();
+    let mut col_order: Vec<Vec<usize>> = Vec::with_capacity(nv as usize);
+    let mut col_sectors: Vec<Vec<Vec<usize>>> = Vec::with_capacity(nv as usize);
+    let mut wall_sector: HashMap<(u32, u32), u32> = HashMap::new();
+    for v in 0..nv {
+        let tris = &around[v as usize];
+        let pairs: Vec<(u32, u32)> = tris.iter().map(|t| (t.0, t.1)).collect();
+        let mut order = match fans(&pairs).as_deref() {
+            Some([(order, true)]) => order.clone(),
+            _ => panic!("wall vertex {v} is not surrounded by one closed fan"),
+        };
+        let is_feat = |i: usize| wall_feature.contains(&sorted2(v, tris[i].0));
+        let n_feat = order.iter().filter(|&&i| is_feat(i)).count();
+        let sectors: Vec<Vec<usize>> = if n_feat >= 2 {
+            let s0 = order.iter().position(|&i| is_feat(i)).unwrap();
+            order.rotate_left(s0);
+            let mut out: Vec<Vec<usize>> = Vec::new();
+            for &i in &order {
+                if is_feat(i) {
+                    out.push(Vec::new());
+                }
+                out.last_mut().unwrap().push(i);
+            }
+            out
+        } else {
+            vec![order.clone()]
+        };
+        for (si, sec) in sectors.iter().enumerate() {
+            for &i in sec {
+                wall_sector.insert((v, tris[i].2), si as u32);
+            }
+        }
+        rep.wall_sector_vertices += (sectors.len() > 1) as usize;
+        col_order.push(order);
+        col_sectors.push(sectors);
+    }
+    let mut col_base = Vec::with_capacity(nv as usize);
+    let mut n_col = 0u32;
+    for secs in &col_sectors {
+        col_base.push(n_col);
+        n_col += secs.len() as u32;
+    }
+    let n_layer = nl * n_col;
+    let layer_cell = |k: u32, v: u32, s: u32| n_core + k * n_col + col_base[v as usize] + s;
+    let layer_centroid_pos = |k: u32, t: u32| {
+        let tri = wall.tris[t as usize];
+        centroid(&[lpos(k, tri[0]), lpos(k, tri[1]), lpos(k, tri[2])])
+    };
     let mut node_bfaces: Vec<Vec<u32>> = vec![Vec::new(); fill.points.len()];
     let mut bkeys: Vec<u32> = bfaces.keys().copied().collect();
     bkeys.sort_unstable();
@@ -701,43 +780,55 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill) -> (PolyMesh, 
 
     // ---- layer columns (their tops come with the boundary quads below)
     b.tag(1);
-    let mut around: Vec<Vec<(u32, u32, u32)>> = vec![Vec::new(); nv as usize];
-    for (t, tri) in wall.tris.iter().enumerate() {
-        for i in 0..3 {
-            around[tri[i] as usize].push((tri[(i + 1) % 3], tri[(i + 2) % 3], t as u32));
-        }
-    }
     for v in 0..nv {
         let tris = &around[v as usize];
-        let pairs: Vec<(u32, u32)> = tris.iter().map(|t| (t.0, t.1)).collect();
-        let order = match fans(&pairs).as_deref() {
-            Some([(order, true)]) => order.clone(),
-            _ => panic!("wall vertex {v} is not surrounded by one closed fan"),
-        };
+        let order = &col_order[v as usize];
+        let sectors = &col_sectors[v as usize];
         let n = layers.normals[v as usize];
         for k in 0..nl {
-            let mut poly = Vec::with_capacity(2 * order.len());
-            for &i in &order {
-                let (x, _, t) = tris[i];
-                poly.push(layer_m(&mut pts, k, v, x));
-                poly.push(layer_c(&mut pts, k, t));
+            if sectors.len() == 1 {
+                let mut poly = Vec::with_capacity(2 * order.len());
+                for &i in order {
+                    let (x, _, t) = tris[i];
+                    poly.push(layer_m(&mut pts, k, v, x));
+                    poly.push(layer_c(&mut pts, k, t));
+                }
+                let poly = orient(&pts.pos, poly, n);
+                if k == 0 {
+                    let mut down = poly;
+                    down.reverse();
+                    b.boundary(down, layer_cell(0, v, 0), PATCH_OUT_WALL);
+                } else {
+                    b.internal(poly, layer_cell(k - 1, v, 0), layer_cell(k, v, 0));
+                }
+                continue;
             }
-            let poly = orient(&pts.pos, poly, n);
-            if k == 0 {
-                let mut down = poly;
-                down.reverse();
-                b.boundary(down, layer_cell(0, v), PATCH_OUT_WALL);
-            } else {
-                b.internal(poly, layer_cell(k - 1, v), layer_cell(k, v));
+            for (si, sec) in sectors.iter().enumerate() {
+                let si = si as u32;
+                let mut poly = vec![pts.get(Key::LayerVertex(k, v), || lpos(k, v))];
+                let mut sn = [0.0; 3];
+                for &i in sec {
+                    let (x, _, t) = tris[i];
+                    poly.push(layer_m(&mut pts, k, v, x));
+                    poly.push(layer_c(&mut pts, k, t));
+                    sn = add(sn, wall.normal(t as usize).unwrap_or([0.0; 3]));
+                }
+                let last = tris[*sec.last().unwrap()].1;
+                poly.push(layer_m(&mut pts, k, v, last));
+                let poly = orient(&pts.pos, poly, sn);
+                if k == 0 {
+                    let mut down = poly;
+                    down.reverse();
+                    b.boundary(down, layer_cell(0, v, si), PATCH_OUT_WALL);
+                } else {
+                    b.internal(poly, layer_cell(k - 1, v, si), layer_cell(k, v, si));
+                }
             }
         }
     }
-    let mut edge_tris: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
-    for (t, tri) in wall.tris.iter().enumerate() {
-        for i in 0..3 {
-            edge_tris.entry(sorted2(tri[i], tri[(i + 1) % 3])).or_default().push(t as u32);
-        }
-    }
+    // Side faces, once per wall edge. Across a sharp edge the hexagon is
+    // split into one quad per side, and split columns get a separator face
+    // [v, m, m', v'] running up along the edge between their sectors.
     let mut wall_edges: Vec<(u32, u32)> = edge_tris.keys().copied().collect();
     wall_edges.sort_unstable();
     for (v, w) in wall_edges {
@@ -745,18 +836,49 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill) -> (PolyMesh, 
         if ts.len() != 2 {
             continue;
         }
+        let (t0, t1) = (ts[0], ts[1]);
+        let sharp = wall_feature.contains(&(v, w));
+        let sv = |u: u32, t: u32| wall_sector[&(u, t)];
         for k in 0..nl {
-            let poly = vec![
-                layer_c(&mut pts, k, ts[0]),
-                layer_m(&mut pts, k, v, w),
-                layer_c(&mut pts, k, ts[1]),
-                layer_c(&mut pts, k + 1, ts[1]),
-                layer_m(&mut pts, k + 1, v, w),
-                layer_c(&mut pts, k + 1, ts[0]),
-            ];
             let dir = sub(add(lpos(k, w), lpos(k + 1, w)), add(lpos(k, v), lpos(k + 1, v)));
-            let poly = orient(&pts.pos, poly, dir);
-            b.internal(poly, layer_cell(k, v), layer_cell(k, w));
+            if !sharp {
+                let poly = vec![
+                    layer_c(&mut pts, k, t0),
+                    layer_m(&mut pts, k, v, w),
+                    layer_c(&mut pts, k, t1),
+                    layer_c(&mut pts, k + 1, t1),
+                    layer_m(&mut pts, k + 1, v, w),
+                    layer_c(&mut pts, k + 1, t0),
+                ];
+                let poly = orient(&pts.pos, poly, dir);
+                b.internal(poly, layer_cell(k, v, sv(v, t0)), layer_cell(k, w, sv(w, t0)));
+                continue;
+            }
+            for t in [t0, t1] {
+                let poly = vec![
+                    layer_c(&mut pts, k, t),
+                    layer_m(&mut pts, k, v, w),
+                    layer_m(&mut pts, k + 1, v, w),
+                    layer_c(&mut pts, k + 1, t),
+                ];
+                let poly = orient(&pts.pos, poly, dir);
+                b.internal(poly, layer_cell(k, v, sv(v, t)), layer_cell(k, w, sv(w, t)));
+            }
+            for u in [v, w] {
+                let (s0, s1) = (sv(u, t0), sv(u, t1));
+                if s0 == s1 {
+                    continue;
+                }
+                let poly = vec![
+                    pts.get(Key::LayerVertex(k, u), || lpos(k, u)),
+                    layer_m(&mut pts, k, v, w),
+                    layer_m(&mut pts, k + 1, v, w),
+                    pts.get(Key::LayerVertex(k + 1, u), || lpos(k + 1, u)),
+                ];
+                let d = sub(layer_centroid_pos(k, t1), layer_centroid_pos(k, t0));
+                let poly = orient(&pts.pos, poly, d);
+                b.internal(poly, layer_cell(k, u, s0), layer_cell(k, u, s1));
+            }
         }
     }
 
@@ -779,7 +901,10 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill) -> (PolyMesh, 
             if let Some(bf) = bfaces.get(&f) {
                 let from = cell_at(bf.tet, a);
                 let to = if bf.wall_tri != NONE {
-                    layer_cell(nl - 1, layer_vertex(a).unwrap())
+                    {
+                        let v = layer_vertex(a).unwrap();
+                        layer_cell(nl - 1, v, wall_sector[&(v, bf.wall_tri)])
+                    }
                 } else {
                     core.owner[bf.core_face as usize]
                 };
@@ -884,13 +1009,14 @@ impl std::fmt::Debug for DualReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "cells: core {} layer {} transition {}; {} split nodes, {} core midpoints, {} fan fallbacks",
+            "cells: core {} layer {} transition {}; {} split nodes, {} core midpoints, {} fan fallbacks, {} wall sector vertices",
             self.core_cells,
             self.layer_cells,
             self.transition_cells,
             self.split_nodes,
             self.core_midpoints_inserted,
-            self.fan_fallbacks
+            self.fan_fallbacks,
+            self.wall_sector_vertices
         )
     }
 }

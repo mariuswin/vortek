@@ -102,6 +102,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mcheck = check::check(&mesh);
     println!("\n-- dual + assembly {:.2?}: {drep:?}\n{mcheck}", t.elapsed());
     foam::write_case(&out.join("mesh"), &mesh)?;
+    {
+        // How well the wall patch keeps the wall: enclosed volume and the
+        // largest distance of a wall-patch point from the wall triangles.
+        let wp = &mesh.patches[hexcoremesher::dual::PATCH_OUT_WALL];
+        let mut enclosed = 0.0;
+        let mut dev: f64 = 0.0;
+        for f in wp.start..wp.start + wp.size {
+            let a = check::face_area(&mesh.points, &mesh.faces[f]);
+            let ctr = mesh.faces[f].iter().fold([0.0; 3], |s, &p| hexcoremesher::geom::add(s, mesh.points[p as usize]));
+            enclosed -= dot(a, ctr) / (3.0 * mesh.faces[f].len() as f64);
+            for &p in &mesh.faces[f] {
+                dev = dev.max(wall_bvh.closest_point(mesh.points[p as usize]).unwrap().dist2.sqrt());
+            }
+        }
+        let body_v: f64 = (0..wall.num_tris())
+            .map(|t| {
+                let [a, b, c] = wall.triangle(t);
+                dot(a, cross(b, c)) / 6.0
+            })
+            .sum();
+        println!("   wall patch: enclosed {enclosed:.6} vs body {body_v:.6} (rel {:.2e}), point deviation {dev:.2e}", (enclosed - body_v) / body_v);
+    }
     let geo = check::geometry(&mesh);
     let q = check::quality(&mesh, &geo);
     let kind = |c: u32| {
