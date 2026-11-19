@@ -89,11 +89,16 @@ impl From<std::io::Error> for StlError {
     }
 }
 
-/// How many triangles were thrown away because two of their corners were the
-/// same point. Useful as a quick health report on imported geometry.
-#[derive(Debug, Default, Clone, Copy)]
+/// What the reader found besides the triangles.
+#[derive(Debug, Default, Clone)]
 pub struct LoadStats {
+    /// Triangles thrown away because they had no area.
     pub degenerate_removed: usize,
+    /// Part of every kept triangle, an index into `part_names`. An ascii
+    /// file has one part per `solid` block, named after it; a binary file
+    /// is a single part.
+    pub parts: Vec<u32>,
+    pub part_names: Vec<String>,
 }
 
 const MIN_AREA: f64 = 1e-20;
@@ -129,9 +134,29 @@ fn read_ascii(bytes: &[u8]) -> Result<(TriSurface, LoadStats), StlError> {
 
     let mut tokens = text.split_whitespace().peekable();
     let mut pending: Vec<[f64; 3]> = Vec::with_capacity(3);
+    let mut part: Option<u32> = None;
 
     while let Some(tok) = tokens.next() {
         match tok {
+            "solid" => {
+                // The name is whatever follows up to the first facet.
+                let mut words = Vec::new();
+                while let Some(&t) = tokens.peek() {
+                    if t == "facet" || t == "endsolid" {
+                        break;
+                    }
+                    words.push(t);
+                    tokens.next();
+                }
+                let name = if words.is_empty() { format!("part{}", stats.part_names.len()) } else { words.join("_") };
+                part = Some(match stats.part_names.iter().position(|n| *n == name) {
+                    Some(i) => i as u32,
+                    None => {
+                        stats.part_names.push(name);
+                        (stats.part_names.len() - 1) as u32
+                    }
+                });
+            }
             "vertex" => {
                 let p = read_vec3(&mut tokens).ok_or(StlError::TruncatedAscii {
                     offset: tokens.peek().map(|t| t.as_ptr() as usize).unwrap_or(0),
@@ -140,12 +165,18 @@ fn read_ascii(bytes: &[u8]) -> Result<(TriSurface, LoadStats), StlError> {
             }
             "endloop" => {
                 if pending.len() == 3 {
-                    push_triangle(&mut surface, &mut stats, pending[0], pending[1], pending[2]);
+                    let p = *part.get_or_insert_with(|| {
+                        stats.part_names.push("wall".into());
+                        (stats.part_names.len() - 1) as u32
+                    });
+                    if push_triangle(&mut surface, &mut stats, pending[0], pending[1], pending[2]) {
+                        stats.parts.push(p);
+                    }
                 }
                 pending.clear();
             }
-            // "solid", "facet", "normal", "outer" and the numbers after
-            // them carry nothing we use; the normal is recomputed.
+            // "facet", "normal", "outer" and the numbers after them carry
+            // nothing we use; the normal is recomputed.
             _ => {}
         }
     }
@@ -198,22 +229,27 @@ fn read_binary(bytes: &[u8]) -> Result<(TriSurface, LoadStats), StlError> {
         }
         // 2 byte attribute count, unused.
         off += 2;
-        push_triangle(&mut surface, &mut stats, v[0], v[1], v[2]);
+        if push_triangle(&mut surface, &mut stats, v[0], v[1], v[2]) {
+            stats.parts.push(0);
+        }
     }
+    stats.part_names.push("wall".into());
 
     Ok((surface, stats))
 }
 
-fn push_triangle(surface: &mut TriSurface, stats: &mut LoadStats, a: [f64; 3], b: [f64; 3], c: [f64; 3]) {
+/// Add a triangle unless it has no area; returns whether it was kept.
+fn push_triangle(surface: &mut TriSurface, stats: &mut LoadStats, a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> bool {
     if geom::triangle_area2(a, b, c) <= MIN_AREA {
         stats.degenerate_removed += 1;
-        return;
+        return false;
     }
     let base = surface.points.len() as u32;
     surface.points.push(a);
     surface.points.push(b);
     surface.points.push(c);
     surface.tris.push([base, base + 1, base + 2]);
+    true
 }
 
 /// Read a gzipped STL from disk. The tutorial geometries are stored this way.
@@ -243,6 +279,17 @@ pub fn read_stl_file(path: impl AsRef<std::path::Path>) -> Result<(TriSurface, L
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ascii_solids_become_parts() {
+        let text = "solid wing\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid wing\n\
+                    solid far field\nfacet normal 0 0 1\nouter loop\nvertex 0 0 1\nvertex 1 0 1\nvertex 0 1 1\nendloop\nendfacet\n\
+                    facet normal 0 0 1\nouter loop\nvertex 0 0 2\nvertex 1 0 2\nvertex 0 1 2\nendloop\nendfacet\nendsolid far field\n";
+        let (s, st) = read_stl(text.as_bytes()).unwrap();
+        assert_eq!(s.num_tris(), 3);
+        assert_eq!(st.part_names, vec!["wing".to_string(), "far_field".to_string()]);
+        assert_eq!(st.parts, vec![0, 1, 1]);
+    }
 
     #[test]
     fn plain_and_gzipped_files_read_the_same() {

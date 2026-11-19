@@ -53,6 +53,12 @@ enum Kind {
 /// Merge coincident STL vertices (within `tol`) and drop triangles that
 /// collapse in the process.
 pub fn weld(surface: &TriSurface, tol: f64) -> TriSurface {
+    weld_keep(surface, tol).0
+}
+
+/// `weld`, and for every triangle of the result the index of the input
+/// triangle it came from.
+pub fn weld_keep(surface: &TriSurface, tol: f64) -> (TriSurface, Vec<usize>) {
     let mut map: HashMap<[i64; 3], u32> = HashMap::default();
     let mut points = Vec::new();
     let mut remap = Vec::with_capacity(surface.points.len());
@@ -68,13 +74,16 @@ pub fn weld(surface: &TriSurface, tol: f64) -> TriSurface {
         });
         remap.push(id);
     }
-    let tris = surface
-        .tris
-        .iter()
-        .map(|t| [remap[t[0] as usize], remap[t[1] as usize], remap[t[2] as usize]])
-        .filter(|t| t[0] != t[1] && t[1] != t[2] && t[0] != t[2])
-        .collect();
-    TriSurface { points, tris }
+    let mut tris = Vec::with_capacity(surface.tris.len());
+    let mut kept = Vec::with_capacity(surface.tris.len());
+    for (i, t) in surface.tris.iter().enumerate() {
+        let t = [remap[t[0] as usize], remap[t[1] as usize], remap[t[2] as usize]];
+        if t[0] != t[1] && t[1] != t[2] && t[0] != t[2] {
+            tris.push(t);
+            kept.push(i);
+        }
+    }
+    (TriSurface { points, tris }, kept)
 }
 
 fn ek(a: u32, b: u32) -> (u32, u32) {
@@ -239,8 +248,17 @@ impl std::fmt::Display for RemeshStats {
 
 /// Remesh `input` (an STL soup or indexed surface) to `settings.target`.
 pub fn remesh(input: &TriSurface, settings: &RemeshSettings) -> (TriSurface, RemeshStats) {
+    let (out, _, stats) = remesh_parts(input, &vec![0; input.num_tris()], settings);
+    (out, stats)
+}
+
+/// `remesh` for a surface made of parts (`parts[t]` for every input
+/// triangle). Borders between parts are kept as sharp edges, and the part
+/// of every output triangle is returned alongside.
+pub fn remesh_parts(input: &TriSurface, parts: &[u32], settings: &RemeshSettings) -> (TriSurface, Vec<u32>, RemeshStats) {
     let bb = input.bbox().expect("empty surface");
-    let mut welded = weld(input, 1e-9 * bb.size());
+    let (mut welded, kept) = weld_keep(input, 1e-9 * bb.size());
+    let welded_parts: Vec<u32> = kept.iter().map(|&i| parts[i]).collect();
     let orient = crate::heal::orient_outward(&mut welded);
     let bvh = TriangleBvh::build(&welded);
     let l = settings.target;
@@ -252,6 +270,8 @@ pub fn remesh(input: &TriSurface, settings: &RemeshSettings) -> (TriSurface, Rem
     let mut segments = Vec::new();
     for (&(a, b), e) in &adj.edges {
         let sharp = if e.n != 2 {
+            true
+        } else if welded_parts[e.t[0] as usize] != welded_parts[e.t[1] as usize] {
             true
         } else {
             let n0 = normalize(tri_normal(&welded.points, welded.tris[e.t[0] as usize]));
@@ -292,7 +312,53 @@ pub fn remesh(input: &TriSurface, settings: &RemeshSettings) -> (TriSurface, Rem
     };
     let mut stats = w.stats(&welded, l);
     stats.orient = orient;
-    (out, stats)
+    // Part of each output triangle. Part borders are feature edges of the
+    // result, so the triangles between feature edges form patches that lie
+    // in exactly one part. Every triangle votes with the part of the input
+    // triangle nearest its centroid, and each patch takes the majority: a
+    // single vote can be wrong (a sliver in a narrow corner whose centroid
+    // is closer to the other part), a patch hardly.
+    let votes: Vec<u32> = (0..out.num_tris())
+        .map(|t| {
+            let [a, b, c] = out.triangle(t);
+            let ctr = scale(add(add(a, b), c), 1.0 / 3.0);
+            bvh.closest_point(ctr).map_or(0, |h| welded_parts[h.tri])
+        })
+        .collect();
+    let nt = out.num_tris();
+    let mut parent: Vec<usize> = (0..nt).collect();
+    fn root(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
+    let mut by_edge: HashMap<(u32, u32), Vec<usize>> = HashMap::default();
+    for (t, tri) in out.tris.iter().enumerate() {
+        for k in 0..3 {
+            by_edge.entry(ek(tri[k], tri[(k + 1) % 3])).or_default().push(t);
+        }
+    }
+    for (e, ts) in &by_edge {
+        if ts.len() == 2 && !w.feat.contains(e) {
+            let (a, b) = (root(&mut parent, ts[0]), root(&mut parent, ts[1]));
+            parent[a] = b;
+        }
+    }
+    let mut tally: HashMap<(usize, u32), usize> = HashMap::default();
+    for t in 0..nt {
+        *tally.entry((root(&mut parent, t), votes[t])).or_insert(0) += 1;
+    }
+    let mut winner: HashMap<usize, (usize, u32)> = HashMap::default();
+    for (&(r, part), &n) in &tally {
+        let e = winner.entry(r).or_insert((n, part));
+        if (n, std::cmp::Reverse(part)) > (e.0, std::cmp::Reverse(e.1)) {
+            *e = (n, part);
+        }
+    }
+    let out_parts = (0..nt).map(|t| winner[&root(&mut parent, t)].1).collect();
+    (out, out_parts, stats)
 }
 
 impl Work {
@@ -869,5 +935,29 @@ mod tests {
         let (b, _) = remesh(&input, &RemeshSettings::new(0.05));
         assert_eq!(a.points, b.points);
         assert_eq!(a.tris, b.tris);
+    }
+
+    #[test]
+    fn parts_survive_remeshing() {
+        // Cube with its top face as a second part: the border becomes a
+        // feature, every output triangle keeps the right part.
+        let c = [
+            [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0],
+        ];
+        let quads = [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [2, 3, 7, 6], [0, 4, 7, 3], [1, 2, 6, 5]];
+        let mut tris = Vec::new();
+        let mut parts = Vec::new();
+        for (i, q) in quads.iter().enumerate() {
+            tris.push([q[0], q[1], q[2]]);
+            tris.push([q[0], q[2], q[3]]);
+            parts.extend([(i == 1) as u32; 2]);
+        }
+        let (out, out_parts, _) = remesh_parts(&TriSurface { points: c.to_vec(), tris }, &parts, &RemeshSettings::new(0.1));
+        for t in 0..out.num_tris() {
+            let [a, b, cc] = out.triangle(t);
+            let top = [a, b, cc].iter().all(|p| (p[2] - 1.0).abs() < 1e-9);
+            assert_eq!(out_parts[t] == 1, top, "triangle {t}");
+        }
     }
 }
