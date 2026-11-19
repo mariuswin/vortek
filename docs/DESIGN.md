@@ -152,8 +152,12 @@ Closed surfaces only for now; symmetry planes and open geometry after M6.
   orientation, positive volume, manifold boundary. Sphere, blob, cone,
   simpleCar cores pass it, and OpenFOAM v2606 checkMesh says "Mesh OK"
   for the sphere core (max non-orthogonality 25 deg at 2:1 faces).
-- Next: drop solid leaves (31% of the sphere's leaves are refined solid
-  interior, because refinement uses unsigned distance); then M4 layers.
+- Solid leaves merged back into parents after the flood fill, within the
+  2:1 rule (sphere: 63k -> 15k solid leaves).
+- Decided 2026-11-19: surface remesher (isotropic, Botsch & Kobbelt, with
+  basic feature-edge preservation) moves ahead of M4. The STL triangles
+  are far coarser than the derived wall cell (sphere: 0.1 vs 0.016).
+- Next: remesher, then M4 layers.
 
 ## Milestones
 
@@ -162,11 +166,12 @@ Closed surfaces only for now; symmetry planes and open geometry after M6.
 - M2.5 topology validator and quality metrics, gated into every later stage
       (validator done, quality metrics with the first non-hex cells)
 - M3  flood fill + distance-based core deletion on the sphere (done)
+- M3.5 isotropic surface remesh to the wall cell size, sharp edges kept
 - M4  prism layers on the sphere (no collision handling)
 - M5  gap tet fill via an external tet mesher
 - M6  dual conversion + polyMesh writer: first end-to-end poly-hexcore
       sphere
-- M7  feature edges/corners in the dual, surface remesher
+- M7  feature edges/corners in the dual, curvature-adaptive remesh
 - M8  collision handling and local layer termination
 - M9  own tet mesher, smoothing, quality optimisation, ONERA M6 wing
 - M10 parallel pass

@@ -197,6 +197,64 @@ pub fn carve_gap(tree: &Octree, bvh: &TriangleBvh, class: &mut [CellClass], keep
     n
 }
 
+/// Merge sibling groups of solid leaves back into their parents, as far as
+/// the 2:1 rule (`kind`) allows. Refinement uses unsigned distance, so it
+/// refines the inside of the body just as finely as the outside; this
+/// gives most of that back. Returns the number of merges; the neighbour
+/// table has to be rebuilt afterwards.
+pub fn coarsen_solid(tree: &mut Octree, class: &mut Vec<CellClass>, kind: crate::orthotree::BalanceKind) -> usize {
+    use crate::octree::MortonKey;
+    let offsets = crate::orthotree::balance_offsets(kind);
+    let mut total = 0;
+    loop {
+        let cells = tree.cells();
+        let mut starts = Vec::new();
+        let mut i = 0;
+        while i + 8 <= cells.len() {
+            let Some(parent) = cells[i].key.parent() else { break };
+            let group = cells[i].key == parent.child(0)
+                && (0..8).all(|o| cells[i + o].key == parent.child(o as u8) && class[i + o] == CellClass::Solid);
+            if !group {
+                i += 1;
+                continue;
+            }
+            // Would the parent be more than one level coarser than a leaf
+            // it touches?
+            let p = crate::octree::Cell::from_key(parent);
+            let (plo, phi) = p.int_bbox();
+            let ok = offsets.iter().all(|off| {
+                let mut a = [0u32; 3];
+                for d in 0..3 {
+                    let v = p.origin[d] as i64 + off[d] * p.size as i64;
+                    if v < 0 || v as u64 >= WORLD_SIZE {
+                        return true;
+                    }
+                    a[d] = v as u32;
+                }
+                let region = MortonKey::new(a, parent.level());
+                tree.descendants(region).all(|k| {
+                    let c = &cells[k];
+                    let (lo, hi) = c.int_bbox();
+                    let touches = (0..3).all(|d| lo[d] <= phi[d] && plo[d] <= hi[d]);
+                    !touches || c.level() <= parent.level() + 1
+                })
+            });
+            if ok {
+                starts.push(i);
+                i += 8;
+            } else {
+                i += 1;
+            }
+        }
+        if starts.is_empty() {
+            return total;
+        }
+        total += starts.len();
+        let from = tree.merge_siblings(&starts);
+        *class = from.iter().map(|&k| class[k]).collect();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -328,5 +386,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn coarsening_solid_keeps_everything_valid() {
+        let s = box_surface([-0.63, -0.41, -0.52], [0.57, 0.49, 0.38]);
+        let (mut tree, _bvh, ortho, cut) = setup(&s);
+        let mut class = flood_fill(&tree, &ortho, &cut, [1.9, 1.9, 1.9], &[]).unwrap();
+        let before = tree.num_cells();
+        let solid_before = class.iter().filter(|&&k| k == CellClass::Solid).count();
+        let fluid: Vec<_> = tree.cells().iter().zip(&class).filter(|(_, k)| **k != CellClass::Solid).map(|(c, k)| (c.key, *k)).collect();
+
+        let merges = coarsen_solid(&mut tree, &mut class, BalanceKind::Full);
+        assert!(merges > 0);
+        let solid_after = class.iter().filter(|&&k| k == CellClass::Solid).count();
+        // Small test body: most solid leaves sit next to cut ones, so only
+        // a part can go. The sphere example shows the real effect.
+        assert!(solid_after < solid_before * 3 / 4, "{solid_before} -> {solid_after}");
+        assert_eq!(tree.num_cells(), before - 7 * merges);
+        // Non-solid leaves untouched, tree still a partition, still balanced.
+        let after: Vec<_> = tree.cells().iter().zip(&class).filter(|(_, k)| **k != CellClass::Solid).map(|(c, k)| (c.key, *k)).collect();
+        assert_eq!(fluid, after);
+        let vol: f64 = tree.cells().iter().map(|c| tree.cell_size(c).powi(3)).sum();
+        assert!((vol - 64.0).abs() < 1e-9);
+        assert_eq!(crate::orthotree::balance(&mut tree, BalanceKind::Full), 0);
     }
 }

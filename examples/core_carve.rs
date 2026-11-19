@@ -49,6 +49,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut class = classify::flood_fill(&tree, &ortho, &cut, seed, &solid_hint)?;
     let carved = classify::carve_gap(&tree, &bvh, &mut class, sizing.keep_out);
+    let mut tree = tree;
+    let leaves_before = tree.num_cells();
+    classify::coarsen_solid(&mut tree, &mut class, sizing.balance);
+    println!("coarsening solid: {leaves_before} -> {} leaves", tree.num_cells());
+    let ortho = Orthotree::build(&tree);
     let t_all = t.elapsed();
 
     let count = |k| class.iter().filter(|&&x| x == k).count();

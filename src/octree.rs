@@ -337,6 +337,39 @@ impl Octree {
     }
 }
 
+impl Octree {
+    /// Replace complete sibling groups by their parent. `first[k]` is the
+    /// index of the octant-0 child of a parent whose eight children are all
+    /// leaves (they sit at `first[k]..first[k] + 8`). Returns, for every new
+    /// leaf, the index of one old leaf it came from, so per-leaf data can be
+    /// carried over.
+    pub fn merge_siblings(&mut self, first: &[usize]) -> Vec<usize> {
+        let mut starts = first.to_vec();
+        starts.sort_unstable();
+        starts.dedup();
+        let mut out = Vec::with_capacity(self.cells.len());
+        let mut from = Vec::with_capacity(self.cells.len());
+        let mut s = 0;
+        let mut i = 0;
+        while i < self.cells.len() {
+            if s < starts.len() && starts[s] == i {
+                let parent = self.cells[i].key.parent().expect("root has no siblings");
+                debug_assert!((0..8).all(|o| self.cells[i + o as usize].key == parent.child(o)));
+                out.push(Cell::from_key(parent));
+                from.push(i);
+                i += 8;
+                s += 1;
+            } else {
+                out.push(self.cells[i]);
+                from.push(i);
+                i += 1;
+            }
+        }
+        self.cells = out;
+        from
+    }
+}
+
 /// Build the octree from a refinement predicate.
 ///
 /// The predicate is asked, per leaf, whether it wants to be split. Leaves are

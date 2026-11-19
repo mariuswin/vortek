@@ -130,7 +130,7 @@ pub enum BalanceKind {
     Full,
 }
 
-fn balance_offsets(kind: BalanceKind) -> Vec<[i64; 3]> {
+pub fn balance_offsets(kind: BalanceKind) -> Vec<[i64; 3]> {
     let mut out = Vec::new();
     for x in -1..=1i64 {
         for y in -1..=1i64 {
