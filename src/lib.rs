@@ -11,6 +11,7 @@ pub mod stl;
 pub mod bvh;
 pub mod inside;
 pub mod octree;
+pub mod orthotree;
 
 /// Axis-aligned bounding box. Used all over the place (octree leaves, triangle
 /// query acceleration), so it stays a plain `Copy` type rather than being
