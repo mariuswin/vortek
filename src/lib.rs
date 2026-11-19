@@ -7,6 +7,7 @@
 //! hex core cell is in the way of the geometry it is removed, not deformed.
 
 pub mod geom;
+pub mod stl;
 
 /// Axis-aligned bounding box. Used all over the place (octree leaves, triangle
 /// query acceleration), so it stays a plain `Copy` type rather than being

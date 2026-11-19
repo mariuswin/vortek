@@ -6,8 +6,10 @@ description = "Hexahedral-dominant volume mesher with polyhedral transition and 
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+# Only used by the reference-geometry loader: the tutorial STLs are gzipped.
+flate2 = "1"
 
-[release]
+[profile.release]
 # Mesh building is a lot of small vector math in tight loops; keep debug
 # symbols in release builds so a crash in a deeply nested refinement pass is
 # readable.
