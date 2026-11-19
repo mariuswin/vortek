@@ -16,12 +16,13 @@ imperfections, which is exactly what makes them useful.
 | `cone.stl.gz` | 118 | One sharp circular edge and a sharp tip. Tests feature handling and the layers at a spike. |
 | `blob.stl.gz` | 3072 | Properly non-convex with uneven curvature. |
 | `simpleCar.stl.gz` | 3154 | Two boxy parts with many flat faces and hard edges. One of them is wound inside out in the original file, which the healing step fixes. |
+| `onera_m6_box.stl.gz` | 9374 | The ONERA M6 wing stitched into a box (`examples/wing_in_box.rs`): the box's z = 0 face has a hole cut along the wing root, so wing and box are one watertight surface. Solids `wing`, `symmetry` and `farfield`. Meshed as internal flow. |
 
 ## Open surfaces (need features we do not have yet)
 
 | file | faces | what is missing |
 |---|---|---|
-| `onera_m6_lower.stl.gz`, `onera_m6_upper.stl.gz` | 4608 + 4608 | The ONERA M6 half wing, lower and upper surface as two files. Together they are closed except at the root (z = 0), where the wing sits on the symmetry plane. Needs symmetry-plane support. |
+| `onera_m6_lower.stl.gz`, `onera_m6_upper.stl.gz` | 4608 + 4608 | The ONERA M6 half wing from [baramcfd.org](https://baramcfd.org), lower and upper surface as two files. Together they are closed except at the root (z = 0), where the wing sits on the symmetry plane. |
 | `wigley.stl.gz` | 12896 | Ship hull that ends at the waterline. Also needs a symmetry plane. |
 | `cyclone.stl.gz` | 670 | Inlet and outlet stubs are open; this is an internal-flow part. |
 | `aerofoil.stl.gz` | 512 | An extruded 2D section without end caps. |

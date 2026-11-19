@@ -15,7 +15,7 @@
 use crate::classify::CellClass;
 use crate::octree::{Cell, Octree};
 use crate::orthotree::{opposite, FaceNeighbour, Orthotree, FACE_DIRS};
-use std::collections::HashMap;
+use crate::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PatchKind {
@@ -91,7 +91,7 @@ struct Lines {
 
 impl Lines {
     fn new(points: &[[u32; 3]]) -> Self {
-        let mut lines: HashMap<(u8, u32, u32), Vec<u32>> = HashMap::new();
+        let mut lines: HashMap<(u8, u32, u32), Vec<u32>> = HashMap::default();
         for p in points {
             for a in 0..3 {
                 let (u, v) = ((a + 1) % 3, (a + 2) % 3);
@@ -189,7 +189,7 @@ pub fn core_mesh(tree: &Octree, ortho: &Orthotree, class: &[CellClass]) -> PolyM
     }
 
     // Points: every quad corner.
-    let mut point_id: HashMap<[u32; 3], u32> = HashMap::new();
+    let mut point_id: HashMap<[u32; 3], u32> = HashMap::default();
     let mut int_points: Vec<[u32; 3]> = Vec::new();
     for f in &raw {
         for p in f.quad {

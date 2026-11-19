@@ -141,6 +141,17 @@ four times its size, and the flow is outside it. If the surface has a hole,
 the flood fill finds its way inside and the mesher stops with a message
 about a leak rather than producing something wrong.
 
+For a flow *inside* a surface, a duct or a box around a model, say where
+the fluid is:
+
+```
+cargo run --release --example mesh -- onera_m6_box 0.005 --inside 1.9,0.5,1.5
+```
+
+`onera_m6_box` is the ONERA M6 wing stitched into a box, built by
+`cargo run --release --example wing_in_box`. It meshes, but see the
+limitations: every wall gets layers, the box walls included.
+
 To see just what the remesher does with a surface:
 
 ```
@@ -165,8 +176,12 @@ The mean non-orthogonality is around 11–12° in all of them. Note that a
 
 ## Limitations
 
-- Closed surfaces and external flow only. No symmetry planes yet, so the
-  ONERA M6 wing in the reference set cannot be meshed yet.
+- Closed surfaces only, with the flow either outside or inside them. No
+  symmetry planes yet; the ONERA M6 wing can only be meshed stitched into a
+  box (`onera_m6_box`).
+- Every wall gets prism layers. There are no separate patches yet, so a box
+  around a model gets layers on its walls too, and its inside corners are
+  where the layers are worst.
 - The gap is filled by TetGen, called as an external program. TetGen is
   AGPL licensed, so it is never linked into this crate; replacing it with
   our own tet mesher is planned.

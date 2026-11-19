@@ -36,7 +36,7 @@ use crate::geom::{add, cross, dot, normalize, scale, sub};
 use crate::layers::Layers;
 use crate::polymesh::{Builder, PatchKind, PolyMesh, PATCH_DOMAIN, PATCH_GAP};
 use crate::tetfill::{Source, TetFill};
-use std::collections::HashMap;
+use crate::HashMap;
 
 const NONE: u32 = u32::MAX;
 const SECTOR_ANGLE_DEG: f64 = 45.0;
@@ -115,13 +115,13 @@ fn sorted3(mut t: [u32; 3]) -> [u32; 3] {
 /// (indices in fan order, closed). `None` if two triangles share an `x`,
 /// i.e. the quads do not form simple fans.
 fn fans(tris: &[(u32, u32)]) -> Option<Vec<(Vec<usize>, bool)>> {
-    let mut by_x: HashMap<u32, usize> = HashMap::new();
+    let mut by_x: HashMap<u32, usize> = HashMap::default();
     for (i, &(x, _)) in tris.iter().enumerate() {
         if by_x.insert(x, i).is_some() {
             return None;
         }
     }
-    let mut ys = std::collections::HashSet::new();
+    let mut ys = crate::HashSet::default();
     for t in tris {
         if !ys.insert(t.1) {
             return None;
@@ -211,11 +211,11 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill) -> (PolyMesh, 
 
     // ---- tet topology
     let nt = fill.tets.len();
-    let mut face_id: HashMap<[u32; 3], u32> = HashMap::with_capacity(2 * nt);
+    let mut face_id: HashMap<[u32; 3], u32> = HashMap::with_capacity_and_hasher(2 * nt, Default::default());
     let mut face_tets: Vec<[u32; 2]> = Vec::with_capacity(2 * nt);
     let mut face_nodes: Vec<[u32; 3]> = Vec::with_capacity(2 * nt);
     let mut tet_faces = vec![[0u32; 4]; nt];
-    let mut edge_id: HashMap<(u32, u32), u32> = HashMap::with_capacity(2 * nt);
+    let mut edge_id: HashMap<(u32, u32), u32> = HashMap::with_capacity_and_hasher(2 * nt, Default::default());
     let mut edge_tets: Vec<Vec<u32>> = Vec::new();
     for (t, tet) in fill.tets.iter().enumerate() {
         for skip in 0..4 {
@@ -317,18 +317,18 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill) -> (PolyMesh, 
         Source::Layer(p) if p >= top_base => Some(p - top_base),
         _ => None,
     };
-    let mut core_node: HashMap<u32, u32> = HashMap::new();
+    let mut core_node: HashMap<u32, u32> = HashMap::default();
     for (n, s) in fill.source.iter().enumerate() {
         if let Source::Core(p) = *s {
             core_node.insert(p, n as u32);
         }
     }
-    let mut wall_tri: HashMap<[u32; 3], u32> = HashMap::new();
+    let mut wall_tri: HashMap<[u32; 3], u32> = HashMap::default();
     for (t, tri) in wall.tris.iter().enumerate() {
         wall_tri.insert(sorted3(*tri), t as u32);
     }
     let gap = &core.patches[PATCH_GAP];
-    let mut faces_of_point: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut faces_of_point: HashMap<u32, Vec<u32>> = HashMap::default();
     for f in gap.start..gap.start + gap.size {
         for &p in &core.faces[f] {
             faces_of_point.entry(p).or_default().push(f as u32);
@@ -344,7 +344,7 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill) -> (PolyMesh, 
         core_face: u32,
         wall_tri: u32,
     }
-    let mut bfaces: HashMap<u32, BFace> = HashMap::new();
+    let mut bfaces: HashMap<u32, BFace> = HashMap::default();
     for (f, n) in face_nodes.iter().enumerate() {
         let f = f as u32;
         if !is_bface(f) {
@@ -389,14 +389,14 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill) -> (PolyMesh, 
             around[tri[i] as usize].push((tri[(i + 1) % 3], tri[(i + 2) % 3], t as u32));
         }
     }
-    let mut edge_tris: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
+    let mut edge_tris: HashMap<(u32, u32), Vec<u32>> = HashMap::default();
     for (t, tri) in wall.tris.iter().enumerate() {
         for i in 0..3 {
             edge_tris.entry(sorted2(tri[i], tri[(i + 1) % 3])).or_default().push(t as u32);
         }
     }
     let cos_feat = WALL_FEATURE_ANGLE_DEG.to_radians().cos();
-    let wall_feature: std::collections::HashSet<(u32, u32)> = edge_tris
+    let wall_feature: crate::HashSet<(u32, u32)> = edge_tris
         .iter()
         .filter(|(_, ts)| {
             ts.len() == 2
@@ -409,7 +409,7 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill) -> (PolyMesh, 
         .collect();
     let mut col_order: Vec<Vec<usize>> = Vec::with_capacity(nv as usize);
     let mut col_sectors: Vec<Vec<Vec<usize>>> = Vec::with_capacity(nv as usize);
-    let mut wall_sector: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut wall_sector: HashMap<(u32, u32), u32> = HashMap::default();
     for v in 0..nv {
         let tris = &around[v as usize];
         let pairs: Vec<(u32, u32)> = tris.iter().map(|t| (t.0, t.1)).collect();
@@ -466,7 +466,7 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill) -> (PolyMesh, 
     let mut next_cell = n_core + n_layer;
     // Per node: (sector normal, cell). Per (bface, node): sector index.
     let mut node_sectors: Vec<Vec<([f64; 3], u32)>> = vec![Vec::new(); fill.points.len()];
-    let mut bface_sector: HashMap<(u32, u32), usize> = HashMap::new();
+    let mut bface_sector: HashMap<(u32, u32), usize> = HashMap::default();
     for a in 0..fill.points.len() as u32 {
         let bf = &node_bfaces[a as usize];
         if bf.is_empty() {
@@ -483,7 +483,7 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill) -> (PolyMesh, 
             }
             x
         }
-        let mut by_edge: HashMap<u32, Vec<usize>> = HashMap::new();
+        let mut by_edge: HashMap<u32, Vec<usize>> = HashMap::default();
         for (i, &f) in bf.iter().enumerate() {
             for &x in &face_nodes[f as usize] {
                 if x != a {
@@ -507,7 +507,7 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill) -> (PolyMesh, 
                 }
             }
         }
-        let mut sector_of_root: HashMap<usize, usize> = HashMap::new();
+        let mut sector_of_root: HashMap<usize, usize> = HashMap::default();
         let mut normals: Vec<[f64; 3]> = Vec::new();
         for i in 0..bf.len() {
             let r = root(&mut parent, i);
@@ -582,7 +582,7 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill) -> (PolyMesh, 
             }
         }
         while !queue.is_empty() {
-            let mut offers: HashMap<usize, Vec<usize>> = HashMap::new();
+            let mut offers: HashMap<usize, Vec<usize>> = HashMap::default();
             for &i in &queue {
                 let t = around[i];
                 for &f in &tet_faces[t as usize] {
@@ -624,7 +624,7 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill) -> (PolyMesh, 
     for (&k, &e) in &edge_id {
         edge_ends[e as usize] = k;
     }
-    let mut cell_node: HashMap<u32, u32> = HashMap::new();
+    let mut cell_node: HashMap<u32, u32> = HashMap::default();
     for (a, secs) in node_sectors.iter().enumerate() {
         for &(_, c) in secs {
             cell_node.insert(c, a as u32);
@@ -682,7 +682,7 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill) -> (PolyMesh, 
     // separating quads around the node do not form simple fans). Rare;
     // merge the two sectors into one cell and look again.
     for _round in 0..20 {
-        let mut groups: HashMap<(u32, u32, u32), Vec<(u32, u32)>> = HashMap::new();
+        let mut groups: HashMap<(u32, u32, u32), Vec<(u32, u32)>> = HashMap::default();
         for (f, nodes) in face_nodes.iter().enumerate() {
             let [t1, t2] = face_tets[f];
             if t2 == NONE {
@@ -710,7 +710,7 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill) -> (PolyMesh, 
             break;
         }
         merges.sort_unstable();
-        let mut done = std::collections::HashSet::new();
+        let mut done = crate::HashSet::default();
         for (a, keep, gone) in merges {
             if !done.insert(a) {
                 continue; // one merge per node per round
@@ -762,7 +762,7 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill) -> (PolyMesh, 
     };
 
     // ---- points
-    let mut pts = Points { pos: Vec::new(), id: HashMap::new() };
+    let mut pts = Points { pos: Vec::new(), id: HashMap::default() };
     let layer_c = |pts: &mut Points, k: u32, t: u32| {
         let tri = wall.tris[t as usize];
         pts.get(Key::LayerCentroid(k, t), || centroid(&[lpos(k, tri[0]), lpos(k, tri[1]), lpos(k, tri[2])]))
@@ -917,7 +917,7 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill) -> (PolyMesh, 
             }
             for u in [v, w] {
                 let (s0, s1) = (sv(u, t0), sv(u, t1));
-                if s0 == s1 {
+                if layer_cell(k, u, s0) == layer_cell(k, u, s1) {
                     continue;
                 }
                 let poly = vec![
@@ -936,7 +936,7 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill) -> (PolyMesh, 
     // ---- corner-region quads on tet faces: boundary ones (towards core or
     // layers) and interior ones between two sectors of the same node.
     // Key: (node, from cell, to cell); quads wound out of `from`.
-    let mut quads: HashMap<(u32, u32, u32), Vec<Quad>> = HashMap::new();
+    let mut quads: HashMap<(u32, u32, u32), Vec<Quad>> = HashMap::default();
     let wind = |a: u32, x: u32, y: u32, dir: [f64; 3]| {
         let n = cross(sub(npos(x), npos(a)), sub(npos(y), npos(a)));
         if dot(n, dir) >= 0.0 {

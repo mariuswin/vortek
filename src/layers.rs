@@ -33,15 +33,24 @@ use crate::stl::TriSurface;
 
 /// Adjacent faces must see a normal at least this well (cos of ~87 deg).
 const MIN_VISIBILITY: f64 = 0.05;
-const SMOOTH_ITERATIONS: usize = 5;
+const SMOOTH_ITERATIONS: usize = 10;
 const SMOOTH_KEEP: f64 = 0.9;
+/// Concave sharp edges: wall edges whose faces meet at more than this
+/// angle with the fluid on the inside of the bend.
+const CONCAVE_ANGLE_DEG: f64 = 30.0;
+/// How far around them (in stack heights) normals may lean further.
+const CONCAVE_ZONE_STACKS: f64 = 1.5;
+const CONCAVE_MIN_VISIBILITY: f64 = 0.6;
 const MAX_STRETCH: f64 = 2.0;
 /// A layer stack may fill at most this fraction of the free distance in
 /// front of the wall (two walls facing each other share the gap).
 const PROXIMITY_FILL: f64 = 0.45;
 /// Largest change of the thickness factor between neighbouring vertices.
 const MAX_SIGMA_STEP: f64 = 0.15;
-const MIN_SIGMA: f64 = 0.05;
+/// How far compression may go. Very low only where the geometry forces it,
+/// e.g. a sharp trailing edge standing on a wall, where the layers in effect
+/// end.
+const MIN_SIGMA: f64 = 0.005;
 const COMPRESSION_ROUNDS: usize = 30;
 
 /// Prisms (layer, wall triangle) with a non-positive corner tetrahedron.
@@ -134,6 +143,8 @@ pub struct LayerReport {
     pub max_stretch: f64,
     /// Smoothing steps rejected by the visibility constraint.
     pub smoothing_rejected: usize,
+    /// Vertices close to a concave sharp edge, where normals may lean more.
+    pub n_concave_zone: usize,
     pub n_prisms: usize,
     /// Prisms with a non-positive corner tetrahedron.
     pub n_bad_prisms: usize,
@@ -154,8 +165,8 @@ impl std::fmt::Display for LayerReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         writeln!(
             f,
-            "normals: min visibility {:.3}, {} invisible, max stretch {:.3}, {} smoothing steps rejected",
-            self.min_visibility, self.n_invisible, self.max_stretch, self.smoothing_rejected
+            "normals: min visibility {:.3}, {} invisible, max stretch {:.3}, {} smoothing steps rejected, {} vertices near concave edges",
+            self.min_visibility, self.n_invisible, self.max_stretch, self.smoothing_rejected, self.n_concave_zone
         )?;
         writeln!(
             f,
@@ -194,6 +205,56 @@ pub fn most_normal(ns: &[[f64; 3]]) -> Option<[f64; 3]> {
 
 fn visibility(n: [f64; 3], faces: &[[f64; 3]]) -> f64 {
     faces.iter().map(|f| dot(n, *f)).fold(f64::INFINITY, f64::min)
+}
+
+/// Vertices within `radius` (along the wall) of a concave sharp edge.
+fn concave_zone(wall: &TriSurface, fnorm: &[[f64; 3]], radius: f64) -> Vec<bool> {
+    let nv = wall.points.len();
+    let cos_sharp = CONCAVE_ANGLE_DEG.to_radians().cos();
+    let mut by_edge: crate::HashMap<(u32, u32), Vec<usize>> = crate::HashMap::default();
+    for (t, tri) in wall.tris.iter().enumerate() {
+        for k in 0..3 {
+            let (a, b) = (tri[k], tri[(k + 1) % 3]);
+            by_edge.entry((a.min(b), a.max(b))).or_default().push(t);
+        }
+    }
+    let mut dist = vec![f64::INFINITY; nv];
+    let mut heap = std::collections::BinaryHeap::new();
+    for (&(a, b), ts) in &by_edge {
+        if ts.len() != 2 || dot(fnorm[ts[0]], fnorm[ts[1]]) > cos_sharp {
+            continue;
+        }
+        // Concave: the far corner of one face lies on the fluid side of the
+        // other face (normals point into the fluid).
+        let far = *wall.tris[ts[1]].iter().find(|&&x| x != a && x != b).unwrap();
+        if dot(fnorm[ts[0]], sub(wall.points[far as usize], wall.points[a as usize])) > 0.0 {
+            for v in [a, b] {
+                dist[v as usize] = 0.0;
+                heap.push((std::cmp::Reverse(0u64), v));
+            }
+        }
+    }
+    // Dijkstra along wall edges, distances as fixed point for the heap.
+    let mut nb: Vec<Vec<u32>> = vec![Vec::new(); nv];
+    for &(a, b) in by_edge.keys() {
+        nb[a as usize].push(b);
+        nb[b as usize].push(a);
+    }
+    let scale_fp = 1e12 / radius.max(1e-300);
+    while let Some((std::cmp::Reverse(d), v)) = heap.pop() {
+        let d = d as f64 / scale_fp;
+        if d > dist[v as usize] {
+            continue;
+        }
+        for &w in &nb[v as usize] {
+            let nd = d + norm(sub(wall.points[w as usize], wall.points[v as usize]));
+            if nd < dist[w as usize] && nd <= radius {
+                dist[w as usize] = nd;
+                heap.push((std::cmp::Reverse((nd * scale_fp) as u64), w));
+            }
+        }
+    }
+    dist.iter().map(|d| d.is_finite()).collect()
 }
 
 /// Signed volume of a tetrahedron, times six.
@@ -236,7 +297,14 @@ pub fn grow(wall: &TriSurface, spec: &LayerSpec) -> (Layers, LayerReport) {
         vis[v] = visibility(n, &vfaces[v]);
     }
 
-    // 2. Constrained smoothing.
+    // 2. Constrained smoothing. Near concave sharp edges (a wing meeting a
+    //    wall) the columns have to lean away from the corner, up to 45 deg
+    //    right next to it, or the layers of the two walls grow into each
+    //    other. Inside that zone the smoothed normal may tilt until the
+    //    worst adjacent face sees it at CONCAVE_MIN_VISIBILITY; elsewhere it
+    //    keeps SMOOTH_KEEP of the vertex's own visibility.
+    let zone = concave_zone(wall, &fnorm, CONCAVE_ZONE_STACKS * spec.heights()[spec.layers as usize]);
+    report.n_concave_zone = zone.iter().filter(|&&z| z).count();
     for _ in 0..SMOOTH_ITERATIONS {
         let old = normals.clone();
         for v in 0..nv {
@@ -248,7 +316,8 @@ pub fn grow(wall: &TriSurface, spec: &LayerSpec) -> (Layers, LayerReport) {
                 s = add(s, old[w as usize]);
             }
             let Some(s) = normalize(s) else { continue };
-            if visibility(s, &vfaces[v]) >= SMOOTH_KEEP * vis[v] {
+            let floor = if zone[v] { (SMOOTH_KEEP * vis[v]).min(CONCAVE_MIN_VISIBILITY) } else { SMOOTH_KEEP * vis[v] };
+            if visibility(s, &vfaces[v]) >= floor.max(MIN_VISIBILITY) {
                 normals[v] = s;
             } else {
                 report.smoothing_rejected += 1;
@@ -399,7 +468,7 @@ pub fn layer_mesh(l: &Layers) -> PolyMesh {
     let pt = |k: u32, v: u32| k * nv + v;
 
     // Triangles across each wall edge, keyed by the directed edge.
-    let mut across = std::collections::HashMap::new();
+    let mut across = crate::HashMap::default();
     for (t, tri) in l.wall.tris.iter().enumerate() {
         for i in 0..3 {
             across.insert((tri[i], tri[(i + 1) % 3]), t as u32);

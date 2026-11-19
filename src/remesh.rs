@@ -19,7 +19,7 @@
 use crate::bvh::TriangleBvh;
 use crate::geom::{add, cross, dot, norm, normalize, scale, sub};
 use crate::stl::TriSurface;
-use std::collections::{HashMap, HashSet};
+use crate::{HashMap, HashSet};
 
 const NONE: u32 = u32::MAX;
 
@@ -53,7 +53,7 @@ enum Kind {
 /// Merge coincident STL vertices (within `tol`) and drop triangles that
 /// collapse in the process.
 pub fn weld(surface: &TriSurface, tol: f64) -> TriSurface {
-    let mut map: HashMap<[i64; 3], u32> = HashMap::new();
+    let mut map: HashMap<[i64; 3], u32> = HashMap::default();
     let mut points = Vec::new();
     let mut remap = Vec::with_capacity(surface.points.len());
     for p in &surface.points {
@@ -130,7 +130,7 @@ impl Adj {
         }
         let mut fill = start.clone();
         let mut vt = vec![0u32; start[nv]];
-        let mut edges: HashMap<(u32, u32), EdgeTris> = HashMap::with_capacity(tris.len() * 3 / 2);
+        let mut edges: HashMap<(u32, u32), EdgeTris> = HashMap::with_capacity_and_hasher(tris.len() * 3 / 2, Default::default());
         for (ti, t) in tris.iter().enumerate() {
             for k in 0..3 {
                 let v = t[k] as usize;
@@ -191,6 +191,9 @@ pub struct RemeshStats {
     /// Largest distance from an input vertex to the result: how much of
     /// the input shape (mainly sharp edges and corners) got lost.
     pub max_input_deviation: f64,
+    /// Edges between two triangles facing almost opposite ways (folds).
+    /// Must be zero; layers cannot grow from a folded wall.
+    pub folds: usize,
     /// What the orientation fix on the input did.
     pub orient: crate::heal::OrientStats,
 }
@@ -225,7 +228,7 @@ impl std::fmt::Display for RemeshStats {
             .map(|(k, n)| format!("{k}:{n}"))
             .collect();
         writeln!(f, "valence {}", v.join(" "))?;
-        writeln!(f, "max input deviation {:.3e}", self.max_input_deviation)?;
+        writeln!(f, "max input deviation {:.3e}, {} folds", self.max_input_deviation, self.folds)?;
         write!(
             f,
             "input: {} pieces, {} triangles re-wound, {} pieces turned inside out",
@@ -245,7 +248,7 @@ pub fn remesh(input: &TriSurface, settings: &RemeshSettings) -> (TriSurface, Rem
     // Features on the input.
     let cos_feat = settings.feature_angle_deg.to_radians().cos();
     let adj = Adj::build(welded.points.len(), &welded.tris);
-    let mut feat = HashSet::new();
+    let mut feat = HashSet::default();
     let mut segments = Vec::new();
     for (&(a, b), e) in &adj.edges {
         let sharp = if e.n != 2 {
@@ -325,7 +328,7 @@ impl Work {
                 angle_sum[t[k] as usize] += (dot(a, b) / (norm(a) * norm(b))).clamp(-1.0, 1.0).acos();
             }
         }
-        let mut feat_nb: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut feat_nb: HashMap<u32, Vec<u32>> = HashMap::default();
         for &(a, b) in &self.feat {
             feat_nb.entry(a).or_default().push(b);
             feat_nb.entry(b).or_default().push(a);
@@ -590,22 +593,25 @@ impl Work {
 
     fn smooth_and_project(&mut self, bvh: &TriangleBvh, segments: &[[[f64; 3]; 2]]) {
         let adj = Adj::build(self.pos.len(), &self.tris);
-        let mut feat_nb: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut feat_nb: HashMap<u32, Vec<u32>> = HashMap::default();
         for &(a, b) in &self.feat {
             feat_nb.entry(a).or_default().push(b);
             feat_nb.entry(b).or_default().push(a);
         }
-        let mut new = self.pos.clone();
+        // Gauss-Seidel: each vertex moves in place, and only if no triangle
+        // around it flips or degenerates. Without the check a vertex next to
+        // a fixed corner can be pushed past the opposite edge, folding a
+        // triangle over its neighbours.
         for v in 0..self.pos.len() as u32 {
             let p = self.pos[v as usize];
-            match self.kind[v as usize] {
-                Kind::Corner => {}
+            let target = match self.kind[v as usize] {
+                Kind::Corner => continue,
                 Kind::Feature => {
                     let Some(nb) = feat_nb.get(&v).filter(|nb| nb.len() == 2) else {
                         continue;
                     };
                     let mid = scale(add(self.pos[nb[0] as usize], self.pos[nb[1] as usize]), 0.5);
-                    new[v as usize] = closest_on_segments(segments, mid);
+                    closest_on_segments(segments, mid)
                 }
                 Kind::Smooth => {
                     let ring = adj.ring(&self.tris, v);
@@ -624,13 +630,25 @@ impl Work {
                     let Some(n) = normalize(n) else { continue };
                     let d = sub(c, p);
                     let moved = add(p, sub(d, scale(n, dot(n, d))));
-                    if let Some(hit) = bvh.closest_point(moved) {
-                        new[v as usize] = hit.point;
+                    match bvh.closest_point(moved) {
+                        Some(hit) => hit.point,
+                        None => continue,
                     }
                 }
+            };
+            let before: Vec<Option<[f64; 3]>> =
+                adj.tris_of(v).iter().map(|&t| normalize(tri_normal(&self.pos, self.tris[t as usize]))).collect();
+            self.pos[v as usize] = target;
+            let ok = adj.tris_of(v).iter().zip(&before).all(|(&t, b)| {
+                match (normalize(tri_normal(&self.pos, self.tris[t as usize])), b) {
+                    (Some(a), Some(b)) => dot(a, *b) > 0.5,
+                    _ => false,
+                }
+            });
+            if !ok {
+                self.pos[v as usize] = p;
             }
         }
-        self.pos = new;
     }
 
     fn compact(&mut self) {
@@ -680,6 +698,17 @@ impl Work {
         let lens: Vec<f64> = adj.edges.keys().map(|&(a, b)| self.len(a, b) / l).collect();
         let n_e = lens.len().max(1) as f64;
         let in_band = lens.iter().filter(|&&r| (0.8..=4.0 / 3.0).contains(&r)).count();
+        let folds = adj
+            .edges
+            .values()
+            .filter(|e| e.n == 2)
+            .filter(|e| {
+                match (normalize(tri_normal(&self.pos, self.tris[e.t[0] as usize])), normalize(tri_normal(&self.pos, self.tris[e.t[1] as usize]))) {
+                    (Some(a), Some(b)) => dot(a, b) < -0.9,
+                    _ => true,
+                }
+            })
+            .count();
         let mut valence = vec![0usize; 13];
         for v in 0..self.pos.len() as u32 {
             valence[adj.ring(&self.tris, v).len().min(12)] += 1;
@@ -710,6 +739,7 @@ impl Work {
             frac_in_band: in_band as f64 / n_e,
             valence,
             max_input_deviation: dev,
+            folds,
             orient: crate::heal::OrientStats::default(),
         }
     }
@@ -745,7 +775,7 @@ mod tests {
 
     /// Every edge in exactly two triangles, used once in each direction.
     fn assert_closed_manifold(s: &TriSurface) {
-        let mut directed: HashMap<(u32, u32), u32> = HashMap::new();
+        let mut directed: HashMap<(u32, u32), u32> = HashMap::default();
         for t in &s.tris {
             for k in 0..3 {
                 *directed.entry((t[k], t[(k + 1) % 3])).or_insert(0) += 1;
@@ -758,7 +788,7 @@ mod tests {
     }
 
     fn euler(s: &TriSurface) -> i64 {
-        let mut e = HashSet::new();
+        let mut e = HashSet::default();
         for t in &s.tris {
             for k in 0..3 {
                 e.insert(ek(t[k], t[(k + 1) % 3]));
@@ -781,6 +811,7 @@ mod tests {
         assert_closed_manifold(&out);
         assert_eq!(euler(&out), 2, "topology changed");
         assert_eq!(st.n_feature_edges, 0);
+        assert_eq!(st.folds, 0);
         assert!(st.frac_in_band > 0.9, "{st}");
         assert!(st.min_angle_deg > 20.0, "{st}");
         assert!(st.frac_below_30 < 0.02, "{st}");
@@ -827,5 +858,16 @@ mod tests {
         assert_closed_manifold(&out);
         // Every input vertex, the apex included, is still on the result.
         assert!(st.max_input_deviation < 0.01, "{st}");
+    }
+
+    #[test]
+    fn same_input_same_output() {
+        // Every standard HashMap gets its own random seed, even within one
+        // process, so this would fail if one crept back in.
+        let input = load("cone");
+        let (a, _) = remesh(&input, &RemeshSettings::new(0.05));
+        let (b, _) = remesh(&input, &RemeshSettings::new(0.05));
+        assert_eq!(a.points, b.points);
+        assert_eq!(a.tris, b.tris);
     }
 }

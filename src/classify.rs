@@ -323,7 +323,7 @@ mod tests {
         let (tree, _bvh, ortho, cut) = setup(&s);
         let class = flood_fill(&tree, &ortho, &cut, [1.9, 1.9, 1.9], &[[0.0; 3]]).unwrap();
 
-        let mut counts = std::collections::HashMap::new();
+        let mut counts = crate::HashMap::default();
         for (c, k) in tree.cells().iter().zip(class.iter()) {
             *counts.entry(*k).or_insert(0) += 1;
             let center = tree.cell_center(c);

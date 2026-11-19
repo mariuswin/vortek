@@ -46,7 +46,11 @@ pub struct GapBoundary {
     pub holes: Vec<[f64; 3]>,
 }
 
-pub fn gap_boundary(core: &PolyMesh, layers: &Layers, layer_mesh: &PolyMesh) -> GapBoundary {
+/// The gap's boundary for TetGen. Hole points mark the enclosed regions
+/// that must stay empty: in external flow (`internal == false`) the inside
+/// of every body, in internal flow every connected piece of the hex core.
+/// Whatever is outside the boundary altogether TetGen removes by itself.
+pub fn gap_boundary(core: &PolyMesh, layers: &Layers, layer_mesh: &PolyMesh, internal: bool) -> GapBoundary {
     let mut b = GapBoundary {
         points: Vec::new(),
         source: Vec::new(),
@@ -55,7 +59,7 @@ pub fn gap_boundary(core: &PolyMesh, layers: &Layers, layer_mesh: &PolyMesh) -> 
         holes: Vec::new(),
     };
     let add_faces = |mesh: &PolyMesh, patch: usize, mark: u32, b: &mut GapBoundary| {
-        let mut id = std::collections::HashMap::new();
+        let mut id = crate::HashMap::default();
         let p = &mesh.patches[patch];
         for f in p.start..p.start + p.size {
             let facet = mesh.faces[f]
@@ -75,6 +79,32 @@ pub fn gap_boundary(core: &PolyMesh, layers: &Layers, layer_mesh: &PolyMesh) -> 
     add_faces(core, PATCH_GAP, MARK_CORE, &mut b);
     add_faces(layer_mesh, PATCH_TOP, MARK_LAYER, &mut b);
 
+    if internal {
+        // The core is enclosed by the gap: one hole per connected piece of
+        // it, at the centre of one of its cells.
+        let n = core.n_cells;
+        let mut parent: Vec<usize> = (0..n).collect();
+        fn find(p: &mut [usize], mut x: usize) -> usize {
+            while p[x] != x {
+                p[x] = p[p[x]];
+                x = p[x];
+            }
+            x
+        }
+        for f in 0..core.neighbour.len() {
+            let (a, c) = (find(&mut parent, core.owner[f] as usize), find(&mut parent, core.neighbour[f] as usize));
+            parent[a] = c;
+        }
+        let centres = crate::check::geometry(core).cell_centres;
+        let mut seen = crate::HashSet::default();
+        for c in 0..n {
+            if seen.insert(find(&mut parent, c)) {
+                b.holes.push(centres[c]);
+            }
+        }
+        return b;
+    }
+
     // One hole per connected piece of the wall: a wall vertex is inside the
     // closed layer-top surface around it.
     let nv = layers.wall.points.len();
@@ -92,7 +122,7 @@ pub fn gap_boundary(core: &PolyMesh, layers: &Layers, layer_mesh: &PolyMesh) -> 
             parent[a] = c;
         }
     }
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = crate::HashSet::default();
     for v in 0..nv {
         if seen.insert(find(&mut parent, v)) {
             b.holes.push(layers.wall.points[v]);
@@ -262,7 +292,7 @@ pub const PATCH_TO_CORE: usize = 1;
 /// touches the layer top and the side that touches the core.
 pub fn tet_mesh(fill: &TetFill) -> PolyMesh {
     let mut b = Builder::new(&[("to_layers", PatchKind::Patch), ("to_core", PatchKind::Patch)]);
-    let mut open: std::collections::HashMap<[u32; 3], (u32, [u32; 3])> = std::collections::HashMap::new();
+    let mut open: crate::HashMap<[u32; 3], (u32, [u32; 3])> = crate::HashMap::default();
     for (c, t) in fill.tets.iter().enumerate() {
         let [a, bb, cc, d] = *t;
         // Outward faces of a positive tet.

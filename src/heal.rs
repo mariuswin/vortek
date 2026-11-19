@@ -8,7 +8,7 @@
 
 use crate::geom::{cross, dot};
 use crate::stl::TriSurface;
-use std::collections::HashMap;
+use crate::HashMap;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct OrientStats {
@@ -23,7 +23,7 @@ pub struct OrientStats {
 /// triangles do not propagate orientation; open pieces keep the winding
 /// of their first triangle since they have no inside.
 pub fn orient_outward(s: &mut TriSurface) -> OrientStats {
-    let mut edge_tris: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
+    let mut edge_tris: HashMap<(u32, u32), Vec<u32>> = HashMap::default();
     for (t, tri) in s.tris.iter().enumerate() {
         for k in 0..3 {
             let (a, b) = (tri[k], tri[(k + 1) % 3]);

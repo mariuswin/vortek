@@ -14,7 +14,7 @@
 
 use crate::geom::{add, cross, dot, norm, scale, sub};
 use crate::polymesh::PolyMesh;
-use std::collections::HashMap;
+use crate::HashMap;
 
 const MAX_LISTED: usize = 20;
 
@@ -183,7 +183,7 @@ pub fn check(mesh: &PolyMesh) -> CheckReport {
             cell_faces[mesh.neighbour[f] as usize].push((f, false));
         }
     }
-    let mut edges: HashMap<(u32, u32), i32> = HashMap::new();
+    let mut edges: HashMap<(u32, u32), i32> = HashMap::default();
     for (c, faces) in cell_faces.iter().enumerate() {
         if faces.len() < 4 {
             r.error(format!("cell {c} has only {} faces", faces.len()));
@@ -239,7 +239,7 @@ pub fn check(mesh: &PolyMesh) -> CheckReport {
     }
 
     // Boundary manifoldness.
-    let mut bedges: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut bedges: HashMap<(u32, u32), u32> = HashMap::default();
     for face in &mesh.faces[ni..] {
         for k in 0..face.len() {
             let (p, q) = (face[k], face[(k + 1) % face.len()]);

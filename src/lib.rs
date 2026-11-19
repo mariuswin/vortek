@@ -25,6 +25,15 @@ pub mod tetfill;
 pub mod dual;
 pub mod optimize;
 
+/// Hash map with a fixed hasher. The standard one seeds its hasher randomly
+/// per process, so iterating over it visits entries in a different order on
+/// every run, and so would the mesher's decisions. The same input has to
+/// give the same mesh, so the crate uses this everywhere.
+pub type HashMap<K, V> = std::collections::HashMap<K, V, FixedState>;
+/// Hash set with a fixed hasher, see [`HashMap`].
+pub type HashSet<K> = std::collections::HashSet<K, FixedState>;
+pub type FixedState = std::hash::BuildHasherDefault<std::collections::hash_map::DefaultHasher>;
+
 /// Axis-aligned bounding box. Used all over the place (octree leaves, triangle
 /// query acceleration), so it stays a plain `Copy` type rather than being
 /// wrapped in something clever.

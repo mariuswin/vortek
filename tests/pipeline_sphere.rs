@@ -44,7 +44,7 @@ fn coarse_sphere_end_to_end() {
     let core = polymesh::core_mesh(&tree, &Orthotree::build(&tree), &class);
 
     let work = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pipeline_sphere");
-    let boundary = tetfill::gap_boundary(&core, &lay, &lmesh);
+    let boundary = tetfill::gap_boundary(&core, &lay, &lmesh, false);
     let fill = tetfill::run_tetgen(&boundary, &work, 1.3).unwrap();
 
     let (mut mesh, rep) = dual::assemble(&core, &lay, &fill);

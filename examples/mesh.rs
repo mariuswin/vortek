@@ -1,6 +1,6 @@
 //! Mesh one closed surface, start to finish.
 //!
-//!     cargo run --release --example mesh -- <geometry> [first_layer_height]
+//!     cargo run --release --example mesh -- <geometry> [first_layer_height] [--inside x,y,z]
 //!
 //! `<geometry>` is either a path to an STL file (ascii or binary, plain or
 //! gzipped) or the name of one of the reference geometries in
@@ -8,9 +8,12 @@
 //! layer height defaults to 1/250 of the body size; everything else comes
 //! from the defaults in `MeshSettings`.
 //!
-//! The body sits in the middle of a cube four times its size and the flow
-//! is outside (the material point is a corner of that cube). TetGen has to
-//! be on the PATH, or named by the TETGEN environment variable.
+//! By default the flow is outside the surface: the body sits in the middle
+//! of a cube four times its size, and a corner of that cube is in the
+//! fluid. With `--inside x,y,z` the flow is inside the surface instead (a
+//! duct, a box around a model) and the given point must lie in the fluid.
+//! TetGen has to be on the PATH, or named by the TETGEN environment
+//! variable.
 //!
 //! Output goes to `tests/output/<name>/`:
 //!
@@ -31,9 +34,21 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<String> = std::env::args().collect();
-    let Some(geometry) = args.get(1) else {
-        eprintln!("usage: mesh <stl file or reference name> [first_layer_height]");
+    // Positional arguments, and the point for internal flow.
+    let mut args: Vec<String> = Vec::new();
+    let mut inside: Option<[f64; 3]> = None;
+    let mut it = std::env::args().skip(1);
+    while let Some(a) = it.next() {
+        if a == "--inside" {
+            let v: Vec<f64> = it.next().unwrap_or_default().split(',').map(|x| x.trim().parse()).collect::<Result<_, _>>()?;
+            let [x, y, z] = v[..] else { return Err("--inside wants three numbers, x,y,z".into()) };
+            inside = Some([x, y, z]);
+        } else {
+            args.push(a);
+        }
+    }
+    let Some(geometry) = args.first() else {
+        eprintln!("usage: mesh <stl file or reference name> [first_layer_height] [--inside x,y,z]");
         std::process::exit(2);
     };
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -46,15 +61,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (input, _) = stl::read_stl_file(&path)?;
     let bb = input.bbox().ok_or("the STL file has no triangles")?;
     let (size, centre) = (bb.size(), bb.center());
-    let domain = Aabb::from_center_size(centre, [4.0 * size; 3]);
-    let first: f64 = args.get(2).map(|s| s.parse()).transpose()?.unwrap_or(size / 250.0);
+    // External flow: a cube four times the body. Internal flow: a cube just
+    // around the surface, everything outside it is solid anyway.
+    let domain = Aabb::from_center_size(centre, [if inside.is_some() { 1.02 } else { 4.0 } * size; 3]);
+    let first: f64 = args.get(1).map(|s| s.parse()).transpose()?.unwrap_or(size / 250.0);
     let settings = MeshSettings::new(first);
     let sizing = Sizing::derive(&settings, domain.size())?;
     println!("{name}: {} triangles, first layer {first:.3e}\n{sizing}\n", input.num_tris());
 
     // 1. Wall: heal and remesh to the wall cell size.
     let t = Instant::now();
-    let (wall, rs) = remesh::remesh(&input, &remesh::RemeshSettings::new(sizing.surface_size));
+    let (mut wall, rs) = remesh::remesh(&input, &remesh::RemeshSettings::new(sizing.surface_size));
+    // The remesher points the normals out of the enclosed volume. Layers
+    // grow along them, so for internal flow they have to point inwards.
+    if inside.is_some() {
+        for t in &mut wall.tris {
+            t.swap(1, 2);
+        }
+    }
     step("wall", t, format!("{} triangles, {:.0}% of edges within 20% of target", rs.n_tris, 100.0 * rs.frac_in_band));
 
     // 2. Prism layers.
@@ -64,8 +88,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     step(
         "layers",
         t,
-        format!("{} prisms, {} invalid, {} vertices compressed", lrep.n_prisms, lrep.n_bad_prisms, lrep.n_compressed),
+        format!(
+            "{} prisms, {} invalid, {} vertices compressed, {} near concave edges",
+            lrep.n_prisms, lrep.n_bad_prisms, lrep.n_compressed, lrep.n_concave_zone
+        ),
     );
+
+    if lrep.n_bad_prisms > 0 {
+        println!("{lrep}");
+    }
 
     // 3. Hex core: refine, find the fluid, carve room for layers and transition.
     let t = Instant::now();
@@ -73,11 +104,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let top_bvh = TriangleBvh::build(&lay.top_surface());
     let mut tree = classify::refine_near_surface(&domain, &wall_bvh, &sizing);
     let cut = classify::mark_cut(&tree, &wall_bvh);
-    let material_point = [domain.min[0] + 0.01 * size, domain.min[1] + 0.01 * size, domain.min[2] + 0.01 * size];
-    // If the body's centre is clearly inside, the flood must never reach it.
-    let must_be_solid = match InsideOracle::from_surface(&wall).classify(centre) {
-        Side::Inside => vec![centre],
-        _ => vec![],
+    let corner = [domain.min[0] + 0.01 * size, domain.min[1] + 0.01 * size, domain.min[2] + 0.01 * size];
+    let material_point = inside.unwrap_or(corner);
+    // External flow: if the body's centre is clearly inside it, the flood
+    // must never reach it. Internal flow: the domain corner is outside.
+    let must_be_solid = match inside {
+        Some(_) => vec![corner],
+        None => match InsideOracle::from_surface(&wall).classify(centre) {
+            Side::Inside => vec![centre],
+            _ => vec![],
+        },
     };
     let mut class = classify::flood_fill(&tree, &Orthotree::build(&tree), &cut, material_point, &must_be_solid)?;
     classify::carve_gap_multi(&tree, &[(&wall_bvh, sizing.keep_out), (&top_bvh, sizing.top_clearance)], &mut class);
@@ -87,7 +123,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 4. Fill the gap between layers and core with tets.
     let t = Instant::now();
-    let boundary = tetfill::gap_boundary(&core, &lay, &layer_mesh);
+    let boundary = tetfill::gap_boundary(&core, &lay, &layer_mesh, inside.is_some());
     let fill = tetfill::run_tetgen(&boundary, &out.join("tetgen"), 1.3)?;
     let tet_mesh = tetfill::tet_mesh(&fill);
     step("gap fill", t, format!("{} tets", fill.tets.len()));
@@ -119,12 +155,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         q.max_skewness,
         q.bad_pyramid_faces.len()
     );
+    if !q.bad_pyramid_faces.is_empty() || q.max_non_ortho_deg > 70.0 {
+        // Where the trouble is: which kinds of cell meet at the bad faces,
+        // and a few places.
+        let kind = |c: u32| {
+            let c = c as usize;
+            if c < drep.core_cells {
+                "hex"
+            } else if c < first_transition {
+                "layer"
+            } else {
+                "poly"
+            }
+        };
+        let g = check::geometry(&mesh);
+        let mut by: std::collections::BTreeMap<String, usize> = Default::default();
+        let mut bad: Vec<usize> = q.bad_pyramid_faces.clone();
+        bad.extend(&q.severe_non_ortho_faces);
+        bad.sort_unstable();
+        bad.dedup();
+        for &f in &bad {
+            let n = if f < mesh.neighbour.len() { kind(mesh.neighbour[f]) } else { "boundary" };
+            *by.entry(format!("{}-{}", kind(mesh.owner[f]), n)).or_insert(0) += 1;
+        }
+        println!("bad faces (pyramid or > 70 deg) by cells: {by:?}");
+        for &f in bad.iter().step_by((bad.len() / 8).max(1)).take(8) {
+            let c = g.face_centres[f];
+            println!("   at [{:.4}, {:.4}, {:.4}]", c[0], c[1], c[2]);
+        }
+    }
     foam::write_case(&out.join("mesh"), &mesh)?;
 
     debug::render_surface_png(&out.join("wall.png"), &wall, [-1.0, -0.7, -0.5], 1200, 900)?;
     for (axis, tag) in [(1usize, "y"), (2, "z")] {
         let (ua, va) = [(1, 2), (0, 2), (0, 1)][axis];
-        let half = 0.7 * size;
+        let half = if inside.is_some() { 0.52 } else { 0.7 } * size;
         let cut_at = centre[axis] + 1e-7 * size; // just off the octree planes
         let window = ((centre[ua] - half, centre[ua] + half), (centre[va] - half, centre[va] + half));
         debug::slice_meshes_png(
