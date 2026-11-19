@@ -96,6 +96,71 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         tetfill::min_dihedral_deg(&fill),
     );
 
+    // One mesh.
+    let t = Instant::now();
+    let (mesh, drep) = hexcoremesher::dual::assemble(&core, &lay, &fill);
+    let mcheck = check::check(&mesh);
+    println!("\n-- dual + assembly {:.2?}: {drep:?}\n{mcheck}", t.elapsed());
+    foam::write_case(&out.join("mesh"), &mesh)?;
+    let geo = check::geometry(&mesh);
+    let q = check::quality(&mesh, &geo);
+    let kind = |c: u32| {
+        if c < drep.core_cells as u32 {
+            "core"
+        } else if c < (drep.core_cells + drep.layer_cells) as u32 {
+            "layer"
+        } else {
+            "trans"
+        }
+    };
+    let mut by_kind: std::collections::BTreeMap<String, usize> = Default::default();
+    for &f in &q.bad_pyramid_faces {
+        let o = kind(mesh.owner[f]);
+        let n = if f < mesh.neighbour.len() { kind(mesh.neighbour[f]) } else { "bnd" };
+        let how = hexcoremesher::dual::FACE_KINDS[drep.face_kind[f] as usize];
+        *by_kind.entry(format!("{o}-{n} {how} ({}-gon)", mesh.faces[f].len().min(9))).or_insert(0) += 1;
+    }
+    let mut ortho_kind: std::collections::BTreeMap<String, usize> = Default::default();
+    for &f in &q.severe_non_ortho_faces {
+        let how = hexcoremesher::dual::FACE_KINDS[drep.face_kind[f] as usize];
+        *ortho_kind.entry(format!("{}-{} {how}", kind(mesh.owner[f]), kind(mesh.neighbour[f]))).or_insert(0) += 1;
+    }
+    if std::env::var("HCM_DEBUG").is_ok() {
+        let first = (drep.core_cells + drep.layer_cells) as u32;
+        let info = |c: u32| if c >= first { format!("{:?}", drep.trans_info[(c - first) as usize]) } else { kind(c).to_string() };
+        for &f in q.bad_pyramid_faces.iter().take(6) {
+            let (o, n) = (mesh.owner[f], mesh.neighbour[f]);
+            let fc = geo.face_centres[f];
+            let a = geo.face_areas[f];
+            let un = hexcoremesher::geom::normalize(a).unwrap();
+            let d = |c: u32| hexcoremesher::geom::dot(hexcoremesher::geom::sub(geo.cell_centres[c as usize], fc), un);
+            println!(
+                "   bad face {f}: {}-gon |A| {:.2e}; owner {o} {} behind by {:.3e}; nb {n} {} ahead by {:.3e}",
+                mesh.faces[f].len(),
+                hexcoremesher::geom::norm(a),
+                info(o),
+                -d(o),
+                info(n),
+                d(n)
+            );
+            if let (Some(i), Some(j)) = (drep.trans_info.get((o - first) as usize), drep.trans_info.get((n - first) as usize)) {
+                let (pa, pb) = (fill.points[i.0 as usize], fill.points[j.0 as usize]);
+                println!(
+                    "      nodes {:?} -> {:?}, centres {:?} / {:?}, face {:?}",
+                    pa, pb, geo.cell_centres[o as usize], geo.cell_centres[n as usize], fc
+                );
+            }
+        }
+    }
+    println!(
+        "   non-ortho max {:.1} mean {:.1}, >70: {:?}\n   bad pyramids {}: {:?}",
+        q.max_non_ortho_deg,
+        q.mean_non_ortho_deg,
+        ortho_kind,
+        q.bad_pyramid_faces.len(),
+        by_kind
+    );
+
     // Bookkeeping: the pieces plus the body must fill the domain exactly.
     let body: f64 = (0..wall.num_tris())
         .map(|t| {
@@ -141,6 +206,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             debug::slice_meshes_png(
                 &out.join(format!("{suffix}_{tag}.png")),
                 &[(&core, [30, 60, 140]), (&lmesh, [190, 40, 40]), (&tmesh, [30, 140, 60])],
+                axis,
+                c[axis] + 1e-7 * size,
+                (cu - half, cu + half),
+                (c[va] - half, c[va] + half),
+                900,
+            )?;
+            debug::slice_meshes_png(
+                &out.join(format!("mesh_{suffix}_{tag}.png")),
+                &[(&mesh, [20, 20, 30])],
                 axis,
                 c[axis] + 1e-7 * size,
                 (cu - half, cu + half),

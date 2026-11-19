@@ -238,6 +238,9 @@ pub fn core_mesh(tree: &Octree, ortho: &Orthotree, class: &[CellClass]) -> PolyM
 pub struct Builder {
     faces: Vec<(Vec<u32>, u32, Option<u32>, usize)>,
     patches: Vec<(String, PatchKind)>,
+    /// Optional per-face tag for diagnostics, set with `tag`.
+    tags: Vec<u8>,
+    current_tag: u8,
 }
 
 impl Builder {
@@ -245,7 +248,14 @@ impl Builder {
         Builder {
             faces: Vec::new(),
             patches: patches.iter().map(|(n, k)| (n.to_string(), *k)).collect(),
+            tags: Vec::new(),
+            current_tag: 0,
         }
+    }
+
+    /// Tag the faces added from now on (diagnostics only).
+    pub fn tag(&mut self, t: u8) {
+        self.current_tag = t;
     }
 
     /// Face between cells `from` and `to`, points ordered so the normal
@@ -258,19 +268,33 @@ impl Builder {
         } else {
             self.faces.push((pts, from, Some(to), usize::MAX));
         }
+        self.tags.push(self.current_tag);
     }
 
     /// Boundary face of `owner`, normal pointing out of it.
     pub fn boundary(&mut self, pts: Vec<u32>, owner: u32, patch: usize) {
         debug_assert!(patch < self.patches.len());
         self.faces.push((pts, owner, None, patch));
+        self.tags.push(self.current_tag);
     }
 
-    pub fn finish(mut self, points: Vec<[f64; 3]>, n_cells: usize) -> PolyMesh {
-        self.faces.sort_by_key(|f| match f.2 {
-            Some(n) => (0usize, f.1, n),
-            None => (1 + f.3, f.1, 0),
+    pub fn finish(self, points: Vec<[f64; 3]>, n_cells: usize) -> PolyMesh {
+        self.finish_tagged(points, n_cells).0
+    }
+
+    /// `finish`, plus the tags in final face order.
+    pub fn finish_tagged(mut self, points: Vec<[f64; 3]>, n_cells: usize) -> (PolyMesh, Vec<u8>) {
+        let mut order: Vec<usize> = (0..self.faces.len()).collect();
+        order.sort_by_key(|&i| {
+            let f = &self.faces[i];
+            match f.2 {
+                Some(n) => (0usize, f.1, n, i),
+                None => (1 + f.3, f.1, 0, i),
+            }
         });
+        let tags: Vec<u8> = order.iter().map(|&i| self.tags[i]).collect();
+        let mut slots: Vec<Option<(Vec<u32>, u32, Option<u32>, usize)>> = self.faces.drain(..).map(Some).collect();
+        self.faces = order.iter().map(|&i| slots[i].take().unwrap()).collect();
         let n_internal = self.faces.iter().filter(|f| f.2.is_some()).count();
         let mut patches: Vec<Patch> = self
             .patches
@@ -285,14 +309,15 @@ impl Builder {
             p.start = start;
             start += p.size;
         }
-        PolyMesh {
+        let mesh = PolyMesh {
             points,
             owner: self.faces.iter().map(|f| f.1).collect(),
             neighbour: self.faces[..n_internal].iter().map(|f| f.2.unwrap()).collect(),
             faces: self.faces.into_iter().map(|f| f.0).collect(),
             patches,
             n_cells,
-        }
+        };
+        (mesh, tags)
     }
 }
 

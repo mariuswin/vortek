@@ -123,7 +123,9 @@ pub fn check(mesh: &PolyMesh) -> CheckReport {
             r.error(format!("face {f}: owner {o} / neighbour {n} out of range"));
         } else if o >= n {
             r.error(format!("face {f}: owner {o} not below neighbour {n}"));
-        } else if (o, n) <= prev && f > 0 {
+        } else if (o, n) < prev && f > 0 {
+            // Equal pairs are fine: two cells may share several faces
+            // (a core hex whose two split faces border the same dual cell).
             r.error(format!("face {f}: ({o},{n}) breaks upper-triangular order after {prev:?}"));
         }
         prev = (o, n);
@@ -249,4 +251,115 @@ pub fn check(mesh: &PolyMesh) -> CheckReport {
         r.error(format!("{bad} boundary edges not shared by exactly two boundary faces"));
     }
     r
+}
+
+/// Geometry as OpenFOAM computes it, and the checks that depend on it.
+/// Face centre and area: triangle fan around the point average, area
+/// weighted. Cell centre: pyramids on the faces around the average of the
+/// face centres, volume weighted (primitiveMeshFaceCentresAndAreas /
+/// primitiveMeshCellCentresAndVols).
+pub struct Geometry {
+    pub face_centres: Vec<[f64; 3]>,
+    pub face_areas: Vec<[f64; 3]>,
+    pub cell_centres: Vec<[f64; 3]>,
+    pub cell_volumes: Vec<f64>,
+}
+
+pub fn geometry(mesh: &PolyMesh) -> Geometry {
+    let nf = mesh.faces.len();
+    let mut fc = Vec::with_capacity(nf);
+    let mut fa = Vec::with_capacity(nf);
+    for face in &mesh.faces {
+        let p: Vec<[f64; 3]> = face.iter().map(|&i| mesh.points[i as usize]).collect();
+        let est = scale(p.iter().fold([0.0; 3], |a, b| add(a, *b)), 1.0 / p.len() as f64);
+        let (mut sum_n, mut sum_a, mut sum_ac) = ([0.0; 3], 0.0, [0.0; 3]);
+        for k in 0..p.len() {
+            let (a, b) = (p[k], p[(k + 1) % p.len()]);
+            let n = cross(sub(b, a), sub(est, a));
+            let m = norm(n);
+            sum_n = add(sum_n, n);
+            sum_a += m;
+            sum_ac = add(sum_ac, scale(add(add(a, b), est), m));
+        }
+        fc.push(if sum_a > 0.0 { scale(sum_ac, 1.0 / (3.0 * sum_a)) } else { est });
+        fa.push(scale(sum_n, 0.5));
+    }
+    let nc = mesh.n_cells;
+    let mut est = vec![[0.0; 3]; nc];
+    let mut cnt = vec![0usize; nc];
+    let ni = mesh.neighbour.len();
+    for f in 0..nf {
+        let o = mesh.owner[f] as usize;
+        est[o] = add(est[o], fc[f]);
+        cnt[o] += 1;
+        if f < ni {
+            let n = mesh.neighbour[f] as usize;
+            est[n] = add(est[n], fc[f]);
+            cnt[n] += 1;
+        }
+    }
+    for c in 0..nc {
+        est[c] = scale(est[c], 1.0 / cnt[c].max(1) as f64);
+    }
+    let mut cc = vec![[0.0; 3]; nc];
+    let mut vol = vec![0.0; nc];
+    let add_pyr = |c: usize, f: usize, sign: f64, cc: &mut Vec<[f64; 3]>, vol: &mut Vec<f64>| {
+        let v3 = sign * dot(fa[f], sub(fc[f], est[c]));
+        let pc = add(scale(fc[f], 0.75), scale(est[c], 0.25));
+        cc[c] = add(cc[c], scale(pc, v3));
+        vol[c] += v3;
+    };
+    for f in 0..nf {
+        add_pyr(mesh.owner[f] as usize, f, 1.0, &mut cc, &mut vol);
+        if f < ni {
+            add_pyr(mesh.neighbour[f] as usize, f, -1.0, &mut cc, &mut vol);
+        }
+    }
+    for c in 0..nc {
+        cc[c] = if vol[c].abs() > 0.0 { scale(cc[c], 1.0 / vol[c]) } else { est[c] };
+        vol[c] /= 3.0;
+    }
+    Geometry { face_centres: fc, face_areas: fa, cell_centres: cc, cell_volumes: vol }
+}
+
+#[derive(Debug, Default)]
+pub struct Quality {
+    pub max_non_ortho_deg: f64,
+    pub mean_non_ortho_deg: f64,
+    pub n_non_ortho_70: usize,
+    /// Faces whose owner centre is not behind them or whose neighbour
+    /// centre is not in front (checkMesh "face pyramids").
+    pub bad_pyramid_faces: Vec<usize>,
+    /// Faces with non-orthogonality above 70 degrees.
+    pub severe_non_ortho_faces: Vec<usize>,
+}
+
+pub fn quality(mesh: &PolyMesh, g: &Geometry) -> Quality {
+    let mut q = Quality::default();
+    let ni = mesh.neighbour.len();
+    let mut sum = 0.0;
+    for f in 0..mesh.faces.len() {
+        let o = mesh.owner[f] as usize;
+        let a = g.face_areas[f];
+        let small = 1e-12 * norm(a) * norm(a).sqrt();
+        let mut ok = dot(a, sub(g.face_centres[f], g.cell_centres[o])) > small;
+        if f < ni {
+            let n = mesh.neighbour[f] as usize;
+            ok &= dot(a, sub(g.cell_centres[n], g.face_centres[f])) > small;
+            let d = sub(g.cell_centres[n], g.cell_centres[o]);
+            let c = dot(d, a) / (norm(d) * norm(a)).max(f64::MIN_POSITIVE);
+            let ang = c.clamp(-1.0, 1.0).acos().to_degrees();
+            sum += ang;
+            q.max_non_ortho_deg = q.max_non_ortho_deg.max(ang);
+            if ang > 70.0 {
+                q.n_non_ortho_70 += 1;
+                q.severe_non_ortho_faces.push(f);
+            }
+        }
+        if !ok {
+            q.bad_pyramid_faces.push(f);
+        }
+    }
+    q.mean_non_ortho_deg = sum / ni.max(1) as f64;
+    q
 }

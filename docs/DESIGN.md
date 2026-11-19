@@ -187,7 +187,26 @@ Closed surfaces only for now; symmetry planes and open geometry after M6.
 - Known layer failure: cone apex (26 deg half angle), 4 twisted prisms in
   the top layer. Needs local termination (M8).
 - `examples/pipeline.rs` runs everything; output in target/debug-out/<name>/.
-- Next: M6 dual conversion.
+- M6 dual conversion + assembly (`dual`): one polyMesh with core hexes,
+  poly-prism layer columns (median-dual polygons of the wall, lifted) and
+  median-dual transition cells. Decision A (2026-11-19): core faces on the
+  gap are split into dual pieces; edge midpoints go into neighbouring core
+  faces like hanging nodes.
+  Transition cells are built from corner regions (barycentric pieces of
+  tets). Boundary nodes on reflex edges of the gap boundary (where the fill
+  wraps round a protruding hex edge) get one cell per sector, else the
+  cell is L-shaped and fails checkMesh's face-pyramid test (plain dual:
+  5123 bad faces on the sphere). Sectors are grown from their boundary
+  triangles, then an alignment pass lines up the sector boundaries of
+  neighbouring nodes. Tried and dropped: splitting at concave edges too
+  (thin wedges), a purely geometric per-tet rule (sectors in pieces),
+  giving core corners to gap-side cells (jagged cells, 33k bad faces).
+  Result: all four closed geometries valid; checkMesh fails only on a few
+  dozen faces of ~0.9M (sphere 29 bad pyramids, 6 faces > 90 deg
+  non-orthogonal; car 8 and 3), all small faces between sector cells.
+- Next options: get those last faces to zero (bisector constraint facets
+  in the tet fill, or clipping wrap cells by the bisector plane), M7
+  sharp wall edges in the dual, M8 layer termination.
 
 ## Milestones
 
@@ -199,7 +218,8 @@ Closed surfaces only for now; symmetry planes and open geometry after M6.
 - M3.5 isotropic surface remesh to the wall cell size, sharp edges kept (done)
 - M4  prism layers on the sphere (no collision handling)   (done)
 - M5  gap tet fill via an external tet mesher               (done)
-- M6  dual conversion + polyMesh writer: first end-to-end poly-hexcore
+- M6  dual conversion + polyMesh writer: first end-to-end poly-hexcore (done,
+      a few dozen bad faces left)
       sphere
 - M7  feature edges/corners in the dual, curvature-adaptive remesh
 - M8  collision handling and local layer termination

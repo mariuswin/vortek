@@ -1,0 +1,918 @@
+//! Dual conversion and assembly into one poly-hexcore mesh (milestone M6).
+//!
+//! Three kinds of cells, one polyMesh:
+//!
+//! - **Core**: the hexes, unchanged. Their faces towards the gap are
+//!   replaced by dual pieces, so one core face is shared with several
+//!   transition cells (decision A, 2026-11-19). Edge midpoints this puts on
+//!   core edges are inserted into neighbouring core faces, like hanging
+//!   nodes.
+//! - **Layers**: poly-prism columns. The cross-section of the column of wall
+//!   vertex `v` is its median-dual polygon (centroids of the triangles
+//!   around `v`, midpoints of its edges), lifted level by level.
+//! - **Transition**: the median dual of the tet fill.
+//!
+//! ## How the transition is built
+//!
+//! Every tet is cut into four *corner regions*, one per node (barycentric
+//! subdivision: node, edge midpoints, face centroids, tet centroid). A
+//! transition cell is a set of corner regions of one node. Faces are the
+//! quads between corner regions of different cells, merged per cell pair.
+//!
+//! An interior node gets one cell. A boundary node gets one cell per
+//! *sector*: the boundary triangles around it, grouped across every edge
+//! except reflex ones (the fill wraps around them) bent by more than
+//! `SECTOR_ANGLE`. Without that split, a core
+//! node on a convex staircase edge would get one cell wrapped around the
+//! hex edge, L-shaped and with its centre outside some of its faces
+//! (checkMesh "face pyramids"). Corner regions are given to the sector
+//! of their boundary triangle if they have one, else to the sector whose
+//! normal points most towards the tet.
+//!
+//! Sharp wall edges come out chamfered for now (the wall polygons skip the
+//! wall vertices); keeping them is milestone M7.
+
+use crate::geom::{add, cross, dot, normalize, scale, sub};
+use crate::layers::Layers;
+use crate::polymesh::{Builder, PatchKind, PolyMesh, PATCH_DOMAIN, PATCH_GAP};
+use crate::tetfill::{Source, TetFill};
+use std::collections::HashMap;
+
+const NONE: u32 = u32::MAX;
+const SECTOR_ANGLE_DEG: f64 = 45.0;
+
+pub const PATCH_OUT_DOMAIN: usize = 0;
+pub const PATCH_OUT_WALL: usize = 1;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Key {
+    Core(u32),
+    /// Layer level, wall vertex.
+    LayerVertex(u32, u32),
+    /// Layer level, wall triangle.
+    LayerCentroid(u32, u32),
+    /// Layer level, sorted wall edge.
+    LayerMid(u32, u32, u32),
+    TetCentroid(u32),
+    FaceCentroid(u32),
+    EdgeMid(u32),
+}
+
+struct Points {
+    pos: Vec<[f64; 3]>,
+    id: HashMap<Key, u32>,
+}
+
+impl Points {
+    fn get(&mut self, k: Key, at: impl FnOnce() -> [f64; 3]) -> u32 {
+        if let Some(&i) = self.id.get(&k) {
+            return i;
+        }
+        self.pos.push(at());
+        let i = (self.pos.len() - 1) as u32;
+        self.id.insert(k, i);
+        i
+    }
+}
+
+fn centroid(ps: &[[f64; 3]]) -> [f64; 3] {
+    let mut c = [0.0; 3];
+    for p in ps {
+        c = add(c, *p);
+    }
+    scale(c, 1.0 / ps.len() as f64)
+}
+
+fn newell(pos: &[[f64; 3]], pts: &[u32]) -> [f64; 3] {
+    crate::check::face_area(pos, pts)
+}
+
+/// Reverse `pts` unless its normal points along `dir`.
+fn orient(pos: &[[f64; 3]], mut pts: Vec<u32>, dir: [f64; 3]) -> Vec<u32> {
+    if dot(newell(pos, &pts), dir) < 0.0 {
+        pts.reverse();
+    }
+    pts
+}
+
+fn sorted2(a: u32, b: u32) -> (u32, u32) {
+    if a < b {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+fn sorted3(mut t: [u32; 3]) -> [u32; 3] {
+    t.sort_unstable();
+    t
+}
+
+/// Split triangles `(x, y)` around a centre (each meaning centre -> x -> y,
+/// consistently wound) into fans where each `y` is the next `x`. Returns
+/// (indices in fan order, closed). `None` if two triangles share an `x`,
+/// i.e. the quads do not form simple fans.
+fn fans(tris: &[(u32, u32)]) -> Option<Vec<(Vec<usize>, bool)>> {
+    let mut by_x: HashMap<u32, usize> = HashMap::new();
+    for (i, &(x, _)) in tris.iter().enumerate() {
+        if by_x.insert(x, i).is_some() {
+            return None;
+        }
+    }
+    let mut ys = std::collections::HashSet::new();
+    for t in tris {
+        if !ys.insert(t.1) {
+            return None;
+        }
+    }
+    let mut used = vec![false; tris.len()];
+    let mut out = Vec::new();
+    let walk = |start: usize, used: &mut Vec<bool>| {
+        let mut order = vec![start];
+        used[start] = true;
+        let mut cur = start;
+        loop {
+            match by_x.get(&tris[cur].1) {
+                Some(&n) if n == start => return (order, true),
+                Some(&n) if !used[n] => {
+                    used[n] = true;
+                    order.push(n);
+                    cur = n;
+                }
+                _ => return (order, false),
+            }
+        }
+    };
+    for i in 0..tris.len() {
+        if !used[i] && !ys.contains(&tris[i].0) {
+            out.push(walk(i, &mut used));
+        }
+    }
+    for i in 0..tris.len() {
+        if !used[i] {
+            out.push(walk(i, &mut used));
+        }
+    }
+    Some(out)
+}
+
+/// Names for `DualReport::face_kind`.
+pub const FACE_KINDS: [&str; 6] = ["core", "layer", "boundary-quad", "sector-separator", "edge-ring", "edge-run"];
+
+#[derive(Default)]
+pub struct DualReport {
+    /// Per face of the result: how it was made (see `FACE_KINDS`).
+    pub face_kind: Vec<u8>,
+    /// For every transition cell (index minus core and layer cells): its
+    /// node, how many sectors that node has, and the node's kind
+    /// ('c' core, 'l' layer top, 's' Steiner).
+    pub trans_info: Vec<(u32, u8, char)>,
+    pub core_cells: usize,
+    pub layer_cells: usize,
+    pub transition_cells: usize,
+    /// Boundary nodes whose dual cell was split into sectors.
+    pub split_nodes: usize,
+    /// Midpoints inserted into core faces next to split ones.
+    pub core_midpoints_inserted: usize,
+    /// Quad groups that were not simple fans and went out quad by quad.
+    pub fan_fallbacks: usize,
+}
+
+/// A corner-region quad `[a, m(a,x), c(F), m(a,y)]` waiting to be merged:
+/// node `a`, the other two face nodes wound so that `a -> x -> y` points
+/// out of the first cell of the pair, and the face.
+struct Quad {
+    x: u32,
+    y: u32,
+    f: u32,
+}
+
+fn cell_of_corner(corner_cell: &[[u32; 4]], tets: &[[u32; 4]], t: u32, a: u32) -> u32 {
+    let i = tets[t as usize].iter().position(|&x| x == a).unwrap();
+    corner_cell[t as usize][i]
+}
+
+pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill) -> (PolyMesh, DualReport) {
+    let mut rep = DualReport::default();
+    let wall = &layers.wall;
+    let nv = wall.points.len() as u32;
+    let nl = layers.n_layers as u32;
+    let lpos = |k: u32, v: u32| layers.points[(k * nv + v) as usize];
+    let npos = |n: u32| fill.points[n as usize];
+
+    // ---- tet topology
+    let nt = fill.tets.len();
+    let mut face_id: HashMap<[u32; 3], u32> = HashMap::with_capacity(2 * nt);
+    let mut face_tets: Vec<[u32; 2]> = Vec::with_capacity(2 * nt);
+    let mut face_nodes: Vec<[u32; 3]> = Vec::with_capacity(2 * nt);
+    let mut tet_faces = vec![[0u32; 4]; nt];
+    let mut edge_id: HashMap<(u32, u32), u32> = HashMap::with_capacity(2 * nt);
+    let mut edge_tets: Vec<Vec<u32>> = Vec::new();
+    for (t, tet) in fill.tets.iter().enumerate() {
+        for skip in 0..4 {
+            let f: Vec<u32> = (0..4).filter(|&i| i != skip).map(|i| tet[i]).collect();
+            let key = sorted3([f[0], f[1], f[2]]);
+            let id = *face_id.entry(key).or_insert_with(|| {
+                face_tets.push([NONE, NONE]);
+                face_nodes.push(key);
+                (face_tets.len() - 1) as u32
+            });
+            let slot = &mut face_tets[id as usize];
+            if slot[0] == NONE {
+                slot[0] = t as u32;
+            } else {
+                slot[1] = t as u32;
+            }
+            tet_faces[t][skip] = id;
+        }
+        for i in 0..4 {
+            for j in i + 1..4 {
+                let e = *edge_id.entry(sorted2(tet[i], tet[j])).or_insert_with(|| {
+                    edge_tets.push(Vec::new());
+                    (edge_tets.len() - 1) as u32
+                });
+                edge_tets[e as usize].push(t as u32);
+            }
+        }
+    }
+    let is_bface = |f: u32| face_tets[f as usize][1] == NONE;
+    let mut edge_on_boundary = vec![false; edge_tets.len()];
+    for (f, nodes) in face_nodes.iter().enumerate() {
+        if is_bface(f as u32) {
+            for (a, b) in [(0, 1), (1, 2), (0, 2)] {
+                edge_on_boundary[edge_id[&sorted2(nodes[a], nodes[b])] as usize] = true;
+            }
+        }
+    }
+    let tet_centre = |t: u32| centroid(&fill.tets[t as usize].map(npos));
+
+    // Tets around every edge in order, as faces F0, T1, F1, ..., Tk, Fk.
+    // Boundary edges start and end on a boundary face; for interior edges
+    // Fk == F0.
+    let rings: Vec<(Vec<u32>, Vec<u32>)> = {
+        let mut by_id: Vec<(u32, u32)> = vec![(0, 0); edge_tets.len()];
+        for (&k, &e) in &edge_id {
+            by_id[e as usize] = k;
+        }
+        by_id
+            .iter()
+            .enumerate()
+            .map(|(e, &(a, c))| {
+                let tets = &edge_tets[e];
+                let faces_with = |t: u32| -> [u32; 2] {
+                    let mut out = [NONE; 2];
+                    let mut n = 0;
+                    for &f in &tet_faces[t as usize] {
+                        let fnodes = face_nodes[f as usize];
+                        if fnodes.contains(&a) && fnodes.contains(&c) {
+                            out[n] = f;
+                            n += 1;
+                        }
+                    }
+                    out
+                };
+                let (mut t, mut f) = if edge_on_boundary[e] {
+                    tets.iter()
+                        .flat_map(|&t| faces_with(t).map(|f| (t, f)))
+                        .find(|&(_, f)| is_bface(f))
+                        .expect("boundary edge without boundary face")
+                } else {
+                    (tets[0], faces_with(tets[0])[0])
+                };
+                let first = f;
+                let mut ring_faces = vec![f];
+                let mut ring_tets = Vec::new();
+                for _ in 0..=tets.len() {
+                    ring_tets.push(t);
+                    let fs = faces_with(t);
+                    let nf = if fs[0] == f { fs[1] } else { fs[0] };
+                    ring_faces.push(nf);
+                    if nf == first {
+                        break;
+                    }
+                    let ft = face_tets[nf as usize];
+                    if ft[1] == NONE {
+                        break;
+                    }
+                    t = if ft[0] == t { ft[1] } else { ft[0] };
+                    f = nf;
+                }
+                (ring_tets, ring_faces)
+            })
+            .collect()
+    };
+
+    // ---- correspondences
+    let top_base = nl * nv;
+    let layer_vertex = |node: u32| match fill.source[node as usize] {
+        Source::Layer(p) if p >= top_base => Some(p - top_base),
+        _ => None,
+    };
+    let mut core_node: HashMap<u32, u32> = HashMap::new();
+    for (n, s) in fill.source.iter().enumerate() {
+        if let Source::Core(p) = *s {
+            core_node.insert(p, n as u32);
+        }
+    }
+    let mut wall_tri: HashMap<[u32; 3], u32> = HashMap::new();
+    for (t, tri) in wall.tris.iter().enumerate() {
+        wall_tri.insert(sorted3(*tri), t as u32);
+    }
+    let gap = &core.patches[PATCH_GAP];
+    let mut faces_of_point: HashMap<u32, Vec<u32>> = HashMap::new();
+    for f in gap.start..gap.start + gap.size {
+        for &p in &core.faces[f] {
+            faces_of_point.entry(p).or_default().push(f as u32);
+        }
+    }
+
+    // ---- boundary triangles: what is on the other side, and which way is in
+    struct BFace {
+        tet: u32,
+        /// Unit normal pointing into the fill.
+        n_in: [f64; 3],
+        /// Core face index, or wall triangle for the layer top.
+        core_face: u32,
+        wall_tri: u32,
+    }
+    let mut bfaces: HashMap<u32, BFace> = HashMap::new();
+    for (f, n) in face_nodes.iter().enumerate() {
+        let f = f as u32;
+        if !is_bface(f) {
+            continue;
+        }
+        let tet = face_tets[f as usize][0];
+        let p = n.map(npos);
+        let mut nn = normalize(cross(sub(p[1], p[0]), sub(p[2], p[0]))).unwrap_or([0.0; 3]);
+        if dot(nn, sub(tet_centre(tet), centroid(&p))) < 0.0 {
+            nn = scale(nn, -1.0);
+        }
+        let mut bf = BFace { tet, n_in: nn, core_face: NONE, wall_tri: NONE };
+        let vs: Vec<Option<u32>> = n.iter().map(|&x| layer_vertex(x)).collect();
+        if let [Some(a), Some(b), Some(c)] = vs[..] {
+            bf.wall_tri = wall_tri[&sorted3([a, b, c])];
+        } else {
+            let cps: Vec<u32> = n
+                .iter()
+                .map(|&x| match fill.source[x as usize] {
+                    Source::Core(p) => p,
+                    _ => panic!("boundary triangle mixes core and layer points"),
+                })
+                .collect();
+            bf.core_face = *faces_of_point[&cps[0]]
+                .iter()
+                .find(|q| cps[1..].iter().all(|p| faces_of_point[p].contains(q)))
+                .expect("boundary triangle in no core face");
+        }
+        bfaces.insert(f, bf);
+    }
+
+    // ---- sectors and cells
+    let n_core = core.n_cells as u32;
+    let n_layer = nl * nv;
+    let layer_cell = |k: u32, v: u32| n_core + k * nv + v;
+    let mut node_bfaces: Vec<Vec<u32>> = vec![Vec::new(); fill.points.len()];
+    let mut bkeys: Vec<u32> = bfaces.keys().copied().collect();
+    bkeys.sort_unstable();
+    for &f in &bkeys {
+        for &a in &face_nodes[f as usize] {
+            node_bfaces[a as usize].push(f);
+        }
+    }
+    let cos_sector = SECTOR_ANGLE_DEG.to_radians().cos();
+    let mut next_cell = n_core + n_layer;
+    // Per node: (sector normal, cell). Per (bface, node): sector index.
+    let mut node_sectors: Vec<Vec<([f64; 3], u32)>> = vec![Vec::new(); fill.points.len()];
+    let mut bface_sector: HashMap<(u32, u32), usize> = HashMap::new();
+    for a in 0..fill.points.len() as u32 {
+        let bf = &node_bfaces[a as usize];
+        if bf.is_empty() {
+            node_sectors[a as usize].push(([0.0; 3], next_cell));
+            next_cell += 1;
+            continue;
+        }
+        // Union boundary triangles around `a` across gently bent edges.
+        let mut parent: Vec<usize> = (0..bf.len()).collect();
+        fn root(p: &mut [usize], mut x: usize) -> usize {
+            while p[x] != x {
+                p[x] = p[p[x]];
+                x = p[x];
+            }
+            x
+        }
+        let mut by_edge: HashMap<u32, Vec<usize>> = HashMap::new();
+        for (i, &f) in bf.iter().enumerate() {
+            for &x in &face_nodes[f as usize] {
+                if x != a {
+                    by_edge.entry(x).or_default().push(i);
+                }
+            }
+        }
+        // Only reflex edges split: there the fill wraps around a convex
+        // edge of the boundary (a protruding hex edge) and one cell would
+        // be L-shaped. A concave edge (a notch) holds a convex cell
+        // already; splitting it would only make two thin wedges.
+        for (&x, list) in &by_edge {
+            for w in list.windows(2) {
+                let (f0, f1) = (bf[w[0]], bf[w[1]]);
+                let n0 = bfaces[&f0].n_in;
+                let far = *face_nodes[f1 as usize].iter().find(|&&y| y != a && y != x).unwrap();
+                let reflex = dot(n0, sub(npos(far), npos(a))) < 0.0;
+                if !reflex || dot(n0, bfaces[&f1].n_in) > cos_sector {
+                    let (r0, r1) = (root(&mut parent, w[0]), root(&mut parent, w[1]));
+                    parent[r0] = r1;
+                }
+            }
+        }
+        let mut sector_of_root: HashMap<usize, usize> = HashMap::new();
+        let mut normals: Vec<[f64; 3]> = Vec::new();
+        for i in 0..bf.len() {
+            let r = root(&mut parent, i);
+            let s = *sector_of_root.entry(r).or_insert_with(|| {
+                normals.push([0.0; 3]);
+                normals.len() - 1
+            });
+            normals[s] = add(normals[s], bfaces[&bf[i]].n_in);
+            bface_sector.insert((bf[i], a), s);
+        }
+        if normals.len() > 1 {
+            rep.split_nodes += 1;
+        }
+        for n in normals {
+            node_sectors[a as usize].push((normalize(n).unwrap_or([0.0; 3]), next_cell));
+            next_cell += 1;
+        }
+    }
+    let n_cells = next_cell as usize;
+    rep.core_cells = n_core as usize;
+    rep.layer_cells = n_layer as usize;
+    rep.transition_cells = n_cells - (n_core + n_layer) as usize;
+
+    // Cell of each corner region. Single-sector nodes are trivial. For a
+    // split node the sectors are grown breadth-first over the tets around
+    // the node, across faces that contain it, seeded with the tets that
+    // carry each sector's boundary triangles. A tet reached by several
+    // sectors in the same ring goes to the one whose normal faces it best.
+    // Growing keeps every sector one face-connected piece, so no cell
+    // touches itself along an edge; seeding keeps every boundary quad with
+    // the sector of its own boundary triangle, so the cell lies in front
+    // of the core face it touches. (Tried and dropped: a purely geometric
+    // rule per tet, which leaves sectors in pieces, and giving core
+    // corners to gap-side cells, which makes jagged cells.)
+    let mut corner_cell = vec![[NONE; 4]; nt];
+    let mut node_tets: Vec<Vec<u32>> = vec![Vec::new(); fill.points.len()];
+    for (t, tet) in fill.tets.iter().enumerate() {
+        for (i, &a) in tet.iter().enumerate() {
+            let sectors = &node_sectors[a as usize];
+            if sectors.len() == 1 {
+                corner_cell[t][i] = sectors[0].1;
+            } else {
+                node_tets[a as usize].push(t as u32);
+            }
+        }
+    }
+    for a in 0..fill.points.len() as u32 {
+        let around = &node_tets[a as usize];
+        if around.is_empty() {
+            continue;
+        }
+        let sectors = &node_sectors[a as usize];
+        let pa = npos(a);
+        let local: HashMap<u32, usize> = around.iter().enumerate().map(|(i, &t)| (t, i)).collect();
+        let best_of = |options: &mut dyn Iterator<Item = usize>, t: u32| -> usize {
+            let dir = sub(tet_centre(t), pa);
+            options
+                .max_by(|&p, &q| dot(sectors[p].0, dir).partial_cmp(&dot(sectors[q].0, dir)).unwrap())
+                .unwrap()
+        };
+        let mut sector = vec![usize::MAX; around.len()];
+        let mut queue = Vec::new();
+        for (i, &t) in around.iter().enumerate() {
+            let own: Vec<usize> = tet_faces[t as usize]
+                .iter()
+                .filter(|f| bfaces.contains_key(f) && face_nodes[**f as usize].contains(&a))
+                .map(|f| bface_sector[&(*f, a)])
+                .collect();
+            if !own.is_empty() {
+                sector[i] = best_of(&mut own.into_iter(), t);
+                queue.push(i);
+            }
+        }
+        while !queue.is_empty() {
+            let mut offers: HashMap<usize, Vec<usize>> = HashMap::new();
+            for &i in &queue {
+                let t = around[i];
+                for &f in &tet_faces[t as usize] {
+                    if !face_nodes[f as usize].contains(&a) {
+                        continue;
+                    }
+                    let [t1, t2] = face_tets[f as usize];
+                    let other = if t1 == t { t2 } else { t1 };
+                    if other == NONE {
+                        continue;
+                    }
+                    let j = local[&other];
+                    if sector[j] == usize::MAX {
+                        offers.entry(j).or_default().push(sector[i]);
+                    }
+                }
+            }
+            let mut keys: Vec<usize> = offers.keys().copied().collect();
+            keys.sort_unstable();
+            queue = keys;
+            for &j in &queue {
+                sector[j] = best_of(&mut offers[&j].iter().copied(), around[j]);
+            }
+        }
+        for (i, &t) in around.iter().enumerate() {
+            let k = fill.tets[t as usize].iter().position(|&x| x == a).unwrap();
+            corner_cell[t as usize][k] = sectors[sector[i]].1;
+        }
+    }
+
+    // Align sector boundaries of neighbouring split nodes. Around an edge
+    // (a, c) the pair (cell of a, cell of c) changes from tet to tet; if a
+    // run of a single tet differs from both neighbours, the two nodes switch
+    // sectors one tet apart and that tet becomes a sliver face. Move the
+    // corner of one endpoint to the sector its neighbour run uses, if that
+    // is a sector of the same node and the move keeps that node's sectors
+    // connected around the edge.
+    let mut edge_ends: Vec<(u32, u32)> = vec![(0, 0); edge_tets.len()];
+    for (&k, &e) in &edge_id {
+        edge_ends[e as usize] = k;
+    }
+    let mut cell_node: HashMap<u32, u32> = HashMap::new();
+    for (a, secs) in node_sectors.iter().enumerate() {
+        for &(_, c) in secs {
+            cell_node.insert(c, a as u32);
+        }
+    }
+    let corner = |cc: &Vec<[u32; 4]>, t: u32, a: u32| cell_of_corner(cc, &fill.tets, t, a);
+    for _round in 0..10 {
+        let mut moved = 0;
+        for (e, (ring, _)) in rings.iter().enumerate() {
+            let (a, c) = edge_ends[e];
+            if node_sectors[a as usize].len() < 2 && node_sectors[c as usize].len() < 2 {
+                continue;
+            }
+            let k = ring.len();
+            let closed = !edge_on_boundary[e];
+            if k < 3 {
+                continue;
+            }
+            for i in 0..k {
+                if !closed && (i == 0 || i == k - 1) {
+                    continue;
+                }
+                let (tp, t, tn) = (ring[(i + k - 1) % k], ring[i], ring[(i + 1) % k]);
+                let pair = |x: u32, cc: &Vec<[u32; 4]>| (corner(cc, x, a), corner(cc, x, c));
+                let (pp, pc, pn) = (pair(tp, &corner_cell), pair(t, &corner_cell), pair(tn, &corner_cell));
+                if pc == pp || pc == pn {
+                    continue;
+                }
+                // Candidates: make `t` equal to its previous or next run by
+                // changing exactly one endpoint.
+                let mut fix = None;
+                for target in [pp, pn] {
+                    if target.0 == pc.0 && target.1 != pc.1 && cell_node.get(&target.1) == Some(&c) {
+                        fix = Some((c, target.1));
+                    } else if target.1 == pc.1 && target.0 != pc.0 && cell_node.get(&target.0) == Some(&a) {
+                        fix = Some((a, target.0));
+                    }
+                    if fix.is_some() {
+                        break;
+                    }
+                }
+                if let Some((node, cell)) = fix {
+                    let j = fill.tets[t as usize].iter().position(|&x| x == node).unwrap();
+                    corner_cell[t as usize][j] = cell;
+                    moved += 1;
+                }
+            }
+        }
+        if moved == 0 {
+            break;
+        }
+    }
+
+    // Sectors that received no corner region (their triangles all sit in
+    // tets claimed by a neighbouring sector) are dropped; renumber.
+    let first_trans = n_core + n_layer;
+    let mut renum = vec![NONE; n_cells - first_trans as usize];
+    let mut used = 0u32;
+    for cc in corner_cell.iter_mut() {
+        for c in cc.iter_mut() {
+            let slot = &mut renum[(*c - first_trans) as usize];
+            if *slot == NONE {
+                *slot = first_trans + used;
+                used += 1;
+            }
+            *c = *slot;
+        }
+    }
+    let n_cells = (first_trans + used) as usize;
+    rep.transition_cells = used as usize;
+    rep.trans_info = vec![(NONE, 0, '?'); used as usize];
+    for a in 0..fill.points.len() {
+        for &(_, c) in &node_sectors[a] {
+            let r = renum[(c - first_trans) as usize];
+            if r != NONE {
+                let k = match fill.source[a] {
+                    Source::Core(_) => 'c',
+                    Source::Layer(_) => 'l',
+                    Source::Steiner => 's',
+                };
+                rep.trans_info[(r - first_trans) as usize] = (a as u32, node_sectors[a].len() as u8, k);
+            }
+        }
+    }
+    let cell_at = |t: u32, a: u32| {
+        let i = fill.tets[t as usize].iter().position(|&x| x == a).unwrap();
+        corner_cell[t as usize][i]
+    };
+
+    // ---- points
+    let mut pts = Points { pos: Vec::new(), id: HashMap::new() };
+    let layer_c = |pts: &mut Points, k: u32, t: u32| {
+        let tri = wall.tris[t as usize];
+        pts.get(Key::LayerCentroid(k, t), || centroid(&[lpos(k, tri[0]), lpos(k, tri[1]), lpos(k, tri[2])]))
+    };
+    let layer_m = |pts: &mut Points, k: u32, a: u32, b: u32| {
+        let (a, b) = sorted2(a, b);
+        pts.get(Key::LayerMid(k, a, b), || centroid(&[lpos(k, a), lpos(k, b)]))
+    };
+    let face_c = |pts: &mut Points, f: u32| -> u32 {
+        if let Some(bf) = bfaces.get(&f) {
+            if bf.wall_tri != NONE {
+                return layer_c(pts, nl, bf.wall_tri);
+            }
+        }
+        let n = face_nodes[f as usize];
+        pts.get(Key::FaceCentroid(f), || centroid(&n.map(npos)))
+    };
+    let edge_m = |pts: &mut Points, a: u32, b: u32| -> u32 {
+        if let (Some(va), Some(vb)) = (layer_vertex(a), layer_vertex(b)) {
+            if edge_on_boundary[edge_id[&sorted2(a, b)] as usize] {
+                return layer_m(pts, nl, va, vb);
+            }
+        }
+        let e = edge_id[&sorted2(a, b)];
+        pts.get(Key::EdgeMid(e), || centroid(&[npos(a), npos(b)]))
+    };
+    let node_p = |pts: &mut Points, a: u32| -> u32 {
+        match fill.source[a as usize] {
+            Source::Core(p) => pts.get(Key::Core(p), || core.points[p as usize]),
+            Source::Layer(p) => pts.get(Key::LayerVertex(nl, p - top_base), || npos(a)),
+            Source::Steiner => panic!("Steiner point needed as a face corner"),
+        }
+    };
+    let tet_c = |pts: &mut Points, t: u32| pts.get(Key::TetCentroid(t), || tet_centre(t));
+
+    let mut b = Builder::new(&[("domain", PatchKind::Patch), ("wall", PatchKind::Wall)]);
+
+    // ---- core faces other than the gap, with midpoints where a core edge
+    // was split by the dual.
+    b.tag(0);
+    for f in 0..core.faces.len() {
+        if (gap.start..gap.start + gap.size).contains(&f) {
+            continue;
+        }
+        let poly = &core.faces[f];
+        let mut out = Vec::with_capacity(poly.len() + 2);
+        for k in 0..poly.len() {
+            let (p, q) = (poly[k], poly[(k + 1) % poly.len()]);
+            out.push(pts.get(Key::Core(p), || core.points[p as usize]));
+            if let (Some(&np), Some(&nq)) = (core_node.get(&p), core_node.get(&q)) {
+                if let Some(&e) = edge_id.get(&sorted2(np, nq)) {
+                    if edge_on_boundary[e as usize] {
+                        out.push(edge_m(&mut pts, np, nq));
+                        rep.core_midpoints_inserted += 1;
+                    }
+                }
+            }
+        }
+        if f < core.n_internal_faces() {
+            b.internal(out, core.owner[f], core.neighbour[f]);
+        } else {
+            debug_assert!(f >= core.patches[PATCH_DOMAIN].start);
+            b.boundary(out, core.owner[f], PATCH_OUT_DOMAIN);
+        }
+    }
+
+    // ---- layer columns (their tops come with the boundary quads below)
+    b.tag(1);
+    let mut around: Vec<Vec<(u32, u32, u32)>> = vec![Vec::new(); nv as usize];
+    for (t, tri) in wall.tris.iter().enumerate() {
+        for i in 0..3 {
+            around[tri[i] as usize].push((tri[(i + 1) % 3], tri[(i + 2) % 3], t as u32));
+        }
+    }
+    for v in 0..nv {
+        let tris = &around[v as usize];
+        let pairs: Vec<(u32, u32)> = tris.iter().map(|t| (t.0, t.1)).collect();
+        let order = match fans(&pairs).as_deref() {
+            Some([(order, true)]) => order.clone(),
+            _ => panic!("wall vertex {v} is not surrounded by one closed fan"),
+        };
+        let n = layers.normals[v as usize];
+        for k in 0..nl {
+            let mut poly = Vec::with_capacity(2 * order.len());
+            for &i in &order {
+                let (x, _, t) = tris[i];
+                poly.push(layer_m(&mut pts, k, v, x));
+                poly.push(layer_c(&mut pts, k, t));
+            }
+            let poly = orient(&pts.pos, poly, n);
+            if k == 0 {
+                let mut down = poly;
+                down.reverse();
+                b.boundary(down, layer_cell(0, v), PATCH_OUT_WALL);
+            } else {
+                b.internal(poly, layer_cell(k - 1, v), layer_cell(k, v));
+            }
+        }
+    }
+    let mut edge_tris: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
+    for (t, tri) in wall.tris.iter().enumerate() {
+        for i in 0..3 {
+            edge_tris.entry(sorted2(tri[i], tri[(i + 1) % 3])).or_default().push(t as u32);
+        }
+    }
+    let mut wall_edges: Vec<(u32, u32)> = edge_tris.keys().copied().collect();
+    wall_edges.sort_unstable();
+    for (v, w) in wall_edges {
+        let ts = &edge_tris[&(v, w)];
+        if ts.len() != 2 {
+            continue;
+        }
+        for k in 0..nl {
+            let poly = vec![
+                layer_c(&mut pts, k, ts[0]),
+                layer_m(&mut pts, k, v, w),
+                layer_c(&mut pts, k, ts[1]),
+                layer_c(&mut pts, k + 1, ts[1]),
+                layer_m(&mut pts, k + 1, v, w),
+                layer_c(&mut pts, k + 1, ts[0]),
+            ];
+            let dir = sub(add(lpos(k, w), lpos(k + 1, w)), add(lpos(k, v), lpos(k + 1, v)));
+            let poly = orient(&pts.pos, poly, dir);
+            b.internal(poly, layer_cell(k, v), layer_cell(k, w));
+        }
+    }
+
+    // ---- corner-region quads on tet faces: boundary ones (towards core or
+    // layers) and interior ones between two sectors of the same node.
+    // Key: (node, from cell, to cell); quads wound out of `from`.
+    let mut quads: HashMap<(u32, u32, u32), Vec<Quad>> = HashMap::new();
+    let wind = |a: u32, x: u32, y: u32, dir: [f64; 3]| {
+        let n = cross(sub(npos(x), npos(a)), sub(npos(y), npos(a)));
+        if dot(n, dir) >= 0.0 {
+            (x, y)
+        } else {
+            (y, x)
+        }
+    };
+    for (f, nodes) in face_nodes.iter().enumerate() {
+        let f = f as u32;
+        for i in 0..3 {
+            let (a, x, y) = (nodes[i], nodes[(i + 1) % 3], nodes[(i + 2) % 3]);
+            if let Some(bf) = bfaces.get(&f) {
+                let from = cell_at(bf.tet, a);
+                let to = if bf.wall_tri != NONE {
+                    layer_cell(nl - 1, layer_vertex(a).unwrap())
+                } else {
+                    core.owner[bf.core_face as usize]
+                };
+                let (x, y) = wind(a, x, y, scale(bf.n_in, -1.0));
+                quads.entry((a, from, to)).or_default().push(Quad { x, y, f });
+            } else {
+                let [t1, t2] = face_tets[f as usize];
+                let (c1, c2) = (cell_at(t1, a), cell_at(t2, a));
+                if c1 != c2 {
+                    let (from, to, tf, tt) = if c1 < c2 { (c1, c2, t1, t2) } else { (c2, c1, t2, t1) };
+                    let (x, y) = wind(a, x, y, sub(tet_centre(tt), tet_centre(tf)));
+                    quads.entry((a, from, to)).or_default().push(Quad { x, y, f });
+                }
+            }
+        }
+    }
+    let mut qkeys: Vec<(u32, u32, u32)> = quads.keys().copied().collect();
+    qkeys.sort_unstable();
+    for key in qkeys {
+        let (a, from, to) = key;
+        let list = &quads[&key];
+        let pairs: Vec<(u32, u32)> = list.iter().map(|q| (q.x, q.y)).collect();
+        let groups = match fans(&pairs) {
+            Some(g) => g,
+            None => {
+                rep.fan_fallbacks += 1;
+                (0..list.len()).map(|i| (vec![i], false)).collect()
+            }
+        };
+        for (order, closed) in groups {
+            let mut poly = Vec::with_capacity(2 * order.len() + 2);
+            if !closed {
+                poly.push(node_p(&mut pts, a));
+            }
+            for &i in &order {
+                poly.push(edge_m(&mut pts, a, list[i].x));
+                poly.push(face_c(&mut pts, list[i].f));
+            }
+            if !closed {
+                poly.push(edge_m(&mut pts, a, list[*order.last().unwrap()].y));
+            }
+            // Winding already points out of `from`.
+            b.tag(if to < first_trans { 2 } else { 3 });
+            b.internal(poly, from, to);
+        }
+    }
+
+    // ---- dual faces around tet edges, split where the cell pair changes
+    let mut edges: Vec<((u32, u32), u32)> = edge_id.iter().map(|(&k, &e)| (k, e)).collect();
+    edges.sort_unstable();
+    for ((a, c), e) in edges {
+        let boundary = edge_on_boundary[e as usize];
+        let (ring_tets, ring_faces) = &rings[e as usize];
+        let pair = |t: u32| (cell_at(t, a), cell_at(t, c));
+        let k = ring_tets.len();
+        let dir = sub(npos(c), npos(a));
+        let all_same = ring_tets.iter().all(|&t| pair(t) == pair(ring_tets[0]));
+        if !boundary && all_same {
+            let (from, to) = pair(ring_tets[0]);
+            if from == to {
+                continue;
+            }
+            let mut poly = Vec::with_capacity(2 * k);
+            for i in 0..k {
+                poly.push(face_c(&mut pts, ring_faces[i]));
+                poly.push(tet_c(&mut pts, ring_tets[i]));
+            }
+            b.tag(4);
+            b.internal(orient(&pts.pos, poly, dir), from, to);
+            continue;
+        }
+        // Runs of equal pairs; for a closed ring start at a change.
+        let start = if boundary { 0 } else { (0..k).find(|&i| pair(ring_tets[i]) != pair(ring_tets[(i + k - 1) % k])).unwrap() };
+        let mut i = 0;
+        while i < k {
+            let s = (start + i) % k;
+            let p = pair(ring_tets[s]);
+            let mut j = i;
+            while j < k && pair(ring_tets[(start + j) % k]) == p {
+                j += 1;
+            }
+            if p.0 != p.1 {
+                let mut poly = vec![edge_m(&mut pts, a, c), face_c(&mut pts, ring_faces[s])];
+                for jj in i..j {
+                    let tj = (start + jj) % k;
+                    poly.push(tet_c(&mut pts, ring_tets[tj]));
+                    poly.push(face_c(&mut pts, ring_faces[tj + 1]));
+                }
+                b.tag(5);
+                b.internal(orient(&pts.pos, poly, dir), p.0, p.1);
+            }
+            i = j;
+        }
+    }
+
+    let (mesh, kinds) = b.finish_tagged(pts.pos, n_cells);
+    rep.face_kind = kinds;
+    (mesh, rep)
+}
+
+impl std::fmt::Debug for DualReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "cells: core {} layer {} transition {}; {} split nodes, {} core midpoints, {} fan fallbacks",
+            self.core_cells,
+            self.layer_cells,
+            self.transition_cells,
+            self.split_nodes,
+            self.core_midpoints_inserted,
+            self.fan_fallbacks
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fans_closed_open_and_broken() {
+        // Closed fan around a centre: 1->2->3->1.
+        let f = fans(&[(1, 2), (3, 1), (2, 3)]).unwrap();
+        assert_eq!(f.len(), 1);
+        assert!(f[0].1);
+        assert_eq!(f[0].0.len(), 3);
+        // Two open fans: 1->2->3 and 7->8.
+        let f = fans(&[(2, 3), (7, 8), (1, 2)]).unwrap();
+        assert_eq!(f.len(), 2);
+        assert!(f.iter().all(|g| !g.1));
+        assert_eq!(f.iter().map(|g| g.0.len()).sum::<usize>(), 3);
+        // Two triangles leaving from the same edge: not a fan.
+        assert!(fans(&[(1, 2), (1, 3)]).is_none());
+        assert!(fans(&[(1, 3), (2, 3)]).is_none());
+    }
+}
