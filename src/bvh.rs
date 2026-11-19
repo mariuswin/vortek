@@ -75,12 +75,19 @@ impl TriangleBvh {
 
     /// Closest point on the surface. `None` only for an empty tree.
     pub fn closest_point(&self, p: [f64; 3]) -> Option<SurfaceHit> {
+        self.closest_point_within(p, f64::INFINITY)
+    }
+
+    /// Closest point on the surface if it is nearer than `max_dist`.
+    /// Starting with the radius as the bound prunes almost the whole tree
+    /// for far-away queries, which is most of an octree.
+    pub fn closest_point_within(&self, p: [f64; 3], max_dist: f64) -> Option<SurfaceHit> {
         if self.nodes.is_empty() {
             return None;
         }
         let mut best = SurfaceHit {
             point: [0.0; 3],
-            dist2: f64::INFINITY,
+            dist2: max_dist * max_dist,
             tri: usize::MAX,
         };
         let mut stack: Vec<u32> = Vec::with_capacity(64);

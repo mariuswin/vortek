@@ -85,6 +85,8 @@ pub struct LayerReport {
     pub n_bad_prisms: usize,
     /// Smallest corner tetrahedron volume over the ideal for its prism.
     pub min_corner_ratio: f64,
+    /// (layer, wall triangle centroid) of the first few bad prisms.
+    pub bad_at: Vec<(usize, [f64; 3])>,
 }
 
 impl std::fmt::Display for LayerReport {
@@ -98,7 +100,11 @@ impl std::fmt::Display for LayerReport {
             f,
             "prisms: {} ({} bad), min corner ratio {:.3}",
             self.n_prisms, self.n_bad_prisms, self.min_corner_ratio
-        )
+        )?;
+        for (k, c) in &self.bad_at {
+            write!(f, "\n  bad prism in layer {k} at [{:.4}, {:.4}, {:.4}]", c[0], c[1], c[2])?;
+        }
+        Ok(())
     }
 }
 
@@ -232,6 +238,10 @@ pub fn grow(wall: &TriSurface, spec: &LayerSpec) -> (Layers, LayerReport) {
             report.n_prisms += 1;
             if worst <= 0.0 {
                 report.n_bad_prisms += 1;
+                if report.bad_at.len() < 10 {
+                    let c = scale(add(add(lo(0), lo(1)), lo(2)), 1.0 / 3.0);
+                    report.bad_at.push((k, c));
+                }
             }
             if ideal > 0.0 {
                 report.min_corner_ratio = report.min_corner_ratio.min(worst / ideal);
@@ -249,6 +259,18 @@ pub fn grow(wall: &TriSurface, spec: &LayerSpec) -> (Layers, LayerReport) {
         },
         report,
     )
+}
+
+impl Layers {
+    /// The outermost layer as a surface, wound like the wall (normals into
+    /// the fluid). Point `v` is wall vertex `v` lifted to the top.
+    pub fn top_surface(&self) -> TriSurface {
+        let nv = self.wall.points.len();
+        TriSurface {
+            points: self.points[self.n_layers * nv..].to_vec(),
+            tris: self.wall.tris.clone(),
+        }
+    }
 }
 
 /// Patch indices of `layer_mesh`.

@@ -21,6 +21,7 @@ pub mod foam;
 pub mod remesh;
 pub mod heal;
 pub mod layers;
+pub mod tetfill;
 
 /// Axis-aligned bounding box. Used all over the place (octree leaves, triangle
 /// query acceleration), so it stays a plain `Copy` type rather than being

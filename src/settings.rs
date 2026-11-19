@@ -115,6 +115,8 @@ pub struct Sizing {
     pub coarse_cell: f64,
     /// Core cells stay at least this far from the surface.
     pub keep_out: f64,
+    /// ... and at least this far from the layer top (the peel layers).
+    pub top_clearance: f64,
     pub buffer_layers: u32,
     pub balance: BalanceKind,
     /// Target edge length of the remeshed wall.
@@ -180,6 +182,7 @@ impl Sizing {
             coarse_level,
             coarse_cell: cell_at(coarse_level),
             keep_out: stack + a.peel_layers as f64 * wall_cell,
+            top_clearance: a.peel_layers as f64 * wall_cell,
             buffer_layers: a.buffer_layers,
             balance: a.balance,
             surface_size: a.surface_ratio * wall_cell,

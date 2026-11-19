@@ -8,8 +8,15 @@ gap; OpenFOAM polyMesh output. Target look is Ansys Fluent poly-hexcore
 Status: early. Currently in the repo: the design notes, geometry helpers,
 an STL reader, surface healing and isotropic remeshing, a linear octree
 with 2:1 balancing, flood fill and gap carving, and the hex core written
-as a checked OpenFOAM polyMesh. Prism layers and the transition fill are
-next.
+as a checked OpenFOAM polyMesh, prism layers, and a tet fill of the gap
+through an external TetGen (temporary). The dual conversion that turns it
+into one poly-hexcore mesh is next.
+
+The pipeline example needs TetGen on the PATH:
+
+```
+nix-shell -p cargo rustc tetgen --run 'cargo run --release --example pipeline -- sphere'
+```
 
 ## Layout
 
@@ -28,7 +35,8 @@ next.
 - `src/polymesh.rs`, `src/check.rs`, `src/foam.rs` — core mesh, validator,
   OpenFOAM writer
 - `src/debug.rs` — VTK, PNG slices and surface renders for eyeballing
-- `examples/` — `core_carve` (whole chain so far), `remesh_surface`
+- `src/layers.rs`, `src/tetfill.rs` — prism layers, gap tet fill (TetGen)
+- `examples/` — `pipeline` (whole chain so far), `remesh_surface`
 - `tests/reference/geometries/` — tutorial STLs used as test data
 
 ## Build

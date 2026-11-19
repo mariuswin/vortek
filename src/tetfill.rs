@@ -1,0 +1,303 @@
+//! Tet fill of the gap between layer top and hex core (milestone M5).
+//!
+//! Temporary: runs the external TetGen (AGPL, so never linked, see
+//! docs/DESIGN.md "Licence") to prove the pipeline before we write our own
+//! constrained Delaunay mesher. Switches:
+//!
+//! - `-p`  tetrahedralise the boundary we give it (a PLC)
+//! - `-Y`  keep the boundary exactly: no Steiner points on it, so every
+//!         layer-top triangle and core face edge survives
+//! - `-M`  do not merge coplanar facets; merging would re-triangulate across
+//!         neighbouring core faces and lose their edges
+//! - `-q`  quality refinement (radius-edge ratio, min dihedral 10 deg),
+//!         interior Steiner points only because of -Y. Slivers whose four
+//!         corners all sit on the fixed boundary stay (car: a few dozen
+//!         below 3 deg, worst 0.3 deg); our own mesher will need sliver
+//!         removal for those.
+//!
+//! The boundary: core faces of the `gap` patch (polygons, hanging nodes
+//! included) and the layer-top triangles. One hole point per body, on the
+//! wall, removes the tets inside the layer stack; TetGen removes everything
+//! outside the core's gap surface by itself.
+
+use crate::geom::{cross, dot, sub};
+use crate::layers::{Layers, PATCH_TOP};
+use crate::polymesh::{Builder, PatchKind, PolyMesh, PATCH_GAP};
+use std::io::Write;
+use std::path::Path;
+
+/// Where a fill point came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    Core(u32),
+    Layer(u32),
+    /// Added by the tet mesher, always in the interior.
+    Steiner,
+}
+
+pub const MARK_LAYER: u32 = 1;
+pub const MARK_CORE: u32 = 2;
+
+pub struct GapBoundary {
+    pub points: Vec<[f64; 3]>,
+    pub source: Vec<Source>,
+    pub facets: Vec<Vec<u32>>,
+    pub marker: Vec<u32>,
+    pub holes: Vec<[f64; 3]>,
+}
+
+pub fn gap_boundary(core: &PolyMesh, layers: &Layers, layer_mesh: &PolyMesh) -> GapBoundary {
+    let mut b = GapBoundary {
+        points: Vec::new(),
+        source: Vec::new(),
+        facets: Vec::new(),
+        marker: Vec::new(),
+        holes: Vec::new(),
+    };
+    let add_faces = |mesh: &PolyMesh, patch: usize, mark: u32, b: &mut GapBoundary| {
+        let mut id = std::collections::HashMap::new();
+        let p = &mesh.patches[patch];
+        for f in p.start..p.start + p.size {
+            let facet = mesh.faces[f]
+                .iter()
+                .map(|&v| {
+                    *id.entry(v).or_insert_with(|| {
+                        b.points.push(mesh.points[v as usize]);
+                        b.source.push(if mark == MARK_CORE { Source::Core(v) } else { Source::Layer(v) });
+                        (b.points.len() - 1) as u32
+                    })
+                })
+                .collect();
+            b.facets.push(facet);
+            b.marker.push(mark);
+        }
+    };
+    add_faces(core, PATCH_GAP, MARK_CORE, &mut b);
+    add_faces(layer_mesh, PATCH_TOP, MARK_LAYER, &mut b);
+
+    // One hole per connected piece of the wall: a wall vertex is inside the
+    // closed layer-top surface around it.
+    let nv = layers.wall.points.len();
+    let mut parent: Vec<usize> = (0..nv).collect();
+    fn find(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
+    for t in &layers.wall.tris {
+        for k in 1..3 {
+            let (a, c) = (find(&mut parent, t[0] as usize), find(&mut parent, t[k] as usize));
+            parent[a] = c;
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    for v in 0..nv {
+        if seen.insert(find(&mut parent, v)) {
+            b.holes.push(layers.wall.points[v]);
+        }
+    }
+    b
+}
+
+pub fn write_poly(path: &Path, b: &GapBoundary) -> std::io::Result<()> {
+    let mut w = std::io::BufWriter::new(std::fs::File::create(path)?);
+    writeln!(w, "# hexcoremesher gap boundary\n{} 3 0 0", b.points.len())?;
+    for (i, p) in b.points.iter().enumerate() {
+        writeln!(w, "{i} {:.17e} {:.17e} {:.17e}", p[0], p[1], p[2])?;
+    }
+    writeln!(w, "{} 1", b.facets.len())?;
+    for (f, m) in b.facets.iter().zip(&b.marker) {
+        write!(w, "1 0 {m}\n{}", f.len())?;
+        for v in f {
+            write!(w, " {v}")?;
+        }
+        writeln!(w)?;
+    }
+    writeln!(w, "{}", b.holes.len())?;
+    for (i, h) in b.holes.iter().enumerate() {
+        writeln!(w, "{i} {:.17e} {:.17e} {:.17e}", h[0], h[1], h[2])?;
+    }
+    writeln!(w, "0")?;
+    Ok(())
+}
+
+#[derive(Debug)]
+pub enum FillError {
+    Io(std::io::Error),
+    /// TetGen could not be started; it is looked up as `$TETGEN` or
+    /// `tetgen` on the PATH (`nix-shell -p tetgen`).
+    NoTetgen(std::io::Error),
+    TetgenFailed(String),
+    Parse(String),
+    /// Boundary points came back moved or renumbered.
+    BoundaryChanged(usize),
+}
+
+impl std::fmt::Display for FillError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FillError::Io(e) => write!(f, "io: {e}"),
+            FillError::NoTetgen(e) => write!(f, "cannot run tetgen ($TETGEN or PATH): {e}"),
+            FillError::TetgenFailed(msg) => write!(f, "tetgen failed:\n{msg}"),
+            FillError::Parse(msg) => write!(f, "cannot read tetgen output: {msg}"),
+            FillError::BoundaryChanged(i) => write!(f, "tetgen moved or renumbered boundary point {i}"),
+        }
+    }
+}
+
+impl std::error::Error for FillError {}
+
+impl From<std::io::Error> for FillError {
+    fn from(e: std::io::Error) -> Self {
+        FillError::Io(e)
+    }
+}
+
+/// Tets of the gap. The first `boundary.points.len()` points are the
+/// boundary points in the same order; the rest are Steiner points.
+pub struct TetFill {
+    pub points: Vec<[f64; 3]>,
+    pub source: Vec<Source>,
+    /// Positively oriented: `d` lies on the side `(b - a) x (c - a)` points to.
+    pub tets: Vec<[u32; 4]>,
+}
+
+fn numbers(line: &str) -> Vec<f64> {
+    line.split('#')
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .filter_map(|t| t.parse().ok())
+        .collect()
+}
+
+fn data_lines(text: &str) -> impl Iterator<Item = Vec<f64>> + '_ {
+    text.lines().map(numbers).filter(|v| !v.is_empty())
+}
+
+/// Run TetGen in `workdir` on `boundary`.
+pub fn run_tetgen(boundary: &GapBoundary, workdir: &Path, quality: f64) -> Result<TetFill, FillError> {
+    std::fs::create_dir_all(workdir)?;
+    let poly = workdir.join("gap.poly");
+    write_poly(&poly, boundary)?;
+    let exe = std::env::var("TETGEN").unwrap_or_else(|_| "tetgen".into());
+    let out = std::process::Command::new(exe)
+        .arg(format!("-pYMq{quality}/10Q"))
+        .arg(&poly)
+        .output()
+        .map_err(FillError::NoTetgen)?;
+    if !out.status.success() {
+        return Err(FillError::TetgenFailed(format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )));
+    }
+
+    let node_text = std::fs::read_to_string(workdir.join("gap.1.node"))?;
+    let mut lines = data_lines(&node_text);
+    let head = lines.next().ok_or_else(|| FillError::Parse("empty .node".into()))?;
+    let n = head[0] as usize;
+    let mut points = Vec::with_capacity(n);
+    let mut base = None;
+    for l in lines.take(n) {
+        if l.len() < 4 {
+            return Err(FillError::Parse(format!("short node line {l:?}")));
+        }
+        base.get_or_insert(l[0] as usize);
+        points.push([l[1], l[2], l[3]]);
+    }
+    let base = base.unwrap_or(0);
+
+    // TetGen prints coordinates with limited precision: compare with a
+    // tolerance, then put the exact values back so the fill shares its
+    // boundary points bit for bit with the core and the layers.
+    let nb = boundary.points.len();
+    let scale = boundary
+        .points
+        .iter()
+        .flat_map(|p| p.iter())
+        .fold(0.0f64, |m, x| m.max(x.abs()))
+        .max(1e-300);
+    for i in 0..nb {
+        match points.get(i) {
+            Some(q) if crate::geom::norm(sub(*q, boundary.points[i])) <= 1e-12 * scale => {
+                points[i] = boundary.points[i];
+            }
+            _ => return Err(FillError::BoundaryChanged(i)),
+        }
+    }
+    let mut source = boundary.source.clone();
+    source.resize(points.len(), Source::Steiner);
+
+    let ele_text = std::fs::read_to_string(workdir.join("gap.1.ele"))?;
+    let mut lines = data_lines(&ele_text);
+    let head = lines.next().ok_or_else(|| FillError::Parse("empty .ele".into()))?;
+    let nt = head[0] as usize;
+    let mut tets = Vec::with_capacity(nt);
+    for l in lines.take(nt) {
+        if l.len() < 5 {
+            return Err(FillError::Parse(format!("short ele line {l:?}")));
+        }
+        let mut t = [0u32; 4];
+        for k in 0..4 {
+            t[k] = (l[k + 1] as usize - base) as u32;
+        }
+        let p = |k: usize| points[t[k] as usize];
+        if dot(cross(sub(p(1), p(0)), sub(p(2), p(0))), sub(p(3), p(0))) < 0.0 {
+            t.swap(2, 3);
+        }
+        tets.push(t);
+    }
+    Ok(TetFill { points, source, tets })
+}
+
+/// Patch indices of `tet_mesh`.
+pub const PATCH_TO_LAYERS: usize = 0;
+pub const PATCH_TO_CORE: usize = 1;
+
+/// The fill as a polyMesh of tets, boundary faces split into the side that
+/// touches the layer top and the side that touches the core.
+pub fn tet_mesh(fill: &TetFill) -> PolyMesh {
+    let mut b = Builder::new(&[("to_layers", PatchKind::Patch), ("to_core", PatchKind::Patch)]);
+    let mut open: std::collections::HashMap<[u32; 3], (u32, [u32; 3])> = std::collections::HashMap::new();
+    for (c, t) in fill.tets.iter().enumerate() {
+        let [a, bb, cc, d] = *t;
+        // Outward faces of a positive tet.
+        for f in [[a, cc, bb], [a, bb, d], [bb, cc, d], [a, d, cc]] {
+            let mut key = f;
+            key.sort_unstable();
+            match open.remove(&key) {
+                Some((other, pts)) => b.internal(pts.to_vec(), other, c as u32),
+                None => {
+                    open.insert(key, (c as u32, f));
+                }
+            }
+        }
+    }
+    for (_, (owner, pts)) in open {
+        let to_layers = pts.iter().all(|&v| matches!(fill.source[v as usize], Source::Layer(_)));
+        b.boundary(pts.to_vec(), owner, if to_layers { PATCH_TO_LAYERS } else { PATCH_TO_CORE });
+    }
+    b.finish(fill.points.clone(), fill.tets.len())
+}
+
+/// Smallest dihedral angle over all tets, in degrees.
+pub fn min_dihedral_deg(fill: &TetFill) -> f64 {
+    let mut worst = 180.0f64;
+    for t in &fill.tets {
+        let p: Vec<[f64; 3]> = t.iter().map(|&v| fill.points[v as usize]).collect();
+        for (i, j) in [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)] {
+            // Edge (i, j); the other two vertices span the two faces.
+            let others: Vec<usize> = (0..4).filter(|&k| k != i && k != j).collect();
+            let e = sub(p[j], p[i]);
+            let n1 = cross(e, sub(p[others[0]], p[i]));
+            let n2 = cross(e, sub(p[others[1]], p[i]));
+            let c = dot(n1, n2) / (crate::geom::norm(n1) * crate::geom::norm(n2));
+            worst = worst.min(c.clamp(-1.0, 1.0).acos().to_degrees());
+        }
+    }
+    worst
+}

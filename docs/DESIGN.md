@@ -174,8 +174,20 @@ Closed surfaces only for now; symmetry planes and open geometry after M6.
   visibility 0.45 at box corners, stretch cap active there.
 - `debug::slice_meshes_png` cuts any set of polyMeshes; core and layers
   are drawn together to judge the gap the transition has to fill.
-- Next: M5 tet fill of the gap. Open: how strongly to smooth normals near
-  sharp edges (columns lean up to ~25 deg next to the car's edges).
+- Open: how strongly to smooth normals near sharp edges (columns lean up
+  to ~25 deg next to the car's edges). User is happy with it for now.
+- Carving also keeps core cells `peel * wall cell` off the layer top
+  (stretched convex corners reach past the stack height).
+- M5 tet fill (`tetfill`): external TetGen `-pYMq1.3/10`, boundary = core
+  `gap` faces + layer top, one hole per wall piece. Sphere, blob, cone,
+  simpleCar: all meshes valid, volumes of core + layers + tets + body add
+  up to the domain to 1e-13 or better, interface areas match exactly.
+  Slivers on the fixed boundary remain (car worst 0.3 deg, a few dozen
+  below 3 deg); our own mesher needs sliver removal.
+- Known layer failure: cone apex (26 deg half angle), 4 twisted prisms in
+  the top layer. Needs local termination (M8).
+- `examples/pipeline.rs` runs everything; output in target/debug-out/<name>/.
+- Next: M6 dual conversion.
 
 ## Milestones
 
@@ -186,7 +198,7 @@ Closed surfaces only for now; symmetry planes and open geometry after M6.
 - M3  flood fill + distance-based core deletion on the sphere (done)
 - M3.5 isotropic surface remesh to the wall cell size, sharp edges kept (done)
 - M4  prism layers on the sphere (no collision handling)   (done)
-- M5  gap tet fill via an external tet mesher
+- M5  gap tet fill via an external tet mesher               (done)
 - M6  dual conversion + polyMesh writer: first end-to-end poly-hexcore
       sphere
 - M7  feature edges/corners in the dual, curvature-adaptive remesh

@@ -57,20 +57,18 @@ impl std::fmt::Display for FillError {
 
 impl std::error::Error for FillError {}
 
-/// Lower bound on the distance from any point of `bbox` to the surface.
-/// Centre distance minus half the diagonal: cheap and never too large,
-/// so decisions based on it err towards "close".
-fn box_distance_lower_bound(bvh: &TriangleBvh, bbox: &Aabb) -> f64 {
+/// Is the surface possibly closer than `limit` to some point of `bbox`?
+/// Uses centre distance minus half the diagonal, a lower bound on the true
+/// box distance: cheap, and it errs towards "close". The query radius is
+/// capped, so boxes far from the surface cost next to nothing.
+fn box_closer_than(bvh: &TriangleBvh, bbox: &Aabb, limit: f64) -> bool {
     let c = bbox.center();
     let half_diag = 0.5
         * ((bbox.max[0] - bbox.min[0]).powi(2)
             + (bbox.max[1] - bbox.min[1]).powi(2)
             + (bbox.max[2] - bbox.min[2]).powi(2))
         .sqrt();
-    match bvh.closest_point(c) {
-        Some(hit) => hit.dist2.sqrt() - half_diag,
-        None => f64::INFINITY,
-    }
+    limit + half_diag > 0.0 && bvh.closest_point_within(c, limit + half_diag).is_some()
 }
 
 /// Build the octree for `sizing`: everything down to the coarse level,
@@ -90,7 +88,7 @@ pub fn refine_near_surface(root: &Aabb, bvh: &TriangleBvh, sizing: &crate::setti
         }
         let s = t.cell_size(c);
         let bb = t.cell_bbox(c);
-        box_distance_lower_bound(bvh, &bb) < sizing.keep_out + b * (s - sizing.wall_cell)
+        box_closer_than(bvh, &bb, sizing.keep_out + b * (s - sizing.wall_cell))
     });
     crate::orthotree::balance(&mut tree, sizing.balance);
     tree
@@ -183,13 +181,21 @@ pub fn flood_fill(
 /// Uses the conservative box distance, so it may carve slightly more than
 /// asked, never less. Returns how many leaves were carved.
 pub fn carve_gap(tree: &Octree, bvh: &TriangleBvh, class: &mut [CellClass], keep_out: f64) -> usize {
+    carve_gap_multi(tree, &[(bvh, keep_out)], class)
+}
+
+/// `carve_gap` against several surfaces at once, each with its own
+/// distance. Used with the wall (layer stack + peel) and the layer top
+/// (peel only): at convex corners the stretched layer top reaches further
+/// out than the stack height, and the core must clear it too.
+pub fn carve_gap_multi(tree: &Octree, surfaces: &[(&TriangleBvh, f64)], class: &mut [CellClass]) -> usize {
     let mut n = 0;
     for (i, c) in tree.cells().iter().enumerate() {
         if class[i] != CellClass::Core {
             continue;
         }
         let bb = tree.cell_bbox(c);
-        if box_distance_lower_bound(bvh, &bb) < keep_out {
+        if surfaces.iter().any(|(bvh, d)| box_closer_than(bvh, &bb, *d)) {
             class[i] = CellClass::Gap;
             n += 1;
         }
@@ -299,6 +305,7 @@ mod tests {
             coarse_level: 2,
             coarse_cell: 1.0,
             keep_out: 0.0,
+            top_clearance: 0.0,
             buffer_layers: 1,
             balance: BalanceKind::Full,
             surface_size: 0.125,
