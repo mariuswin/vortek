@@ -18,7 +18,7 @@ use hexcoremesher::classify::{self, CellClass};
 use hexcoremesher::inside::{InsideOracle, Side};
 use hexcoremesher::orthotree::Orthotree;
 use hexcoremesher::settings::{MeshSettings, Sizing};
-use hexcoremesher::{check, debug, foam, polymesh, remesh, stl, Aabb};
+use hexcoremesher::{check, debug, foam, layers, polymesh, remesh, stl, Aabb};
 use std::time::Instant;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -34,7 +34,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Domain: cube four times the body size, body in the middle.
     let domain = Aabb::from_center_size(c, [4.0 * size; 3]);
     let first: f64 = args.get(2).map(|s| s.parse()).transpose()?.unwrap_or(size / 250.0);
-    let sizing = Sizing::derive(&MeshSettings::new(first), domain.size())?;
+    let settings = MeshSettings::new(first);
+    let sizing = Sizing::derive(&settings, domain.size())?;
     println!("{name}: {} triangles, first layer {first:.4e}\n{sizing}", surface.num_tris());
 
     let t = Instant::now();
@@ -82,6 +83,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let case = out.join(format!("{name}_core"));
     foam::write_case(&case, &mesh)?;
     println!("wrote {}", case.display());
+
+    // Prism layers on the same wall.
+    let t = Instant::now();
+    let (lay, lrep) = layers::grow(&surface, &layers::LayerSpec::from_settings(&settings));
+    let lmesh = layers::layer_mesh(&lay);
+    let lcheck = check::check(&lmesh);
+    println!("layers in {:.2?}\n{lrep}\n{lcheck}", t.elapsed());
+    let lcase = out.join(format!("{name}_layers"));
+    foam::write_case(&lcase, &lmesh)?;
+    println!("wrote {}", lcase.display());
+    for (axis, tag) in [(1usize, "y"), (2, "z")] {
+        let (ua, va) = [(1, 2), (0, 2), (0, 1)][axis];
+        // Full view and a close-up of the gap on the +u side.
+        for (zoom, suffix) in [(0.7, "mesh"), (0.12, "mesh_zoom")] {
+            let half = zoom * size;
+            let centre_u = if suffix == "mesh" { c[ua] } else { bb.max[ua] - 0.02 * size };
+            let png = out.join(format!("{name}_{suffix}_{tag}.png"));
+            debug::slice_meshes_png(
+                &png,
+                &[(&mesh, [30, 60, 140]), (&lmesh, [190, 40, 40])],
+                axis,
+                c[axis] + 1e-7 * size,
+                (centre_u - half, centre_u + half),
+                (c[va] - half, c[va] + half),
+                900,
+            )?;
+            println!("wrote {}", png.display());
+        }
+    }
     let vtk = out.join(format!("{name}_octree.vtk"));
     debug::write_vtk(&vtk, &tree, &class, |k| k != CellClass::Solid)?;
     println!("wrote {}", vtk.display());

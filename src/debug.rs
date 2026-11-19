@@ -257,3 +257,60 @@ pub fn render_surface_png(
     }
     write_png(path, width, height, &rgb)
 }
+
+/// Cut one or more polyMeshes with the plane `axis = value` and draw the
+/// cell outlines in that plane, each mesh in its own colour. Region
+/// `[u0,u1] x [v0,v1]` over the other two axes in increasing order.
+#[allow(clippy::too_many_arguments)]
+pub fn slice_meshes_png(
+    path: &std::path::Path,
+    meshes: &[(&crate::polymesh::PolyMesh, [u8; 3])],
+    axis: usize,
+    value: f64,
+    (u0, u1): (f64, f64),
+    (v0, v1): (f64, f64),
+    width: usize,
+) -> std::io::Result<()> {
+    let (ua, va) = match axis {
+        0 => (1, 2),
+        1 => (0, 2),
+        _ => (0, 1),
+    };
+    let px = (u1 - u0) / width as f64;
+    let height = ((v1 - v0) / px).round().max(1.0) as usize;
+    let mut rgb = vec![255u8; width * height * 3];
+    let to_px = |p: [f64; 3]| ((p[ua] - u0) / px, (v1 - p[va]) / px);
+
+    for (mesh, col) in meshes {
+        for face in &mesh.faces {
+            let mut cuts: Vec<[f64; 3]> = Vec::with_capacity(2);
+            for k in 0..face.len() {
+                let a = mesh.points[face[k] as usize];
+                let b = mesh.points[face[(k + 1) % face.len()] as usize];
+                let (da, db) = (a[axis] - value, b[axis] - value);
+                if (da < 0.0) != (db < 0.0) {
+                    let t = da / (da - db);
+                    cuts.push([a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]), a[2] + t * (b[2] - a[2])]);
+                }
+            }
+            if cuts.len() < 2 {
+                continue;
+            }
+            let (x0, y0) = to_px(cuts[0]);
+            let (x1, y1) = to_px(cuts[1]);
+            let steps = ((x1 - x0).abs().max((y1 - y0).abs()).ceil() as usize).max(1);
+            if steps > 4 * (width + height) {
+                continue; // off-screen giant face, not worth drawing
+            }
+            for s in 0..=steps {
+                let t = s as f64 / steps as f64;
+                let (x, y) = (x0 + t * (x1 - x0), y0 + t * (y1 - y0));
+                if x >= 0.0 && y >= 0.0 && (x as usize) < width && (y as usize) < height {
+                    let k = (y as usize) * width + x as usize;
+                    rgb[3 * k..3 * k + 3].copy_from_slice(col);
+                }
+            }
+        }
+    }
+    write_png(path, width, height, &rgb)
+}

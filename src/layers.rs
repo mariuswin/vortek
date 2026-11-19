@@ -1,0 +1,388 @@
+//! Prism layers grown from the wall triangles (milestone M4, no collision
+//! handling yet).
+//!
+//! Robustness first; when in doubt this follows engrid and SALOME's viscous
+//! layers. Per wall vertex:
+//!
+//! 1. **Most normal normal** (Aubry & Löhner 2008): the direction that
+//!    maximises the smallest dot product with the adjacent face normals,
+//!    i.e. the centre of the smallest spherical cap holding them. Unlike an
+//!    average it is visible from every adjacent face whenever such a
+//!    direction exists. Its worst dot product is the vertex's *visibility*.
+//! 2. **Constrained smoothing**: a few Laplacian passes over the normal
+//!    field to straighten the columns in concave regions. A smoothed normal
+//!    is only accepted if every adjacent face still sees it at no less than
+//!    `SMOOTH_KEEP` of the vertex's own visibility.
+//! 3. **Thickness correction**: extruding a distance `H` along `n` puts the
+//!    point `H (n . n_f)` above face `f`; dividing the step by the smallest
+//!    such dot product keeps the layer at least `H` thick everywhere, capped
+//!    at `MAX_STRETCH` so sharp edges do not shoot out.
+//!
+//! Validity: every prism must have six positive corner tetrahedra (the
+//! check that catches both inversion and twisting). Failures are reported,
+//! not fixed; local termination is milestone M8.
+
+use crate::geom::{add, cross, dot, norm, normalize, scale, sub};
+use crate::polymesh::{Builder, PatchKind, PolyMesh};
+use crate::stl::TriSurface;
+
+/// Adjacent faces must see a normal at least this well (cos of ~87 deg).
+const MIN_VISIBILITY: f64 = 0.05;
+const SMOOTH_ITERATIONS: usize = 5;
+const SMOOTH_KEEP: f64 = 0.9;
+const MAX_STRETCH: f64 = 2.0;
+
+#[derive(Clone, Debug)]
+pub struct LayerSpec {
+    pub first_height: f64,
+    pub layers: u32,
+    pub growth: f64,
+}
+
+impl LayerSpec {
+    pub fn from_settings(s: &crate::settings::MeshSettings) -> Self {
+        LayerSpec {
+            first_height: s.first_layer_height,
+            layers: s.layers,
+            growth: s.growth,
+        }
+    }
+
+    /// Cumulative heights, `layers + 1` entries starting at 0.
+    pub fn heights(&self) -> Vec<f64> {
+        let mut h = vec![0.0];
+        let mut step = self.first_height;
+        for _ in 0..self.layers {
+            h.push(h.last().unwrap() + step);
+            step *= self.growth;
+        }
+        h
+    }
+}
+
+/// The grown layers: `points[k * nv + v]` is wall vertex `v` lifted to
+/// height level `k`.
+pub struct Layers {
+    pub wall: TriSurface,
+    pub n_layers: usize,
+    pub normals: Vec<[f64; 3]>,
+    /// Step multiplier from the thickness correction, per wall vertex.
+    pub stretch: Vec<f64>,
+    pub points: Vec<[f64; 3]>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LayerReport {
+    /// Worst visibility over all wall vertices (1 = flat, 0 = edge-on).
+    pub min_visibility: f64,
+    /// Vertices with no direction every adjacent face can see.
+    pub n_invisible: usize,
+    pub max_stretch: f64,
+    /// Smoothing steps rejected by the visibility constraint.
+    pub smoothing_rejected: usize,
+    pub n_prisms: usize,
+    /// Prisms with a non-positive corner tetrahedron.
+    pub n_bad_prisms: usize,
+    /// Smallest corner tetrahedron volume over the ideal for its prism.
+    pub min_corner_ratio: f64,
+}
+
+impl std::fmt::Display for LayerReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        writeln!(
+            f,
+            "normals: min visibility {:.3}, {} invisible, max stretch {:.3}, {} smoothing steps rejected",
+            self.min_visibility, self.n_invisible, self.max_stretch, self.smoothing_rejected
+        )?;
+        write!(
+            f,
+            "prisms: {} ({} bad), min corner ratio {:.3}",
+            self.n_prisms, self.n_bad_prisms, self.min_corner_ratio
+        )
+    }
+}
+
+/// Centre of the smallest cap holding the unit vectors `ns`
+/// (Bădoiu–Clarkson iteration on the enclosing ball, projected back to
+/// the sphere). Good to well under a degree after a hundred steps.
+pub fn most_normal(ns: &[[f64; 3]]) -> Option<[f64; 3]> {
+    let mut c = [0.0; 3];
+    for n in ns {
+        c = add(c, *n);
+    }
+    let mut c = scale(c, 1.0 / ns.len() as f64);
+    for it in 1..=200 {
+        let far = ns
+            .iter()
+            .min_by(|a, b| dot(**a, c).partial_cmp(&dot(**b, c)).unwrap())?;
+        c = add(c, scale(sub(*far, c), 1.0 / (it as f64 + 1.0)));
+    }
+    normalize(c)
+}
+
+fn visibility(n: [f64; 3], faces: &[[f64; 3]]) -> f64 {
+    faces.iter().map(|f| dot(n, *f)).fold(f64::INFINITY, f64::min)
+}
+
+/// Signed volume of a tetrahedron, times six.
+fn tet6(a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3]) -> f64 {
+    dot(cross(sub(b, a), sub(c, a)), sub(d, a))
+}
+
+pub fn grow(wall: &TriSurface, spec: &LayerSpec) -> (Layers, LayerReport) {
+    let nv = wall.points.len();
+    let mut report = LayerReport::default();
+
+    // Unit face normals and the faces around each vertex.
+    let fnorm: Vec<[f64; 3]> = (0..wall.num_tris())
+        .map(|t| wall.normal(t).unwrap_or([0.0; 3]))
+        .collect();
+    let mut vfaces: Vec<Vec<[f64; 3]>> = vec![Vec::new(); nv];
+    let mut vnb: Vec<Vec<u32>> = vec![Vec::new(); nv];
+    for (t, tri) in wall.tris.iter().enumerate() {
+        for k in 0..3 {
+            vfaces[tri[k] as usize].push(fnorm[t]);
+            for j in 1..3 {
+                vnb[tri[k] as usize].push(tri[(k + j) % 3]);
+            }
+        }
+    }
+    for nb in &mut vnb {
+        nb.sort_unstable();
+        nb.dedup();
+    }
+
+    // 1. Most normal normal.
+    let mut normals = vec![[0.0; 3]; nv];
+    let mut vis = vec![0.0; nv];
+    for v in 0..nv {
+        if vfaces[v].is_empty() {
+            continue;
+        }
+        let n = most_normal(&vfaces[v]).unwrap_or([0.0, 0.0, 1.0]);
+        normals[v] = n;
+        vis[v] = visibility(n, &vfaces[v]);
+    }
+
+    // 2. Constrained smoothing.
+    for _ in 0..SMOOTH_ITERATIONS {
+        let old = normals.clone();
+        for v in 0..nv {
+            if vnb[v].is_empty() {
+                continue;
+            }
+            let mut s = old[v];
+            for &w in &vnb[v] {
+                s = add(s, old[w as usize]);
+            }
+            let Some(s) = normalize(s) else { continue };
+            if visibility(s, &vfaces[v]) >= SMOOTH_KEEP * vis[v] {
+                normals[v] = s;
+            } else {
+                report.smoothing_rejected += 1;
+            }
+        }
+    }
+
+    // 3. Thickness correction.
+    let mut stretch = vec![1.0; nv];
+    report.min_visibility = f64::INFINITY;
+    for v in 0..nv {
+        if vfaces[v].is_empty() {
+            continue;
+        }
+        let vis_v = visibility(normals[v], &vfaces[v]);
+        report.min_visibility = report.min_visibility.min(vis_v);
+        if vis_v < MIN_VISIBILITY {
+            report.n_invisible += 1;
+            stretch[v] = MAX_STRETCH;
+        } else {
+            stretch[v] = (1.0 / vis_v).min(MAX_STRETCH);
+        }
+        report.max_stretch = report.max_stretch.max(stretch[v]);
+    }
+
+    let heights = spec.heights();
+    let n_layers = spec.layers as usize;
+    let mut points = Vec::with_capacity((n_layers + 1) * nv);
+    for h in &heights {
+        for v in 0..nv {
+            points.push(add(wall.points[v], scale(normals[v], stretch[v] * h)));
+        }
+    }
+
+    // Prism validity: six corner tetrahedra per prism.
+    report.min_corner_ratio = f64::INFINITY;
+    for k in 0..n_layers {
+        let dh = heights[k + 1] - heights[k];
+        for tri in &wall.tris {
+            let lo = |i: usize| points[k * nv + tri[i] as usize];
+            let hi = |i: usize| points[(k + 1) * nv + tri[i] as usize];
+            let base = norm(cross(sub(lo(1), lo(0)), sub(lo(2), lo(0))));
+            let ideal = base * dh;
+            let corners = [
+                tet6(lo(0), lo(1), lo(2), hi(0)),
+                tet6(lo(1), lo(2), lo(0), hi(1)),
+                tet6(lo(2), lo(0), lo(1), hi(2)),
+                tet6(hi(0), hi(2), hi(1), lo(0)),
+                tet6(hi(1), hi(0), hi(2), lo(1)),
+                tet6(hi(2), hi(1), hi(0), lo(2)),
+            ];
+            let worst = corners.iter().copied().fold(f64::INFINITY, f64::min);
+            report.n_prisms += 1;
+            if worst <= 0.0 {
+                report.n_bad_prisms += 1;
+            }
+            if ideal > 0.0 {
+                report.min_corner_ratio = report.min_corner_ratio.min(worst / ideal);
+            }
+        }
+    }
+
+    (
+        Layers {
+            wall: wall.clone(),
+            n_layers,
+            normals,
+            stretch,
+            points,
+        },
+        report,
+    )
+}
+
+/// Patch indices of `layer_mesh`.
+pub const PATCH_WALL: usize = 0;
+pub const PATCH_TOP: usize = 1;
+pub const PATCH_SIDE: usize = 2;
+
+/// The layers as prism cells. Cell `k * n_tris + t` sits on wall triangle
+/// `t` in layer `k`. Patches: `wall`, `layer_top` (where the transition
+/// attaches) and `layer_side` (only on open walls).
+pub fn layer_mesh(l: &Layers) -> PolyMesh {
+    let nt = l.wall.num_tris() as u32;
+    let nv = l.wall.points.len() as u32;
+    let nl = l.n_layers as u32;
+    let cell = |k: u32, t: u32| k * nt + t;
+    let pt = |k: u32, v: u32| k * nv + v;
+
+    // Triangles across each wall edge, keyed by the directed edge.
+    let mut across = std::collections::HashMap::new();
+    for (t, tri) in l.wall.tris.iter().enumerate() {
+        for i in 0..3 {
+            across.insert((tri[i], tri[(i + 1) % 3]), t as u32);
+        }
+    }
+
+    let mut b = Builder::new(&[
+        ("wall", PatchKind::Wall),
+        ("layer_top", PatchKind::Patch),
+        ("layer_side", PatchKind::Patch),
+    ]);
+    for (t, tri) in l.wall.tris.iter().enumerate() {
+        let t = t as u32;
+        // Wall triangles face into the prism, so the wall face is reversed.
+        b.boundary(vec![pt(0, tri[0]), pt(0, tri[2]), pt(0, tri[1])], cell(0, t), PATCH_WALL);
+        for k in 0..nl {
+            let top: Vec<u32> = tri.iter().map(|&v| pt(k + 1, v)).collect();
+            if k + 1 < nl {
+                b.internal(top, cell(k, t), cell(k + 1, t));
+            } else {
+                b.boundary(top, cell(k, t), PATCH_TOP);
+            }
+            for i in 0..3 {
+                let (p, q) = (tri[i], tri[(i + 1) % 3]);
+                // [p, q, q', p'] is oriented out of t across edge p->q.
+                let quad = vec![pt(k, p), pt(k, q), pt(k + 1, q), pt(k + 1, p)];
+                match across.get(&(q, p)) {
+                    Some(&o) if o > t => b.internal(quad, cell(k, t), cell(k, o)),
+                    Some(_) => {} // emitted from the other side
+                    None => b.boundary(quad, cell(k, t), PATCH_SIDE),
+                }
+            }
+        }
+    }
+    b.finish(l.points.clone(), (nl * nt) as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::remesh::{remesh, RemeshSettings};
+
+    #[test]
+    fn most_normal_beats_the_average() {
+        // Three faces of a cube corner plus many copies of one of them: the
+        // average leans towards the crowd, the most normal stays on the
+        // diagonal.
+        let mut ns = vec![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        for _ in 0..10 {
+            ns.push([1.0, 0.0, 0.0]);
+        }
+        let n = most_normal(&ns).unwrap();
+        let d = 1.0 / 3f64.sqrt();
+        assert!(norm(sub(n, [d, d, d])) < 0.02, "{n:?}");
+        assert!(visibility(n, &ns) > 0.56);
+    }
+
+    #[test]
+    fn heights_are_geometric() {
+        let h = LayerSpec { first_height: 1.0, layers: 3, growth: 2.0 }.heights();
+        assert_eq!(h, vec![0.0, 1.0, 3.0, 7.0]);
+    }
+
+    #[test]
+    fn sphere_layers_are_valid_prisms() {
+        let p = format!("{}/tests/reference/geometries/sphere.stl.gz", env!("CARGO_MANIFEST_DIR"));
+        let (s, _) = crate::stl::read_stl_gz_file(p).unwrap();
+        let (wall, _) = remesh(&s, &RemeshSettings::new(0.05));
+        let spec = LayerSpec { first_height: 0.004, layers: 5, growth: 1.2 };
+        let (layers, rep) = grow(&wall, &spec);
+        assert_eq!(rep.n_bad_prisms, 0, "{rep}");
+        assert_eq!(rep.n_invisible, 0, "{rep}");
+        let mesh = layer_mesh(&layers);
+        let r = crate::check::check(&mesh);
+        assert!(r.is_ok(), "{r}");
+        assert_eq!(mesh.patches[PATCH_SIDE].size, 0);
+        // Shell volume on a sphere of radius R: area * T * (1 + T/R + T^2/3R^2).
+        let stack = spec.heights()[5];
+        let area: f64 = (0..wall.num_tris())
+            .map(|t| {
+                let [a, b, c] = wall.triangle(t);
+                0.5 * norm(cross(sub(b, a), sub(c, a)))
+            })
+            .sum();
+        let r0 = 0.5;
+        let expect = area * stack * (1.0 + stack / r0 + stack * stack / (3.0 * r0 * r0));
+        assert!((r.total_volume / expect - 1.0).abs() < 0.01, "{} vs {expect}", r.total_volume);
+    }
+
+    #[test]
+    fn cube_edges_keep_layer_thickness() {
+        // Sharp convex edges: columns fan out, thickness correction keeps
+        // each layer at full height above every face.
+        let c = [
+            [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0],
+        ];
+        let quads = [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [2, 3, 7, 6], [0, 4, 7, 3], [1, 2, 6, 5]];
+        let mut tris = Vec::new();
+        for q in quads {
+            tris.push([q[0], q[1], q[2]]);
+            tris.push([q[0], q[2], q[3]]);
+        }
+        let (wall, _) = remesh(&TriSurface { points: c.to_vec(), tris }, &RemeshSettings::new(0.1));
+        let spec = LayerSpec { first_height: 0.01, layers: 4, growth: 1.2 };
+        let (layers, rep) = grow(&wall, &spec);
+        assert_eq!(rep.n_bad_prisms, 0, "{rep}");
+        let r = crate::check::check(&layer_mesh(&layers));
+        assert!(r.is_ok(), "{r}");
+        // Every top point is at least the stack height off the cube.
+        let stack = spec.heights()[4];
+        let nv = wall.points.len();
+        for p in &layers.points[4 * nv..] {
+            let d = (0..3).map(|i| (p[i] - 1.0).max(-p[i]).max(0.0).powi(2)).sum::<f64>().sqrt();
+            assert!(d > stack * 0.999, "top point {p:?} only {d} off the cube, stack {stack}");
+        }
+    }
+}

@@ -38,6 +38,9 @@ That is the plan below.
 
 - Fluent poly conversion — dual of tets, the basis of our transition
 - engrid       — layer front, local layer termination, collision handling
+- SALOME SMESH viscous layers — second reference for layer normals and
+                 shrinking; when in doubt on layers, follow engrid/SALOME
+                 and pick the most robust variant
 - snappyHexMesh— octree domain, refinement levels, locationInMesh flood
                  fill; what NOT to do (we do not morph hexes onto the surface)
 - cfMesh       — quality thinking
@@ -164,7 +167,15 @@ Closed surfaces only for now; symmetry planes and open geometry after M6.
   hidden, 1.0). Sphere/cone/blob/simpleCar: 97-99% of edges within
   [0.8, 1.33] of the target, min angles 19-29 deg, 1.5-2.5 s each.
 - The core pipeline example now runs on the remeshed surface.
-- Next: M4 prism layers on the sphere.
+- M4 prism layers (`layers`): most-normal vertex normals (Aubry & Löhner),
+  constrained Laplacian smoothing (keeps >= 0.9 of the visibility),
+  thickness correction capped at 2x, six-corner-tet prism check. Sphere:
+  139k prisms, 0 bad, checkMesh OK. simpleCar: 93.5k prisms, 0 bad, min
+  visibility 0.45 at box corners, stretch cap active there.
+- `debug::slice_meshes_png` cuts any set of polyMeshes; core and layers
+  are drawn together to judge the gap the transition has to fill.
+- Next: M5 tet fill of the gap. Open: how strongly to smooth normals near
+  sharp edges (columns lean up to ~25 deg next to the car's edges).
 
 ## Milestones
 
@@ -174,7 +185,7 @@ Closed surfaces only for now; symmetry planes and open geometry after M6.
       (validator done, quality metrics with the first non-hex cells)
 - M3  flood fill + distance-based core deletion on the sphere (done)
 - M3.5 isotropic surface remesh to the wall cell size, sharp edges kept (done)
-- M4  prism layers on the sphere (no collision handling)
+- M4  prism layers on the sphere (no collision handling)   (done)
 - M5  gap tet fill via an external tet mesher
 - M6  dual conversion + polyMesh writer: first end-to-end poly-hexcore
       sphere

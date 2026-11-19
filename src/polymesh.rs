@@ -201,49 +201,24 @@ pub fn core_mesh(tree: &Octree, ortho: &Orthotree, class: &[CellClass]) -> PolyM
     }
     let lines = Lines::new(&int_points);
 
-    // Pass 2: polygons with hanging nodes, oriented out of the owner.
-    struct Face {
-        pts: Vec<u32>,
-        owner: u32,
-        neighbour: Option<u32>,
-        patch: usize,
-    }
-    let mut faces: Vec<Face> = Vec::with_capacity(raw.len());
+    // Pass 2: polygons with hanging nodes.
+    let mut b = Builder::new(&[("domain", PatchKind::Patch), ("gap", PatchKind::Wall)]);
     let mut buf = Vec::new();
     for f in raw {
         let mut pts = Vec::with_capacity(8);
         for k in 0..4 {
             let a = f.quad[k];
-            let b = f.quad[(k + 1) % 4];
+            let q = f.quad[(k + 1) % 4];
             pts.push(point_id[&a]);
             buf.clear();
-            lines.between(a, b, &mut buf);
+            lines.between(a, q, &mut buf);
             pts.extend(buf.iter().map(|p| point_id[p]));
         }
-        let (owner, neighbour) = match f.to {
-            Some(t) if t < f.from => {
-                pts.reverse();
-                (t, Some(f.from))
-            }
-            other => (f.from, other),
-        };
-        faces.push(Face { pts, owner, neighbour, patch: f.patch });
+        match f.to {
+            Some(t) => b.internal(pts, f.from, t),
+            None => b.boundary(pts, f.from, f.patch),
+        }
     }
-    faces.sort_by_key(|f| match f.neighbour {
-        Some(n) => (0usize, f.owner, n),
-        None => (1 + f.patch, f.owner, 0),
-    });
-
-    let n_internal = faces.iter().filter(|f| f.neighbour.is_some()).count();
-    let mut patches = vec![
-        Patch { name: "domain".into(), kind: PatchKind::Patch, start: 0, size: 0 },
-        Patch { name: "gap".into(), kind: PatchKind::Wall, start: 0, size: 0 },
-    ];
-    for f in &faces[n_internal..] {
-        patches[f.patch].size += 1;
-    }
-    patches[0].start = n_internal;
-    patches[1].start = n_internal + patches[0].size;
 
     let scale = tree.root_size / crate::octree::WORLD_SIZE as f64;
     let points = int_points
@@ -256,14 +231,68 @@ pub fn core_mesh(tree: &Octree, ortho: &Orthotree, class: &[CellClass]) -> PolyM
             ]
         })
         .collect();
+    b.finish(points, n_cells as usize)
+}
 
-    PolyMesh {
-        points,
-        owner: faces.iter().map(|f| f.owner).collect(),
-        neighbour: faces[..n_internal].iter().map(|f| f.neighbour.unwrap()).collect(),
-        faces: faces.into_iter().map(|f| f.pts).collect(),
-        patches,
-        n_cells: n_cells as usize,
+/// Collects faces in any order and sorts them into polyMesh layout.
+pub struct Builder {
+    faces: Vec<(Vec<u32>, u32, Option<u32>, usize)>,
+    patches: Vec<(String, PatchKind)>,
+}
+
+impl Builder {
+    pub fn new(patches: &[(&str, PatchKind)]) -> Self {
+        Builder {
+            faces: Vec::new(),
+            patches: patches.iter().map(|(n, k)| (n.to_string(), *k)).collect(),
+        }
+    }
+
+    /// Face between cells `from` and `to`, points ordered so the normal
+    /// points out of `from`. Flipped here if `from` is not the owner.
+    pub fn internal(&mut self, mut pts: Vec<u32>, from: u32, to: u32) {
+        debug_assert_ne!(from, to);
+        if to < from {
+            pts.reverse();
+            self.faces.push((pts, to, Some(from), usize::MAX));
+        } else {
+            self.faces.push((pts, from, Some(to), usize::MAX));
+        }
+    }
+
+    /// Boundary face of `owner`, normal pointing out of it.
+    pub fn boundary(&mut self, pts: Vec<u32>, owner: u32, patch: usize) {
+        debug_assert!(patch < self.patches.len());
+        self.faces.push((pts, owner, None, patch));
+    }
+
+    pub fn finish(mut self, points: Vec<[f64; 3]>, n_cells: usize) -> PolyMesh {
+        self.faces.sort_by_key(|f| match f.2 {
+            Some(n) => (0usize, f.1, n),
+            None => (1 + f.3, f.1, 0),
+        });
+        let n_internal = self.faces.iter().filter(|f| f.2.is_some()).count();
+        let mut patches: Vec<Patch> = self
+            .patches
+            .into_iter()
+            .map(|(name, kind)| Patch { name, kind, start: 0, size: 0 })
+            .collect();
+        for f in &self.faces[n_internal..] {
+            patches[f.3].size += 1;
+        }
+        let mut start = n_internal;
+        for p in &mut patches {
+            p.start = start;
+            start += p.size;
+        }
+        PolyMesh {
+            points,
+            owner: self.faces.iter().map(|f| f.1).collect(),
+            neighbour: self.faces[..n_internal].iter().map(|f| f.2.unwrap()).collect(),
+            faces: self.faces.into_iter().map(|f| f.0).collect(),
+            patches,
+            n_cells,
+        }
     }
 }
 
