@@ -6,83 +6,138 @@ back to it when a decision is not obvious from the code itself.
 ## Goal
 
 A hexahedral-dominant volume mesher in the spirit of Ansys Fluent's
-hexcore/mosaic. Cartesian octree core, polyhedral transition band, and
-body-fitted prism-stack boundary layers on walls. Where mosaic behaviour is
-unclear we copy engrid instead of inventing our own thing.
+poly-hexcore (mosaic). Cartesian octree core, poly-prism boundary layers on
+walls, and a conformal polyhedral transition between the two. Where mosaic
+behaviour is unclear we copy engrid / Fluent's older public tet-to-poly
+approach instead of inventing our own thing.
 
 Rust, serial first, but every data structure should be easy to parallelize
 later (flat vectors, Morton keys, no pointers between cells).
 
+## The target look, and what we actually know about it
+
+Mosaic's algorithm is not published. What is visible in poly-hexcore
+meshes and the public material:
+
+- the core is octree hexes with 2:1 steps,
+- wall faces are polygons (mostly hexagons), and the layer cells are
+  poly-prisms, i.e. polygonal columns extruded from the wall,
+- the transition between layer top and hex core is general polyhedra; no
+  tets or pyramids survive,
+- all interfaces are conformal; hanging nodes are absorbed by polyhedra.
+
+So the honeycomb look comes from the polygonal wall mesh, not from
+transition cells between triangular prism columns (an earlier version of
+this file said the latter).
+
+Our reconstruction: Fluent has built polyhedral meshes as the dual of a
+tet mesh for a long time, and poly-hexcore reads like that plus a hex core.
+That is the plan below.
+
 ## References we lean on
 
-- cfMesh       — cut-cell templates, quality thinking
-- snappyHexMesh— octree domain, refinement levels, what NOT to do
-                 (we do not morph hexes onto the surface)
-- engrid       — layer-front trimming, local layer termination, gap fill
-- Ansys mosaic — the target look: hexes in the layers where possible,
-                 polyhedra only as transition
+- Fluent poly conversion — dual of tets, the basis of our transition
+- engrid       — layer front, local layer termination, collision handling
+- snappyHexMesh— octree domain, refinement levels, locationInMesh flood
+                 fill; what NOT to do (we do not morph hexes onto the surface)
+- cfMesh       — quality thinking
+- Star-CCM+ trimmer — the fallback look if the tet/dual route fails
+  (refine octree in the gap, cut it with the layer top)
 
 ## Pipeline
 
 1. Read geometry (STL first, later CGNS/STEP) and heal it.
 2. Feature extraction: sharp edges, corners, surface patches.
-3. Octree build, refinement from surface proximity, curvature, features.
-4. 2:1 balance between neighbouring leaves.
-5. Inside/outside classification (Delaunay test, cfMesh style).
-6. Delete intersected leaves; this opens the "gap region" between the
-   surface and the hex core.
-7. Boundary layers, built inside the gap only:
-   - quad base on the wall (start with triangle-split-to-quads)
+3. Surface remesh to a triangle mesh following a size field (curvature,
+   proximity, features). This mesh decides the quality of everything
+   downstream, so it is a real stage, not a preprocessing detail.
+4. Prism layers grown from the triangles:
    - smoothed node normals
    - geometric extrusion, per-layer collision checks
-   - local termination where fronts collide, never push the core back
-8. Fill the remaining gap between layer front and hex core with
-   polyhedra; use templates for the canonical flat/edge/vertex cases so
-   the common geometry comes out clean.
-9. Quality optimisation (prism sweeping, constrained smoothing).
-10. Write OpenFOAM polyMesh.
+   - local termination where fronts collide
+5. Octree build, refinement from surface proximity and layer-top size, so
+   the jump from the last layer to the first core cell is controlled.
+6. 2:1 balance between neighbouring leaves (faces, edges and corners).
+7. Inside/outside by flood fill over the octree from a material point,
+   across faces of leaves the surface does not cut.
+8. Delete core leaves within `T_layers + c * h_local` of the surface (signed
+   distance through the BVH). What remains is the hex core; its outer
+   boundary is a staircase of quads with hanging nodes.
+9. Tet-fill the gap. Boundary: layer-top triangles plus the core staircase
+   quads, each split into two triangles. Both boundaries stay fixed.
+10. Dual conversion of everything that is not core:
+    - tet region: one polyhedron per tet node,
+    - layers: dual of the wall triangle mesh (one polygon per wall node),
+      extruded along the same normals and layer heights -> poly-prisms,
+    - core interface: core quads are kept as faces of the adjacent dual
+      cells, the split diagonals vanish, hanging nodes become polygon
+      vertices,
+    - feature edges and corners stay primal so they are not rounded off.
+11. Quality pass: merge tiny faces, collapse short edges, smooth dual
+    vertices with the core fixed.
+12. Write OpenFOAM polyMesh.
 
 ## Decided
 
 - Rust.
-- Prism-stack layers (the honeycomb look comes from the polyhedral
-  transition cells between prism columns, not from hex layers).
-- Body-fitted conformal. Prism layers force this anyway.
-- Trimming as the primary gap-fill mechanism, template fitting as the fast
-  path for canonical cases. We never move hex vertices onto the surface.
-- Layers live in the gap region only. If the gap is too thin for the
-  requested layer count, the local layer count is reduced. The core does
-  not move.
+- Poly-hexcore: octree hex core, poly-prism layers, polyhedral transition
+  built as the dual of a tet fill. Templates are at most a later fast path,
+  not the mechanism; cut cells are out.
+- Layers are grown on triangles and dualised afterwards. No
+  triangle-split-to-quads.
+- Body-fitted conformal. We never move hex vertices onto the surface.
+- The gap is made wide enough for the layers by deleting core cells by
+  distance, not only intersected ones. If the gap is still too thin
+  locally, the local layer count is reduced. The core does not move.
+- Inside/outside by octree flood fill from a material point. The ray
+  oracle stays as a debugging/cross-check tool only; ray parity is
+  meaningless on open surfaces, and most of our test geometry is open.
+- Octree keys: Morton code of the cell anchor at full resolution plus the
+  level. Coordinates at the cell's own level are ambiguous across levels.
 - polyMesh is the output format and doubles as a topology test: mesh must
   stay 1- or 2-manifold, faces sorted internal-first then per patch,
   owner < neighbour.
 - Serial first, parallel-friendly everywhere.
+- Licence: MIT/Apache. That rules out linking TetGen (AGPL). External tools
+  are fine as a temporary pipeline step only.
 
 ## Open / next questions
 
-- Wall front: start with triangle-split-to-quads, upgrade to a real
-  quad-dominant surface remesh later.
+- Tet mesher: our own constrained Delaunay + boundary recovery long term;
+  fTetWild (MPL) or TetGen as an external step to prove the pipeline first.
+- Dual conversion at feature edges and at the core interface: the fiddly
+  part, needs its own design note before M7.
+- Single cubic root vs. a forest of octrees on a background block grid for
+  long external-flow domains.
 - Collision handling details: Garimella & Shephard 2000 plus engrid's
   front logic is the intended reading before that milestone.
+- No Fluent access, so "looks like mosaic" is judged from published
+  images; quality metrics against cfMesh/snappy are the measurable part.
 
 ## Progress
 
 - STL reader done (ascii + binary, gzip), tested against the tutorial
   geometries in tests/reference/geometries/.
-- Next: AABB tree over the triangles, then the inside/outside oracle.
+- Triangle BVH and ray-vote inside/outside oracle done (oracle to be
+  demoted to a cross-check, see Decided).
+- Octree with anchor+level keys, face neighbours, 2:1 balance (face or
+  full 26-neighbour) done.
+- Next: exact triangle/box test, flood fill, distance-based core deletion.
 
 ## Milestones
 
-- M1  STL reader, AABB tree, inside/outside oracle
+- M1  STL reader, AABB tree, inside/outside              (done)
 - M2  octree build + 2:1 balance, core hexes of a box
 - M2.5 topology validator and quality metrics, gated into every later stage
-- M3  cut cells for a simple plane wall
-- M4  full cut-cell template set (edge, vertex cases)
-- M5a prism layers on simple walls (no collision handling)
-- M5b template fast path for flat/edge/vertex cases
-- M6  collision handling and local layer termination
-- M7  smoothing, quality optimisation, ONERA M6 wing end-to-end
-- M8  polyMesh writer polish, parallel pass
+- M3  flood fill + distance-based core deletion on the sphere
+- M4  prism layers on the sphere (no collision handling)
+- M5  gap tet fill via an external tet mesher
+- M6  dual conversion + polyMesh writer: first end-to-end poly-hexcore
+      sphere
+- M7  feature edges/corners in the dual, surface remesher
+- M8  collision handling and local layer termination
+- M9  own tet mesher, smoothing, quality optimisation, ONERA M6 wing
+- M10 parallel pass
 
 ## Reference cases
 
