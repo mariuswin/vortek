@@ -181,6 +181,8 @@ pub struct DualReport {
     pub fan_fallbacks: usize,
     /// Wall vertices whose column cross-section is split at sharp edges.
     pub wall_sector_vertices: usize,
+    /// Pairs of sector cells merged because they met in a pinch.
+    pub pinch_merges: usize,
 }
 
 /// A corner-region quad `[a, m(a,x), c(F), m(a,y)]` waiting to be merged:
@@ -674,6 +676,53 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill) -> (PolyMesh, 
         }
     }
 
+    // Two sectors of one node may still meet in a pinched pattern (their
+    // separating quads around the node do not form simple fans). Rare;
+    // merge the two sectors into one cell and look again.
+    for _round in 0..20 {
+        let mut groups: HashMap<(u32, u32, u32), Vec<(u32, u32)>> = HashMap::new();
+        for (f, nodes) in face_nodes.iter().enumerate() {
+            let [t1, t2] = face_tets[f];
+            if t2 == NONE {
+                continue;
+            }
+            for i in 0..3 {
+                let (a, x, y) = (nodes[i], nodes[(i + 1) % 3], nodes[(i + 2) % 3]);
+                let (c1, c2) = (cell_of_corner(&corner_cell, &fill.tets, t1, a), cell_of_corner(&corner_cell, &fill.tets, t2, a));
+                if c1 == c2 {
+                    continue;
+                }
+                let (lo, hi, tf, tt) = if c1 < c2 { (c1, c2, t1, t2) } else { (c2, c1, t2, t1) };
+                let dir = sub(tet_centre(tt), tet_centre(tf));
+                let n = cross(sub(npos(x), npos(a)), sub(npos(y), npos(a)));
+                let xy = if dot(n, dir) >= 0.0 { (x, y) } else { (y, x) };
+                groups.entry((a, lo, hi)).or_default().push(xy);
+            }
+        }
+        let mut merges: Vec<(u32, u32, u32)> = groups
+            .iter()
+            .filter(|(_, v)| fans(v).is_none())
+            .map(|(&k, _)| k)
+            .collect();
+        if merges.is_empty() {
+            break;
+        }
+        merges.sort_unstable();
+        let mut done = std::collections::HashSet::new();
+        for (a, keep, gone) in merges {
+            if !done.insert(a) {
+                continue; // one merge per node per round
+            }
+            for &t in &node_tets[a as usize] {
+                let i = fill.tets[t as usize].iter().position(|&x| x == a).unwrap();
+                if corner_cell[t as usize][i] == gone {
+                    corner_cell[t as usize][i] = keep;
+                }
+            }
+            rep.pinch_merges += 1;
+        }
+    }
+
     // Sectors that received no corner region (their triangles all sit in
     // tets claimed by a neighbouring sector) are dropped; renumber.
     let first_trans = n_core + n_layer;
@@ -1009,14 +1058,15 @@ impl std::fmt::Debug for DualReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "cells: core {} layer {} transition {}; {} split nodes, {} core midpoints, {} fan fallbacks, {} wall sector vertices",
+            "cells: core {} layer {} transition {}; {} split nodes, {} core midpoints, {} fan fallbacks, {} wall sector vertices, {} pinch merges",
             self.core_cells,
             self.layer_cells,
             self.transition_cells,
             self.split_nodes,
             self.core_midpoints_inserted,
             self.fan_fallbacks,
-            self.wall_sector_vertices
+            self.wall_sector_vertices,
+            self.pinch_merges
         )
     }
 }

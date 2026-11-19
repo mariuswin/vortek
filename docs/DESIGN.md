@@ -226,9 +226,17 @@ Closed surfaces only for now; symmetry planes and open geometry after M6.
   One folded column per vertex was tried first: wall exact, but the folded
   thin cells are L-shaped (1.7k bad pyramids on the car). Car: 681 split
   wall vertices, wall points exactly on the wall, 8 bad faces as before.
-- Next: M8 local layer termination (cone apex), then the M9 quality pass
-  (move dual points to cut the worst non-orthogonality/skewness, which
-  also targets the last bad faces).
+- M8 v1, local compression (SALOME-style: thinner, not fewer layers):
+  thickness factor per vertex from a ray along the normal (stack fills at
+  most 45% of the free distance), gradient-limited (0.15 per edge), and
+  lowered at the vertices of invalid prisms until all are valid. Cone apex:
+  18 vertices at 0.7, 0 bad prisms. Narrow-gap test: two cubes 0.05 apart
+  keep their stacks apart. Rare pinched sector pairs in the dual are
+  merged (cone: 1). Layer *count* reduction is left for when compression
+  makes cells too flat.
+- Next: M9 quality pass: move the free dual points (transition region) to
+  cut the worst non-orthogonality and skewness, which also targets the
+  remaining bad faces (sphere 26, blob 22, car 8, cone 82).
 
 ## Milestones
 
@@ -244,7 +252,7 @@ Closed surfaces only for now; symmetry planes and open geometry after M6.
       a few dozen bad faces left)
       sphere
 - M7  feature edges/corners in the dual (done), curvature-adaptive remesh
-- M8  collision handling and local layer termination
+- M8  collision handling and local layer termination (v1: compression, done)
 - M9  own tet mesher, smoothing, quality optimisation, ONERA M6 wing
 - M10 parallel pass
 

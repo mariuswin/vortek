@@ -18,9 +18,15 @@
 //!    such dot product keeps the layer at least `H` thick everywhere, capped
 //!    at `MAX_STRETCH` so sharp edges do not shoot out.
 //!
+//! 4. **Local compression** (M8, SALOME-style: thinner, not fewer layers):
+//!    a thickness factor per vertex, limited where a ray along the normal
+//!    meets the wall again (the stack may fill `PROXIMITY_FILL` of that
+//!    distance), changing by at most `MAX_SIGMA_STEP` between neighbours,
+//!    and lowered at the vertices of every invalid prism until all are
+//!    valid.
+//!
 //! Validity: every prism must have six positive corner tetrahedra (the
-//! check that catches both inversion and twisting). Failures are reported,
-//! not fixed; local termination is milestone M8.
+//! check that catches both inversion and twisting).
 
 use crate::geom::{add, cross, dot, norm, normalize, scale, sub};
 use crate::polymesh::{Builder, PatchKind, PolyMesh};
@@ -31,6 +37,54 @@ const MIN_VISIBILITY: f64 = 0.05;
 const SMOOTH_ITERATIONS: usize = 5;
 const SMOOTH_KEEP: f64 = 0.9;
 const MAX_STRETCH: f64 = 2.0;
+/// A layer stack may fill at most this fraction of the free distance in
+/// front of the wall (two walls facing each other share the gap).
+const PROXIMITY_FILL: f64 = 0.45;
+/// Largest change of the thickness factor between neighbouring vertices.
+const MAX_SIGMA_STEP: f64 = 0.15;
+const MIN_SIGMA: f64 = 0.05;
+const COMPRESSION_ROUNDS: usize = 30;
+
+/// Prisms (layer, wall triangle) with a non-positive corner tetrahedron.
+/// Optionally tracks the smallest corner volume over the ideal one.
+fn prism_check(
+    wall: &TriSurface,
+    points: &[[f64; 3]],
+    heights: &[f64],
+    sigma: &[f64],
+    mut min_ratio: Option<&mut f64>,
+) -> Vec<(usize, usize)> {
+    let nv = wall.points.len();
+    let mut bad = Vec::new();
+    for k in 0..heights.len() - 1 {
+        let dh = heights[k + 1] - heights[k];
+        for (t, tri) in wall.tris.iter().enumerate() {
+            let lo = |i: usize| points[k * nv + tri[i] as usize];
+            let hi = |i: usize| points[(k + 1) * nv + tri[i] as usize];
+            let corners = [
+                tet6(lo(0), lo(1), lo(2), hi(0)),
+                tet6(lo(1), lo(2), lo(0), hi(1)),
+                tet6(lo(2), lo(0), lo(1), hi(2)),
+                tet6(hi(0), hi(2), hi(1), lo(0)),
+                tet6(hi(1), hi(0), hi(2), lo(1)),
+                tet6(hi(2), hi(1), hi(0), lo(2)),
+            ];
+            let worst = corners.iter().copied().fold(f64::INFINITY, f64::min);
+            if worst <= 0.0 {
+                bad.push((k, t));
+            }
+            if let Some(r) = min_ratio.as_deref_mut() {
+                let base = norm(cross(sub(lo(1), lo(0)), sub(lo(2), lo(0))));
+                let s = tri.iter().map(|&v| sigma[v as usize]).fold(1.0, f64::min);
+                let ideal = base * dh * s;
+                if ideal > 0.0 {
+                    *r = r.min(worst / ideal);
+                }
+            }
+        }
+    }
+    bad
+}
 
 #[derive(Clone, Debug)]
 pub struct LayerSpec {
@@ -66,7 +120,8 @@ pub struct Layers {
     pub wall: TriSurface,
     pub n_layers: usize,
     pub normals: Vec<[f64; 3]>,
-    /// Step multiplier from the thickness correction, per wall vertex.
+    /// Step multiplier from the thickness correction, per wall vertex
+    /// (compression included).
     pub stretch: Vec<f64>,
     pub points: Vec<[f64; 3]>,
 }
@@ -87,6 +142,13 @@ pub struct LayerReport {
     pub min_corner_ratio: f64,
     /// (layer, wall triangle centroid) of the first few bad prisms.
     pub bad_at: Vec<(usize, [f64; 3])>,
+    /// Vertices whose stack was limited by the wall ahead of them.
+    pub n_proximity_limited: usize,
+    /// Vertices with a reduced stack, the smallest factor, and how many
+    /// rounds of the validity loop it took.
+    pub n_compressed: usize,
+    pub min_sigma: f64,
+    pub compression_rounds: usize,
 }
 
 impl std::fmt::Display for LayerReport {
@@ -95,6 +157,11 @@ impl std::fmt::Display for LayerReport {
             f,
             "normals: min visibility {:.3}, {} invisible, max stretch {:.3}, {} smoothing steps rejected",
             self.min_visibility, self.n_invisible, self.max_stretch, self.smoothing_rejected
+        )?;
+        writeln!(
+            f,
+            "compression: {} vertices (min factor {:.3}, {} by proximity, {} rounds)",
+            self.n_compressed, self.min_sigma, self.n_proximity_limited, self.compression_rounds
         )?;
         write!(
             f,
@@ -210,43 +277,87 @@ pub fn grow(wall: &TriSurface, spec: &LayerSpec) -> (Layers, LayerReport) {
 
     let heights = spec.heights();
     let n_layers = spec.layers as usize;
-    let mut points = Vec::with_capacity((n_layers + 1) * nv);
-    for h in &heights {
-        for v in 0..nv {
-            points.push(add(wall.points[v], scale(normals[v], stretch[v] * h)));
+    let full = heights[n_layers];
+
+    // 4. Local compression (M8). Thickness factor per vertex, limited by
+    //    proximity to the wall ahead, kept gradual, and lowered until every
+    //    prism is valid.
+    let bvh = crate::bvh::TriangleBvh::build(wall);
+    let mut sigma = vec![1.0f64; nv];
+    for v in 0..nv {
+        if vfaces[v].is_empty() {
+            continue;
+        }
+        let n = normals[v];
+        let origin = add(wall.points[v], scale(n, 1e-6 * full));
+        if let Some(d) = bvh.first_ray_hit(origin, n, f64::INFINITY) {
+            let s = (PROXIMITY_FILL * d / (stretch[v] * full)).min(1.0);
+            if s < 1.0 {
+                report.n_proximity_limited += 1;
+            }
+            sigma[v] = s;
         }
     }
-
-    // Prism validity: six corner tetrahedra per prism.
-    report.min_corner_ratio = f64::INFINITY;
-    for k in 0..n_layers {
-        let dh = heights[k + 1] - heights[k];
-        for tri in &wall.tris {
-            let lo = |i: usize| points[k * nv + tri[i] as usize];
-            let hi = |i: usize| points[(k + 1) * nv + tri[i] as usize];
-            let base = norm(cross(sub(lo(1), lo(0)), sub(lo(2), lo(0))));
-            let ideal = base * dh;
-            let corners = [
-                tet6(lo(0), lo(1), lo(2), hi(0)),
-                tet6(lo(1), lo(2), lo(0), hi(1)),
-                tet6(lo(2), lo(0), lo(1), hi(2)),
-                tet6(hi(0), hi(2), hi(1), lo(0)),
-                tet6(hi(1), hi(0), hi(2), lo(1)),
-                tet6(hi(2), hi(1), hi(0), lo(2)),
-            ];
-            let worst = corners.iter().copied().fold(f64::INFINITY, f64::min);
-            report.n_prisms += 1;
-            if worst <= 0.0 {
-                report.n_bad_prisms += 1;
-                if report.bad_at.len() < 10 {
-                    let c = scale(add(add(lo(0), lo(1)), lo(2)), 1.0 / 3.0);
-                    report.bad_at.push((k, c));
+    let limit_gradient = |sigma: &mut Vec<f64>| {
+        for _ in 0..100 {
+            let mut changed = false;
+            for v in 0..nv {
+                for &w in &vnb[v] {
+                    let cap = sigma[w as usize] + MAX_SIGMA_STEP;
+                    if sigma[v] > cap {
+                        sigma[v] = cap;
+                        changed = true;
+                    }
                 }
             }
-            if ideal > 0.0 {
-                report.min_corner_ratio = report.min_corner_ratio.min(worst / ideal);
+            if !changed {
+                break;
             }
         }
+    };
+    limit_gradient(&mut sigma);
+    let build = |sigma: &[f64]| -> Vec<[f64; 3]> {
+        let mut points = Vec::with_capacity((n_layers + 1) * nv);
+        for h in &heights {
+            for v in 0..nv {
+                points.push(add(wall.points[v], scale(normals[v], stretch[v] * sigma[v] * h)));
+            }
+        }
+        points
+    };
+    let mut points = build(&sigma);
+    for round in 0..COMPRESSION_ROUNDS {
+        let bad = prism_check(wall, &points, &heights, &sigma, None);
+        if bad.is_empty() {
+            break;
+        }
+        report.compression_rounds = round + 1;
+        let mut hit = vec![false; nv];
+        for (_, t) in bad {
+            for &v in &wall.tris[t] {
+                hit[v as usize] = true;
+            }
+        }
+        for v in 0..nv {
+            if hit[v] {
+                sigma[v] = (sigma[v] * 0.7).max(MIN_SIGMA);
+            }
+        }
+        limit_gradient(&mut sigma);
+        points = build(&sigma);
+    }
+    report.min_sigma = sigma.iter().copied().fold(1.0, f64::min);
+    report.n_compressed = sigma.iter().filter(|&&s| s < 0.999).count();
+
+    // Final prism validity, reported.
+    report.min_corner_ratio = f64::INFINITY;
+    let bad = prism_check(wall, &points, &heights, &sigma, Some(&mut report.min_corner_ratio));
+    report.n_prisms = n_layers * wall.num_tris();
+    report.n_bad_prisms = bad.len();
+    for &(k, t) in bad.iter().take(10) {
+        let tri = wall.tris[t];
+        let c = scale(add(add(points[k * nv + tri[0] as usize], points[k * nv + tri[1] as usize]), points[k * nv + tri[2] as usize]), 1.0 / 3.0);
+        report.bad_at.push((k, c));
     }
 
     (
@@ -254,7 +365,7 @@ pub fn grow(wall: &TriSurface, spec: &LayerSpec) -> (Layers, LayerReport) {
             wall: wall.clone(),
             n_layers,
             normals,
-            stretch,
+            stretch: stretch.iter().zip(&sigma).map(|(a, b)| a * b).collect(),
             points,
         },
         report,
@@ -406,5 +517,48 @@ mod tests {
             let d = (0..3).map(|i| (p[i] - 1.0).max(-p[i]).max(0.0).powi(2)).sum::<f64>().sqrt();
             assert!(d > stack * 0.999, "top point {p:?} only {d} off the cube, stack {stack}");
         }
+    }
+
+    #[test]
+    fn narrow_gap_compresses_both_stacks() {
+        // Two unit cubes facing each other across a 0.05 gap (x in [1, 1.05]),
+        // with a 0.06 stack asked for on each: the stacks must stay on
+        // their own side of the middle plane.
+        fn cube(x0: f64) -> TriSurface {
+            let mut points = Vec::new();
+            for i in 0..8 {
+                points.push([x0 + (i & 1) as f64, ((i >> 1) & 1) as f64, ((i >> 2) & 1) as f64]);
+            }
+            let quads = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]];
+            let mut tris = Vec::new();
+            for q in quads {
+                tris.push([q[0], q[1], q[2]]);
+                tris.push([q[0], q[2], q[3]]);
+            }
+            TriSurface { points, tris }
+        }
+        let (a, b) = (cube(0.0), cube(1.05));
+        let n = a.points.len() as u32;
+        let mut both = a;
+        both.points.extend(b.points);
+        both.tris.extend(b.tris.iter().map(|t| [t[0] + n, t[1] + n, t[2] + n]));
+        let (wall, _) = remesh(&both, &RemeshSettings::new(0.1));
+        let spec = LayerSpec { first_height: 0.01, layers: 5, growth: 1.06 };
+        assert!(spec.heights()[5] > 0.05);
+        let (layers, rep) = grow(&wall, &spec);
+        assert!(rep.n_proximity_limited > 0, "{rep}");
+        assert_eq!(rep.n_bad_prisms, 0, "{rep}");
+        let nv = wall.points.len();
+        for v in 0..nv {
+            let (p0, top) = (wall.points[v], layers.points[5 * nv + v]);
+            // Wall points on the facing sides stay on their side of x = 1.025.
+            if (p0[0] - 1.0).abs() < 1e-9 && p0[1] > 0.1 && p0[1] < 0.9 && p0[2] > 0.1 && p0[2] < 0.9 {
+                assert!(top[0] < 1.025, "stack of {p0:?} reaches {top:?}");
+            }
+            if (p0[0] - 1.05).abs() < 1e-9 && p0[1] > 0.1 && p0[1] < 0.9 && p0[2] > 0.1 && p0[2] < 0.9 {
+                assert!(top[0] > 1.025, "stack of {p0:?} reaches {top:?}");
+            }
+        }
+        assert!(crate::check::check(&layer_mesh(&layers)).is_ok());
     }
 }

@@ -154,6 +154,40 @@ impl TriangleBvh {
         count
     }
 
+    /// Distance along the ray to the nearest crossing with the surface,
+    /// if any lies within `max_t` (in units of `dir`).
+    pub fn first_ray_hit(&self, origin: [f64; 3], dir: [f64; 3], max_t: f64) -> Option<f64> {
+        if self.nodes.is_empty() {
+            return None;
+        }
+        let inv = [1.0 / dir[0], 1.0 / dir[1], 1.0 / dir[2]];
+        let mut best = max_t;
+        let mut found = false;
+        let mut stack: Vec<u32> = Vec::with_capacity(64);
+        stack.push(0);
+        while let Some(n) = stack.pop() {
+            let node = &self.nodes[n as usize];
+            if !ray_hits_box_within(origin, inv, &node.bbox, best) {
+                continue;
+            }
+            if node.count == 0 {
+                stack.push(node.left);
+                stack.push(node.right);
+                continue;
+            }
+            for &ti in &self.indices[node.start as usize..(node.start + node.count) as usize] {
+                let t = &self.tri_points[ti as usize];
+                if let Some(h) = geom::ray_triangle_hit(origin, dir, t[0], t[1], t[2]) {
+                    if h < best {
+                        best = h;
+                        found = true;
+                    }
+                }
+            }
+        }
+        found.then_some(best)
+    }
+
     /// All triangles touching the closed box `q` (exact test, not just the
     /// triangle's bounding box). Used when a cell needs the raw triangles
     /// intersecting it, not just a distance.
@@ -320,6 +354,23 @@ fn ray_hits_box(origin: [f64; 3], inv_dir: [f64; 3], b: &Aabb) -> bool {
     true
 }
 
+/// Slab test limited to ray parameters in `[0, max_t]`.
+fn ray_hits_box_within(origin: [f64; 3], inv_dir: [f64; 3], b: &Aabb, max_t: f64) -> bool {
+    let mut tmin = 0.0f64;
+    let mut tmax = max_t;
+    for i in 0..3 {
+        let t1 = (b.min[i] - origin[i]) * inv_dir[i];
+        let t2 = (b.max[i] - origin[i]) * inv_dir[i];
+        let (near, far) = if t1 <= t2 { (t1, t2) } else { (t2, t1) };
+        tmin = tmin.max(near);
+        tmax = tmax.min(far);
+        if tmin > tmax {
+            return false;
+        }
+    }
+    true
+}
+
 /// Closest point on triangle to `p`, using the usual region test
 /// (Ericson, Real-Time Collision Detection, 5.1.5). Returns the point and its
 /// squared distance.
@@ -459,6 +510,20 @@ mod tests {
         assert_eq!(bvh.count_ray_hits([0.1, 0.1, 1.0], [0.0, 0.0, 1.0]), 0);
         // Diagonal that goes through neither
         assert_eq!(bvh.count_ray_hits([5.0, 5.0, -1.0], [0.0, 0.0, 1.0]), 0);
+    }
+
+    #[test]
+    fn first_ray_hit_finds_the_nearer_triangle() {
+        let mut s = two_triangles();
+        // A second triangle stacked above triangle 0 at z = 2.
+        s.points.extend([[0.0, 0.0, 2.0], [1.0, 0.0, 2.0], [0.0, 1.0, 2.0]]);
+        s.tris.push([6, 7, 8]);
+        let bvh = TriangleBvh::build(&s);
+        let h = bvh.first_ray_hit([0.1, 0.1, -1.0], [0.0, 0.0, 1.0], f64::INFINITY).unwrap();
+        assert!((h - 1.0).abs() < 1e-12);
+        let h = bvh.first_ray_hit([0.1, 0.1, 0.5], [0.0, 0.0, 1.0], f64::INFINITY).unwrap();
+        assert!((h - 1.5).abs() < 1e-12);
+        assert!(bvh.first_ray_hit([0.1, 0.1, 0.5], [0.0, 0.0, 1.0], 1.0).is_none());
     }
 
     #[test]
