@@ -1,6 +1,6 @@
 //! Mesh one closed surface, start to finish.
 //!
-//!     cargo run --release --example mesh -- <geometry> [first_layer_height] [--inside x,y,z]
+//!     cargo run --release --example mesh -- <geometry> [first_layer_height] [--inside x,y,z] [--no-optimise]
 //!
 //! `<geometry>` is either a path to an STL file (ascii or binary, plain or
 //! gzipped) or the name of one of the reference geometries in
@@ -37,9 +37,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Positional arguments, and the point for internal flow.
     let mut args: Vec<String> = Vec::new();
     let mut inside: Option<[f64; 3]> = None;
+    let mut skip_optimise = false;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
-        if a == "--inside" {
+        if a == "--no-optimise" {
+            skip_optimise = true;
+        } else if a == "--inside" {
             let v: Vec<f64> = it.next().unwrap_or_default().split(',').map(|x| x.trim().parse()).collect::<Result<_, _>>()?;
             let [x, y, z] = v[..] else { return Err("--inside wants three numbers, x,y,z".into()) };
             inside = Some([x, y, z]);
@@ -48,7 +51,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let Some(geometry) = args.first() else {
-        eprintln!("usage: mesh <stl file or reference name> [first_layer_height] [--inside x,y,z]");
+        eprintln!("usage: mesh <stl file or reference name> [first_layer_height] [--inside x,y,z] [--no-optimise]");
         std::process::exit(2);
     };
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -141,20 +144,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let t = Instant::now();
     let first_transition = drep.core_cells + drep.layer_cells;
     let mergeable: Vec<bool> = (0..mesh.n_cells).map(|c| c >= first_transition).collect();
-    let orep = optimize::optimize(&mut mesh, &drep.free_points, &mergeable, 10);
-    step("quality", t, format!("{} points moved, {} cell pairs merged", orep.points_moved, orep.merged_cells));
+    if !skip_optimise {
+        let orep = optimize::optimize(&mut mesh, &drep.free_points, &mergeable, 10);
+        step("quality", t, format!("{} points moved, {} cell pairs merged", orep.points_moved, orep.merged_cells));
+    }
 
     // Check and write.
     let report = check::check(&mesh);
     let q = check::quality(&mesh, &check::geometry(&mesh));
     println!("\n{report}");
     println!(
-        "non-orthogonality max {:.1} mean {:.1} deg, skewness max {:.2}, failed face pyramids {}",
+        "non-orthogonality max {:.1} mean {:.1} deg, skewness max {:.2}, failed face pyramids {}, failed face tets {}",
         q.max_non_ortho_deg,
         q.mean_non_ortho_deg,
         q.max_skewness,
-        q.bad_pyramid_faces.len()
+        q.bad_pyramid_faces.len(),
+        q.bad_face_tets.len()
     );
+    if skip_optimise && !q.bad_face_tets.is_empty() {
+        // Face indices still match the dual's tags only without the quality
+        // pass (it can merge cells).
+        let mut by: std::collections::BTreeMap<&str, usize> = Default::default();
+        for &f in &q.bad_face_tets {
+            *by.entry(dual::FACE_KINDS[drep.face_kind[f] as usize]).or_insert(0) += 1;
+        }
+        println!("failed face tets by how the face was made: {by:?}");
+    }
     if !q.bad_pyramid_faces.is_empty() || q.max_non_ortho_deg > 70.0 {
         // Where the trouble is: which kinds of cell meet at the bad faces,
         // and a few places.

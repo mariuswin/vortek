@@ -368,6 +368,10 @@ pub struct Quality {
     pub mean_skewness: f64,
     /// Faces above checkMesh's limit of 4.
     pub n_skew_4: usize,
+    /// Faces whose fan of triangles around the face centre does not face
+    /// away from the owner centre and towards the neighbour centre: folded
+    /// faces, and cells poking through faces (tangled geometry).
+    pub bad_face_tets: Vec<usize>,
 }
 
 pub fn quality(mesh: &PolyMesh, g: &Geometry) -> Quality {
@@ -425,5 +429,13 @@ pub fn quality(mesh: &PolyMesh, g: &Geometry) -> Quality {
         }
     }
     q.mean_skewness = ssum / mesh.faces.len().max(1) as f64;
+
+    for f in 0..mesh.faces.len() {
+        let co = g.cell_centres[mesh.owner[f] as usize];
+        let cn = (f < ni).then(|| g.cell_centres[mesh.neighbour[f] as usize]);
+        if crate::optimize::face_tet_failures(&mesh.points, &mesh.faces[f], g.face_centres[f], co, cn) > 0 {
+            q.bad_face_tets.push(f);
+        }
+    }
     q
 }

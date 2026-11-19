@@ -29,6 +29,10 @@ const PYRAMID_PENALTY: f64 = 1000.0;
 /// Points are only worked on if a face near them scores above this.
 const TARGET: f64 = 50.0;
 const MIN_AREA_FRACTION: f64 = 0.05;
+/// A point may end up at most this many of its shortest initial edges away
+/// from where it started. Without a cap a point can wander step by step,
+/// each step looking fine locally, right through a wall.
+const MAX_SHIFT: f64 = 0.5;
 const METRIC_CAP: f64 = 65.0;
 const ENERGY_KNEE: f64 = 35.0;
 
@@ -42,6 +46,26 @@ pub struct OptReport {
     pub bad_after: usize,
     /// Transition cell pairs merged to remove stuck pyramid failures.
     pub merged_cells: usize,
+}
+
+/// Triangles of the fan around `fc` that face the wrong way: towards the
+/// owner centre `co`, or away from the neighbour centre `cn`.
+pub fn face_tet_failures(points: &[[f64; 3]], face: &[u32], fc: [f64; 3], co: [f64; 3], cn: Option<[f64; 3]>) -> u32 {
+    let mut bad = 0;
+    for k in 0..face.len() {
+        let a = points[face[k] as usize];
+        let b = points[face[(k + 1) % face.len()] as usize];
+        let tn = crate::geom::cross(sub(a, fc), sub(b, fc));
+        if dot(tn, sub(fc, co)) <= 0.0 {
+            bad += 1;
+        }
+        if let Some(cn) = cn {
+            if dot(tn, sub(cn, fc)) <= 0.0 {
+                bad += 1;
+            }
+        }
+    }
+    bad
 }
 
 /// Per-face energy: quadratic in the metric, plus a steep quartic above
@@ -81,6 +105,9 @@ impl Csr {
 
 struct State<'a> {
     mesh: &'a mut PolyMesh,
+    /// Where each point started, and how far it may go from there.
+    origin: Vec<[f64; 3]>,
+    reach: Vec<f64>,
     /// Face area magnitudes before the pass; a face may not shrink below
     /// `MIN_AREA_FRACTION` of it (squeezed faces pass the angle tests).
     area0: Vec<f64>,
@@ -114,16 +141,17 @@ impl State<'_> {
 
     /// Combined score (pyramid penalty included), for picking bad faces.
     fn score(&self, f: usize) -> f64 {
-        let (pyr, m) = self.score_parts(f);
-        PYRAMID_PENALTY * pyr as f64 + m
+        let (pyr, tets, m) = self.score_parts(f);
+        PYRAMID_PENALTY * (pyr + tets) as f64 + m
     }
 
-    /// (failed pyramid sides, max of non-orthogonality and weighted skewness).
-    fn score_parts(&self, f: usize) -> (u32, f64) {
+    /// (failed pyramid sides, failed face tets, max of non-orthogonality
+    /// and weighted skewness).
+    fn score_parts(&self, f: usize) -> (u32, u32, f64) {
         let a = self.fa[f];
         let am = norm(a);
         if am <= MIN_AREA_FRACTION * self.area0[f] {
-            return (2, 90.0);
+            return (2, 0, 90.0);
         }
         let n = scale(a, 1.0 / am);
         let fc = self.fc[f];
@@ -133,14 +161,20 @@ impl State<'_> {
         if dot(sub(fc, co), n) <= 0.0 {
             pen += 1;
         }
-        let d = if f < ni {
-            let cn = self.cc[self.mesh.neighbour[f] as usize];
+        let cn = (f < ni).then(|| self.cc[self.mesh.neighbour[f] as usize]);
+        if let Some(cn) = cn {
             if dot(sub(cn, fc), n) <= 0.0 {
                 pen += 1;
             }
-            sub(cn, co)
-        } else {
-            scale(n, dot(n, sub(fc, co)))
+        }
+        // Face tets: the fan of triangles around the face centre must face
+        // away from the owner centre and towards the neighbour centre. A
+        // cell that pokes through a face, or a face folded over itself,
+        // fails this even where the angles look fine.
+        let tets = face_tet_failures(&self.mesh.points, &self.mesh.faces[f], fc, co, cn);
+        let d = match cn {
+            Some(cn) => sub(cn, co),
+            None => scale(n, dot(n, sub(fc, co))),
         };
         let angle = if f < ni {
             (dot(d, n) / norm(d).max(1e-300)).clamp(-1.0, 1.0).acos().to_degrees()
@@ -156,7 +190,7 @@ impl State<'_> {
             fd = fd.max(dot(sv_hat, sub(self.mesh.points[p as usize], fc)).abs());
         }
         let skew = norm(sv) / fd;
-        (pen, angle.max(SKEW_WEIGHT * skew))
+        (pen, tets, angle.max(SKEW_WEIGHT * skew))
     }
 
     /// Cells touched by moving point `p`, and every face of those cells.
@@ -181,8 +215,8 @@ impl State<'_> {
     fn local(&self, faces: &[usize]) -> (u32, f64, f64) {
         let (mut pyr, mut worst, mut e) = (0u32, 0.0f64, 0.0);
         for &f in faces {
-            let (p, m) = self.score_parts(f);
-            pyr += p;
+            let (p, t, m) = self.score_parts(f);
+            pyr += p + t;
             worst = worst.max(m);
             e += energy(m);
         }
@@ -316,7 +350,17 @@ fn optimize_pass(mesh: &mut PolyMesh, free: &[bool], max_rounds: usize, rep: &mu
     };
     let g = crate::check::geometry(mesh);
     let area0 = g.face_areas.iter().map(|a| norm(*a)).collect();
-    let mut st = State { mesh, area0, fc: g.face_centres, fa: g.face_areas, cc: g.cell_centres, cell_faces, point_faces };
+    let origin = mesh.points.clone();
+    let mut reach = vec![f64::INFINITY; mesh.points.len()];
+    for face in &mesh.faces {
+        for k in 0..face.len() {
+            let (a, b) = (face[k] as usize, face[(k + 1) % face.len()] as usize);
+            let l = norm(sub(mesh.points[a], mesh.points[b]));
+            reach[a] = reach[a].min(MAX_SHIFT * l);
+            reach[b] = reach[b].min(MAX_SHIFT * l);
+        }
+    }
+    let mut st = State { mesh, origin, reach, area0, fc: g.face_centres, fa: g.face_areas, cc: g.cell_centres, cell_faces, point_faces };
 
     if first {
         let all_scores: Vec<f64> = (0..nf).map(|f| st.score(f)).collect();
@@ -398,6 +442,9 @@ fn optimize_pass(mesh: &mut PolyMesh, free: &[bool], max_rounds: usize, rep: &mu
                     again = false;
                     for d in &dirs {
                         let trial = add(pos, scale(*d, step * h));
+                        if norm(sub(trial, st.origin[p])) > st.reach[p] {
+                            continue;
+                        }
                         st.place(p, trial, &cells);
                         // Lower worst wins; at an equal worst, a lower sum
                         // of squares, so the rest does not drift upwards.
