@@ -157,7 +157,14 @@ Closed surfaces only for now; symmetry planes and open geometry after M6.
 - Decided 2026-11-19: surface remesher (isotropic, Botsch & Kobbelt, with
   basic feature-edge preservation) moves ahead of M4. The STL triangles
   are far coarser than the derived wall cell (sphere: 0.1 vs 0.016).
-- Next: remesher, then M4 layers.
+- Surface remesher (`remesh`): weld, orientation fix (`heal`), sharp edges
+  by dihedral angle (45 deg), corners at feature kinks and cone tips
+  (angle deficit > 1 rad), isotropic split/collapse/flip/smooth with
+  projection onto the input. Target edge = wall cell (`surface_ratio`,
+  hidden, 1.0). Sphere/cone/blob/simpleCar: 97-99% of edges within
+  [0.8, 1.33] of the target, min angles 19-29 deg, 1.5-2.5 s each.
+- The core pipeline example now runs on the remeshed surface.
+- Next: M4 prism layers on the sphere.
 
 ## Milestones
 
@@ -166,7 +173,7 @@ Closed surfaces only for now; symmetry planes and open geometry after M6.
 - M2.5 topology validator and quality metrics, gated into every later stage
       (validator done, quality metrics with the first non-hex cells)
 - M3  flood fill + distance-based core deletion on the sphere (done)
-- M3.5 isotropic surface remesh to the wall cell size, sharp edges kept
+- M3.5 isotropic surface remesh to the wall cell size, sharp edges kept (done)
 - M4  prism layers on the sphere (no collision handling)
 - M5  gap tet fill via an external tet mesher
 - M6  dual conversion + polyMesh writer: first end-to-end poly-hexcore

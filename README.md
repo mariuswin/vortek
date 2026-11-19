@@ -6,10 +6,10 @@ gap; OpenFOAM polyMesh output. Target look is Ansys Fluent poly-hexcore
 (mosaic). We never snap hex vertices to the surface.
 
 Status: early. Currently in the repo: the design notes, geometry helpers,
-an STL reader (ascii and binary, gzip transparent) tested against the
-OpenFOAM tutorial geometries, a triangle BVH, a ray-vote inside/outside
-oracle, and a linear octree with face neighbours and 2:1 balancing. No
-meshing stage works yet.
+an STL reader, surface healing and isotropic remeshing, a linear octree
+with 2:1 balancing, flood fill and gap carving, and the hex core written
+as a checked OpenFOAM polyMesh. Prism layers and the transition fill are
+next.
 
 ## Layout
 
@@ -21,6 +21,14 @@ meshing stage works yet.
 - `src/inside.rs` — ray-vote inside/outside oracle (cross-check only)
 - `src/octree.rs` — linear octree, anchor+level Morton keys
 - `src/orthotree.rs` — face neighbours, 2:1 balance
+- `src/settings.rs` — user settings and the derived size chain
+- `src/heal.rs` — consistent outward orientation
+- `src/remesh.rs` — isotropic surface remesh, sharp edges kept
+- `src/classify.rs` — refinement, flood fill, gap carving, solid coarsening
+- `src/polymesh.rs`, `src/check.rs`, `src/foam.rs` — core mesh, validator,
+  OpenFOAM writer
+- `src/debug.rs` — VTK, PNG slices and surface renders for eyeballing
+- `examples/` — `core_carve` (whole chain so far), `remesh_surface`
 - `tests/reference/geometries/` — tutorial STLs used as test data
 
 ## Build

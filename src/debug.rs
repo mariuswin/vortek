@@ -165,3 +165,95 @@ pub fn write_png(path: &std::path::Path, width: usize, height: usize, rgb: &[u8]
     chunk(&mut out, b"IEND", &[]);
     std::fs::write(path, out)
 }
+
+/// Render a triangle surface to a PNG: orthographic view along `view`
+/// (pointing from the eye into the scene), flat headlight shading, and every
+/// triangle edge drawn as a thin dark line. Enough to judge a surface mesh by
+/// eye without leaving the terminal.
+pub fn render_surface_png(
+    path: &std::path::Path,
+    s: &crate::stl::TriSurface,
+    view: [f64; 3],
+    width: usize,
+    height: usize,
+) -> std::io::Result<()> {
+    use crate::geom::{cross, dot, normalize, sub};
+    let w = normalize([-view[0], -view[1], -view[2]]).expect("zero view direction");
+    let up = if w[2].abs() > 0.9 { [0.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0] };
+    let u = normalize(cross(up, w)).unwrap();
+    let v = cross(w, u);
+
+    let proj: Vec<[f64; 3]> = s.points.iter().map(|p| [dot(*p, u), dot(*p, v), dot(*p, w)]).collect();
+    let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+    for p in &proj {
+        for k in 0..2 {
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
+        }
+    }
+    let scale = 0.92 * (width as f64 / (hi[0] - lo[0])).min(height as f64 / (hi[1] - lo[1]));
+    let off = [
+        0.5 * (width as f64 - scale * (hi[0] - lo[0])),
+        0.5 * (height as f64 - scale * (hi[1] - lo[1])),
+    ];
+    let screen: Vec<[f64; 3]> = proj
+        .iter()
+        .map(|p| [off[0] + scale * (p[0] - lo[0]), height as f64 - (off[1] + scale * (p[1] - lo[1])), p[2]])
+        .collect();
+
+    let mut zbuf = vec![f64::NEG_INFINITY; width * height];
+    let mut rgb = vec![255u8; width * height * 3];
+    for t in &s.tris {
+        let [a, b, c] = [screen[t[0] as usize], screen[t[1] as usize], screen[t[2] as usize]];
+        let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        if area.abs() < 1e-12 {
+            continue;
+        }
+        let n = normalize(cross(
+            sub(s.points[t[1] as usize], s.points[t[0] as usize]),
+            sub(s.points[t[2] as usize], s.points[t[0] as usize]),
+        ))
+        .unwrap_or([0.0; 3]);
+        let facing = dot(n, w);
+        let shade = 0.25 + 0.75 * facing.abs();
+        // Back faces in a warmer tone: shows inverted or open regions.
+        let base = if facing >= 0.0 { [170.0, 200.0, 235.0] } else { [235.0, 170.0, 150.0] };
+        let col = [(base[0] * shade) as u8, (base[1] * shade) as u8, (base[2] * shade) as u8];
+        let edge_len = [
+            ((c[0] - b[0]).powi(2) + (c[1] - b[1]).powi(2)).sqrt(),
+            ((a[0] - c[0]).powi(2) + (a[1] - c[1]).powi(2)).sqrt(),
+            ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt(),
+        ];
+        let x0 = a[0].min(b[0]).min(c[0]).floor().max(0.0) as usize;
+        let x1 = (a[0].max(b[0]).max(c[0]).ceil() as usize).min(width - 1);
+        let y0 = a[1].min(b[1]).min(c[1]).floor().max(0.0) as usize;
+        let y1 = (a[1].max(b[1]).max(c[1]).ceil() as usize).min(height - 1);
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
+                let l0 = ((b[0] - px) * (c[1] - py) - (b[1] - py) * (c[0] - px)) / area;
+                let l1 = ((c[0] - px) * (a[1] - py) - (c[1] - py) * (a[0] - px)) / area;
+                let l2 = 1.0 - l0 - l1;
+                if l0 < 0.0 || l1 < 0.0 || l2 < 0.0 {
+                    continue;
+                }
+                let z = l0 * a[2] + l1 * b[2] + l2 * c[2];
+                let k = y * width + x;
+                if z <= zbuf[k] {
+                    continue;
+                }
+                zbuf[k] = z;
+                // Pixel distance to the nearest edge: barycentric times
+                // twice the area over that edge's length.
+                let d = [l0, l1, l2]
+                    .iter()
+                    .zip(edge_len)
+                    .map(|(l, e)| l * area.abs() / e)
+                    .fold(f64::INFINITY, f64::min);
+                let px_col = if d < 0.7 { [40, 40, 50] } else { col };
+                rgb[3 * k..3 * k + 3].copy_from_slice(&px_col);
+            }
+        }
+    }
+    write_png(path, width, height, &rgb)
+}

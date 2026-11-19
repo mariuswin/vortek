@@ -1,5 +1,6 @@
-//! Refine, balance, flood fill and carve the gap for one reference geometry,
-//! then write a VTK file and three PNG slices through the centre.
+//! Remesh one reference geometry, refine, balance, flood fill and carve the
+//! gap, build and check the core mesh, then write a VTK file, an OpenFOAM
+//! case of the core and three PNG slices through the centre.
 //!
 //!     cargo run --release --example core_carve -- [name] [first_layer_height]
 //!
@@ -17,7 +18,7 @@ use hexcoremesher::classify::{self, CellClass};
 use hexcoremesher::inside::{InsideOracle, Side};
 use hexcoremesher::orthotree::Orthotree;
 use hexcoremesher::settings::{MeshSettings, Sizing};
-use hexcoremesher::{check, debug, foam, polymesh, stl, Aabb};
+use hexcoremesher::{check, debug, foam, polymesh, remesh, stl, Aabb};
 use std::time::Instant;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -35,6 +36,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let first: f64 = args.get(2).map(|s| s.parse()).transpose()?.unwrap_or(size / 250.0);
     let sizing = Sizing::derive(&MeshSettings::new(first), domain.size())?;
     println!("{name}: {} triangles, first layer {first:.4e}\n{sizing}", surface.num_tris());
+
+    let t = Instant::now();
+    let (surface, rs) = remesh::remesh(&surface, &remesh::RemeshSettings::new(sizing.surface_size));
+    println!("remeshed in {:.2?}: {} tris, {:.1}% edges in band", t.elapsed(), rs.n_tris, 100.0 * rs.frac_in_band);
 
     let t = Instant::now();
     let bvh = TriangleBvh::build(&surface);

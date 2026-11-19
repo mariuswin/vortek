@@ -301,6 +301,7 @@ mod tests {
             keep_out: 0.0,
             buffer_layers: 1,
             balance: BalanceKind::Full,
+            surface_size: 0.125,
         };
         let tree = refine_near_surface(&root, &bvh, &sizing);
         let ortho = Orthotree::build(&tree);

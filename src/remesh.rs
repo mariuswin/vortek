@@ -1,0 +1,831 @@
+//! Isotropic surface remeshing.
+//!
+//! Botsch & Kobbelt, "A remeshing approach to multiresolution modeling"
+//! (2004): repeat split long edges, collapse short ones, flip for valence 6,
+//! smooth tangentially and project back onto the input. Target length `L`,
+//! edges are kept in `[4/5 L, 4/3 L]`.
+//!
+//! Sharp edges (dihedral angle above `feature_angle_deg`) and open
+//! boundaries are features. Vertices on exactly two feature edges slide
+//! along them; any other vertex touching a feature edge is a corner and does
+//! not move. Feature edges are never flipped, collapses only run along them,
+//! and splitting one makes a new feature vertex.
+//!
+//! Every operation works on an independent set: a pass picks operations
+//! whose one-rings do not overlap, applies them, and rebuilds the adjacency.
+//! Slower than a half-edge structure, but there is no incremental
+//! bookkeeping to get wrong.
+
+use crate::bvh::TriangleBvh;
+use crate::geom::{add, cross, dot, norm, normalize, scale, sub};
+use crate::stl::TriSurface;
+use std::collections::{HashMap, HashSet};
+
+const NONE: u32 = u32::MAX;
+
+#[derive(Clone, Debug)]
+pub struct RemeshSettings {
+    /// Target edge length.
+    pub target: f64,
+    /// Rounds of split/collapse/flip/smooth. Default 10.
+    pub iterations: u32,
+    /// Dihedral angle above which an edge counts as sharp. Default 45.
+    pub feature_angle_deg: f64,
+}
+
+impl RemeshSettings {
+    pub fn new(target: f64) -> Self {
+        RemeshSettings {
+            target,
+            iterations: 10,
+            feature_angle_deg: 45.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Smooth,
+    Feature,
+    Corner,
+}
+
+/// Merge coincident STL vertices (within `tol`) and drop triangles that
+/// collapse in the process.
+pub fn weld(surface: &TriSurface, tol: f64) -> TriSurface {
+    let mut map: HashMap<[i64; 3], u32> = HashMap::new();
+    let mut points = Vec::new();
+    let mut remap = Vec::with_capacity(surface.points.len());
+    for p in &surface.points {
+        let key = [
+            (p[0] / tol).round() as i64,
+            (p[1] / tol).round() as i64,
+            (p[2] / tol).round() as i64,
+        ];
+        let id = *map.entry(key).or_insert_with(|| {
+            points.push(*p);
+            (points.len() - 1) as u32
+        });
+        remap.push(id);
+    }
+    let tris = surface
+        .tris
+        .iter()
+        .map(|t| [remap[t[0] as usize], remap[t[1] as usize], remap[t[2] as usize]])
+        .filter(|t| t[0] != t[1] && t[1] != t[2] && t[0] != t[2])
+        .collect();
+    TriSurface { points, tris }
+}
+
+fn ek(a: u32, b: u32) -> (u32, u32) {
+    if a < b {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+fn tri_normal(p: &[[f64; 3]], t: [u32; 3]) -> [f64; 3] {
+    let a = p[t[0] as usize];
+    cross(sub(p[t[1] as usize], a), sub(p[t[2] as usize], a))
+}
+
+fn third(t: [u32; 3], a: u32, b: u32) -> u32 {
+    *t.iter().find(|&&x| x != a && x != b).unwrap()
+}
+
+/// Rotate `t` so that it starts with the edge {a, b} in its own direction.
+fn rotate_to_edge(t: [u32; 3], a: u32, b: u32) -> [u32; 3] {
+    for k in 0..3 {
+        let (p, q) = (t[k], t[(k + 1) % 3]);
+        if (p == a && q == b) || (p == b && q == a) {
+            return [p, q, t[(k + 2) % 3]];
+        }
+    }
+    unreachable!("edge not in triangle")
+}
+
+#[derive(Clone, Copy)]
+struct EdgeTris {
+    t: [u32; 2],
+    n: u8,
+}
+
+struct Adj {
+    start: Vec<usize>,
+    vt: Vec<u32>,
+    edges: HashMap<(u32, u32), EdgeTris>,
+}
+
+impl Adj {
+    fn build(nv: usize, tris: &[[u32; 3]]) -> Adj {
+        let mut start = vec![0usize; nv + 1];
+        for t in tris {
+            for &v in t {
+                start[v as usize + 1] += 1;
+            }
+        }
+        for i in 0..nv {
+            start[i + 1] += start[i];
+        }
+        let mut fill = start.clone();
+        let mut vt = vec![0u32; start[nv]];
+        let mut edges: HashMap<(u32, u32), EdgeTris> = HashMap::with_capacity(tris.len() * 3 / 2);
+        for (ti, t) in tris.iter().enumerate() {
+            for k in 0..3 {
+                let v = t[k] as usize;
+                vt[fill[v]] = ti as u32;
+                fill[v] += 1;
+                let e = edges.entry(ek(t[k], t[(k + 1) % 3])).or_insert(EdgeTris { t: [NONE; 2], n: 0 });
+                if (e.n as usize) < 2 {
+                    e.t[e.n as usize] = ti as u32;
+                }
+                e.n = e.n.saturating_add(1);
+            }
+        }
+        Adj { start, vt, edges }
+    }
+
+    fn tris_of(&self, v: u32) -> &[u32] {
+        &self.vt[self.start[v as usize]..self.start[v as usize + 1]]
+    }
+
+    fn ring(&self, tris: &[[u32; 3]], v: u32) -> Vec<u32> {
+        let mut r: Vec<u32> = self
+            .tris_of(v)
+            .iter()
+            .flat_map(|&t| tris[t as usize])
+            .filter(|&x| x != v)
+            .collect();
+        r.sort_unstable();
+        r.dedup();
+        r
+    }
+}
+
+struct Work {
+    pos: Vec<[f64; 3]>,
+    kind: Vec<Kind>,
+    tris: Vec<[u32; 3]>,
+    feat: HashSet<(u32, u32)>,
+    lo: f64,
+    hi: f64,
+}
+
+/// Summary of a remeshed surface, against the target length.
+#[derive(Clone, Debug)]
+pub struct RemeshStats {
+    pub n_verts: usize,
+    pub n_tris: usize,
+    pub n_feature_edges: usize,
+    pub min_angle_deg: f64,
+    pub max_angle_deg: f64,
+    /// Fraction of triangles with a smallest angle below 30 degrees.
+    pub frac_below_30: f64,
+    /// Edge length / target: min, mean, max.
+    pub edge_ratio: [f64; 3],
+    /// Fraction of edges within [4/5, 4/3] of the target.
+    pub frac_in_band: f64,
+    /// Vertex valence histogram (index = valence, capped at 12).
+    pub valence: Vec<usize>,
+    /// Largest distance from an input vertex to the result: how much of
+    /// the input shape (mainly sharp edges and corners) got lost.
+    pub max_input_deviation: f64,
+    /// What the orientation fix on the input did.
+    pub orient: crate::heal::OrientStats,
+}
+
+impl std::fmt::Display for RemeshStats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        writeln!(
+            f,
+            "{} verts, {} tris, {} feature edges",
+            self.n_verts, self.n_tris, self.n_feature_edges
+        )?;
+        writeln!(
+            f,
+            "angles {:.1}..{:.1} deg, {:.2}% of tris below 30 deg",
+            self.min_angle_deg,
+            self.max_angle_deg,
+            100.0 * self.frac_below_30
+        )?;
+        writeln!(
+            f,
+            "edge/target min {:.2} mean {:.2} max {:.2}, {:.1}% in [0.8, 1.33]",
+            self.edge_ratio[0],
+            self.edge_ratio[1],
+            self.edge_ratio[2],
+            100.0 * self.frac_in_band
+        )?;
+        let v: Vec<String> = self
+            .valence
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| **n > 0)
+            .map(|(k, n)| format!("{k}:{n}"))
+            .collect();
+        writeln!(f, "valence {}", v.join(" "))?;
+        writeln!(f, "max input deviation {:.3e}", self.max_input_deviation)?;
+        write!(
+            f,
+            "input: {} pieces, {} triangles re-wound, {} pieces turned inside out",
+            self.orient.components, self.orient.flipped_inconsistent, self.orient.flipped_components
+        )
+    }
+}
+
+/// Remesh `input` (an STL soup or indexed surface) to `settings.target`.
+pub fn remesh(input: &TriSurface, settings: &RemeshSettings) -> (TriSurface, RemeshStats) {
+    let bb = input.bbox().expect("empty surface");
+    let mut welded = weld(input, 1e-9 * bb.size());
+    let orient = crate::heal::orient_outward(&mut welded);
+    let bvh = TriangleBvh::build(&welded);
+    let l = settings.target;
+
+    // Features on the input.
+    let cos_feat = settings.feature_angle_deg.to_radians().cos();
+    let adj = Adj::build(welded.points.len(), &welded.tris);
+    let mut feat = HashSet::new();
+    let mut segments = Vec::new();
+    for (&(a, b), e) in &adj.edges {
+        let sharp = if e.n != 2 {
+            true
+        } else {
+            let n0 = normalize(tri_normal(&welded.points, welded.tris[e.t[0] as usize]));
+            let n1 = normalize(tri_normal(&welded.points, welded.tris[e.t[1] as usize]));
+            match (n0, n1) {
+                (Some(n0), Some(n1)) => dot(n0, n1) < cos_feat,
+                _ => true,
+            }
+        };
+        if sharp {
+            feat.insert((a, b));
+            segments.push([welded.points[a as usize], welded.points[b as usize]]);
+        }
+    }
+
+    let mut w = Work {
+        pos: welded.points.clone(),
+        kind: vec![Kind::Smooth; welded.points.len()],
+        tris: welded.tris.clone(),
+        feat,
+        lo: 0.8 * l,
+        hi: 4.0 / 3.0 * l,
+    };
+    w.classify_vertices();
+    w.mark_extra_corners(&adj, settings.feature_angle_deg.to_radians());
+
+    for _ in 0..settings.iterations {
+        w.split_long();
+        w.collapse_short();
+        w.flip_for_valence();
+        w.smooth_and_project(&bvh, &segments);
+    }
+    w.compact();
+
+    let out = TriSurface {
+        points: w.pos.clone(),
+        tris: w.tris.clone(),
+    };
+    let mut stats = w.stats(&welded, l);
+    stats.orient = orient;
+    (out, stats)
+}
+
+impl Work {
+    fn classify_vertices(&mut self) {
+        let mut count = vec![0u32; self.pos.len()];
+        for &(a, b) in &self.feat {
+            count[a as usize] += 1;
+            count[b as usize] += 1;
+        }
+        for (k, c) in self.kind.iter_mut().zip(count) {
+            *k = match c {
+                0 => Kind::Smooth,
+                2 => Kind::Feature,
+                _ => Kind::Corner,
+            };
+        }
+    }
+
+    /// Corners that the edge test alone misses:
+    /// - tips: the angles around a vertex fall well short of 360 degrees
+    ///   (a cone apex), even though no single edge is sharp;
+    /// - kinks: a vertex on exactly two feature edges that meet at an angle.
+    ///
+    /// Only called on the input, where `adj` is valid.
+    fn mark_extra_corners(&mut self, adj: &Adj, feature_angle: f64) {
+        const TIP_DEFICIT: f64 = 1.0; // radians, about 57 degrees
+        let mut angle_sum = vec![0.0f64; self.pos.len()];
+        for t in &self.tris {
+            for k in 0..3 {
+                let p = self.pos[t[k] as usize];
+                let a = sub(self.pos[t[(k + 1) % 3] as usize], p);
+                let b = sub(self.pos[t[(k + 2) % 3] as usize], p);
+                angle_sum[t[k] as usize] += (dot(a, b) / (norm(a) * norm(b))).clamp(-1.0, 1.0).acos();
+            }
+        }
+        let mut feat_nb: HashMap<u32, Vec<u32>> = HashMap::new();
+        for &(a, b) in &self.feat {
+            feat_nb.entry(a).or_default().push(b);
+            feat_nb.entry(b).or_default().push(a);
+        }
+        for v in 0..self.pos.len() {
+            match self.kind[v] {
+                Kind::Smooth => {
+                    let closed = adj.tris_of(v as u32).len() > 0;
+                    if closed && 2.0 * std::f64::consts::PI - angle_sum[v] > TIP_DEFICIT {
+                        self.kind[v] = Kind::Corner;
+                    }
+                }
+                Kind::Feature => {
+                    let nb = &feat_nb[&(v as u32)];
+                    let d0 = normalize(sub(self.pos[nb[0] as usize], self.pos[v]));
+                    let d1 = normalize(sub(self.pos[v], self.pos[nb[1] as usize]));
+                    if let (Some(d0), Some(d1)) = (d0, d1) {
+                        // Straight line: d0 == d1. Kink: they turn.
+                        if dot(d0, d1) < feature_angle.cos() {
+                            self.kind[v] = Kind::Corner;
+                        }
+                    }
+                }
+                Kind::Corner => {}
+            }
+        }
+    }
+
+    fn len(&self, a: u32, b: u32) -> f64 {
+        norm(sub(self.pos[a as usize], self.pos[b as usize]))
+    }
+
+    fn split_long(&mut self) {
+        for _pass in 0..64 {
+            let adj = Adj::build(self.pos.len(), &self.tris);
+            let mut long: Vec<((u32, u32), f64)> = adj
+                .edges
+                .iter()
+                .filter(|(_, e)| e.n <= 2)
+                .map(|(&k, _)| (k, self.len(k.0, k.1)))
+                .filter(|&(_, d)| d > self.hi)
+                .collect();
+            if long.is_empty() {
+                return;
+            }
+            long.sort_by(|x, y| y.1.partial_cmp(&x.1).unwrap().then(x.0.cmp(&y.0)));
+            // A split only rewrites the edge's own triangles, so it is safe
+            // as long as neither was rewritten earlier in this pass.
+            let mut changed = vec![false; self.tris.len()];
+            for ((a, b), _) in long {
+                let e = adj.edges[&(a, b)];
+                let ts: Vec<u32> = e.t.iter().copied().filter(|&t| t != NONE).collect();
+                if ts.iter().any(|&t| changed[t as usize]) {
+                    continue;
+                }
+                for &t in &ts {
+                    changed[t as usize] = true;
+                }
+                let m = self.pos.len() as u32;
+                self.pos.push(scale(add(self.pos[a as usize], self.pos[b as usize]), 0.5));
+                if self.feat.remove(&(a, b)) {
+                    self.kind.push(Kind::Feature);
+                    self.feat.insert(ek(a, m));
+                    self.feat.insert(ek(m, b));
+                } else {
+                    self.kind.push(Kind::Smooth);
+                }
+                for t in ts {
+                    let [p, q, r] = rotate_to_edge(self.tris[t as usize], a, b);
+                    self.tris[t as usize] = [p, m, r];
+                    self.tris.push([m, q, r]);
+                    changed.push(true);
+                }
+            }
+        }
+    }
+
+    /// Can `u` be collapsed into `v`, and where does the merged vertex go?
+    fn collapse_target(&self, adj: &Adj, u: u32, v: u32, ring_u: &[u32], ring_v: &[u32]) -> Option<[f64; 3]> {
+        let (ku, kv) = (self.kind[u as usize], self.kind[v as usize]);
+        match ku {
+            Kind::Corner => return None,
+            Kind::Feature if !self.feat.contains(&ek(u, v)) => return None,
+            _ => {}
+        }
+        let e = adj.edges.get(&ek(u, v))?;
+        if e.n > 2 {
+            return None;
+        }
+        // Link condition: the common neighbours are exactly the vertices
+        // opposite the edge.
+        let mut opposite: Vec<u32> = e
+            .t
+            .iter()
+            .filter(|&&t| t != NONE)
+            .map(|&t| third(self.tris[t as usize], u, v))
+            .collect();
+        opposite.sort_unstable();
+        let common: Vec<u32> = ring_u.iter().copied().filter(|x| ring_v.binary_search(x).is_ok()).collect();
+        if common != opposite {
+            return None;
+        }
+        if ring_u.len() + ring_v.len() < 7 {
+            return None; // would leave a tetrahedron-like remnant
+        }
+
+        let target = if ku == Kind::Smooth && kv == Kind::Smooth {
+            scale(add(self.pos[u as usize], self.pos[v as usize]), 0.5)
+        } else {
+            self.pos[v as usize]
+        };
+        for &x in ring_u.iter().chain(ring_v) {
+            if x != u && x != v && norm(sub(self.pos[x as usize], target)) > self.hi {
+                return None;
+            }
+        }
+        // No triangle may flip or degenerate.
+        for &t in adj.tris_of(u).iter().chain(adj.tris_of(v)) {
+            let tri = self.tris[t as usize];
+            if tri.contains(&u) && tri.contains(&v) {
+                continue;
+            }
+            let old = tri_normal(&self.pos, tri);
+            let p = |k: u32| if k == u || k == v { target } else { self.pos[k as usize] };
+            let new = cross(sub(p(tri[1]), p(tri[0])), sub(p(tri[2]), p(tri[0])));
+            let (Some(o), Some(n)) = (normalize(old), normalize(new)) else {
+                return None;
+            };
+            if dot(o, n) < 0.5 {
+                return None;
+            }
+        }
+        Some(target)
+    }
+
+    fn collapse_short(&mut self) {
+        for _pass in 0..64 {
+            let adj = Adj::build(self.pos.len(), &self.tris);
+            let mut short: Vec<((u32, u32), f64)> = adj
+                .edges
+                .iter()
+                .map(|(&k, _)| (k, self.len(k.0, k.1)))
+                .filter(|&(_, d)| d < self.lo)
+                .collect();
+            if short.is_empty() {
+                return;
+            }
+            short.sort_by(|x, y| x.1.partial_cmp(&y.1).unwrap().then(x.0.cmp(&y.0)));
+            let mut touched = vec![false; self.pos.len()];
+            let mut dead = vec![false; self.tris.len()];
+            let mut any = false;
+            for ((a, b), _) in short {
+                if touched[a as usize] || touched[b as usize] {
+                    continue;
+                }
+                let ring_a = adj.ring(&self.tris, a);
+                let ring_b = adj.ring(&self.tris, b);
+                if ring_a.iter().chain(&ring_b).any(|&x| touched[x as usize]) {
+                    continue;
+                }
+                let (u, v, target, ring_u) = if let Some(t) = self.collapse_target(&adj, a, b, &ring_a, &ring_b) {
+                    (a, b, t, &ring_a)
+                } else if let Some(t) = self.collapse_target(&adj, b, a, &ring_b, &ring_a) {
+                    (b, a, t, &ring_b)
+                } else {
+                    continue;
+                };
+                for &t in adj.tris_of(u) {
+                    let tri = &mut self.tris[t as usize];
+                    if tri.contains(&v) {
+                        dead[t as usize] = true;
+                    } else {
+                        for x in tri.iter_mut() {
+                            if *x == u {
+                                *x = v;
+                            }
+                        }
+                    }
+                }
+                self.pos[v as usize] = target;
+                // Feature edges of u now end at v.
+                for &x in ring_u {
+                    if self.feat.remove(&ek(u, x)) && x != v {
+                        self.feat.insert(ek(v, x));
+                    }
+                }
+                for &x in ring_a.iter().chain(&ring_b) {
+                    touched[x as usize] = true;
+                }
+                touched[a as usize] = true;
+                touched[b as usize] = true;
+                any = true;
+            }
+            let mut k = 0;
+            self.tris.retain(|_| {
+                k += 1;
+                !dead[k - 1]
+            });
+            if !any {
+                return;
+            }
+        }
+    }
+
+    fn flip_for_valence(&mut self) {
+        for _pass in 0..8 {
+            let adj = Adj::build(self.pos.len(), &self.tris);
+            let valence: Vec<i32> = (0..self.pos.len() as u32).map(|v| adj.ring(&self.tris, v).len() as i32).collect();
+            let target = |v: u32| if self.kind[v as usize] == Kind::Smooth { 6 } else { 4 };
+            let mut touched = vec![false; self.pos.len()];
+            let mut keys: Vec<(u32, u32)> = adj.edges.keys().copied().collect();
+            keys.sort_unstable();
+            let mut any = false;
+            for (a, b) in keys {
+                let e = adj.edges[&(a, b)];
+                // Untouched endpoints guarantee both triangles are still
+                // the ones in `adj`; check before looking inside them.
+                if e.n != 2 || self.feat.contains(&(a, b)) || touched[a as usize] || touched[b as usize] {
+                    continue;
+                }
+                let t0 = rotate_to_edge(self.tris[e.t[0] as usize], a, b);
+                let t1 = rotate_to_edge(self.tris[e.t[1] as usize], a, b);
+                let (p, q, c) = (t0[0], t0[1], t0[2]);
+                let d = t1[2];
+                if [p, q, c, d].iter().any(|&x| touched[x as usize]) || c == d {
+                    continue;
+                }
+                if adj.edges.contains_key(&ek(c, d)) {
+                    continue;
+                }
+                let dev = |v: u32, delta: i32| (valence[v as usize] + delta - target(v)).pow(2);
+                let before = dev(p, 0) + dev(q, 0) + dev(c, 0) + dev(d, 0);
+                let after = dev(p, -1) + dev(q, -1) + dev(c, 1) + dev(d, 1);
+                if after >= before || valence[p as usize] <= 3 || valence[q as usize] <= 3 {
+                    continue;
+                }
+                // t0 = p->q->c, t1 = q->p->d. New: p->d->c and d->q->c.
+                let n0 = tri_normal(&self.pos, [p, q, c]);
+                let n1 = tri_normal(&self.pos, [q, p, d]);
+                let m0 = tri_normal(&self.pos, [p, d, c]);
+                let m1 = tri_normal(&self.pos, [d, q, c]);
+                let avg = normalize(add(n0, n1));
+                let ok = match (avg, normalize(m0), normalize(m1)) {
+                    (Some(avg), Some(m0), Some(m1)) => dot(avg, m0) > 0.8 && dot(avg, m1) > 0.8,
+                    _ => false,
+                };
+                if !ok {
+                    continue;
+                }
+                self.tris[e.t[0] as usize] = [p, d, c];
+                self.tris[e.t[1] as usize] = [d, q, c];
+                for x in [p, q, c, d] {
+                    touched[x as usize] = true;
+                }
+                any = true;
+            }
+            if !any {
+                return;
+            }
+        }
+    }
+
+    fn smooth_and_project(&mut self, bvh: &TriangleBvh, segments: &[[[f64; 3]; 2]]) {
+        let adj = Adj::build(self.pos.len(), &self.tris);
+        let mut feat_nb: HashMap<u32, Vec<u32>> = HashMap::new();
+        for &(a, b) in &self.feat {
+            feat_nb.entry(a).or_default().push(b);
+            feat_nb.entry(b).or_default().push(a);
+        }
+        let mut new = self.pos.clone();
+        for v in 0..self.pos.len() as u32 {
+            let p = self.pos[v as usize];
+            match self.kind[v as usize] {
+                Kind::Corner => {}
+                Kind::Feature => {
+                    let Some(nb) = feat_nb.get(&v).filter(|nb| nb.len() == 2) else {
+                        continue;
+                    };
+                    let mid = scale(add(self.pos[nb[0] as usize], self.pos[nb[1] as usize]), 0.5);
+                    new[v as usize] = closest_on_segments(segments, mid);
+                }
+                Kind::Smooth => {
+                    let ring = adj.ring(&self.tris, v);
+                    if ring.is_empty() {
+                        continue;
+                    }
+                    let mut c = [0.0; 3];
+                    for &x in &ring {
+                        c = add(c, self.pos[x as usize]);
+                    }
+                    c = scale(c, 1.0 / ring.len() as f64);
+                    let mut n = [0.0; 3];
+                    for &t in adj.tris_of(v) {
+                        n = add(n, tri_normal(&self.pos, self.tris[t as usize]));
+                    }
+                    let Some(n) = normalize(n) else { continue };
+                    let d = sub(c, p);
+                    let moved = add(p, sub(d, scale(n, dot(n, d))));
+                    if let Some(hit) = bvh.closest_point(moved) {
+                        new[v as usize] = hit.point;
+                    }
+                }
+            }
+        }
+        self.pos = new;
+    }
+
+    fn compact(&mut self) {
+        let mut id = vec![NONE; self.pos.len()];
+        let mut pos = Vec::new();
+        let mut kind = Vec::new();
+        for t in &mut self.tris {
+            for v in t.iter_mut() {
+                if id[*v as usize] == NONE {
+                    id[*v as usize] = pos.len() as u32;
+                    pos.push(self.pos[*v as usize]);
+                    kind.push(self.kind[*v as usize]);
+                }
+                *v = id[*v as usize];
+            }
+        }
+        self.feat = self
+            .feat
+            .iter()
+            .filter(|(a, b)| id[*a as usize] != NONE && id[*b as usize] != NONE)
+            .map(|&(a, b)| ek(id[a as usize], id[b as usize]))
+            .collect();
+        self.pos = pos;
+        self.kind = kind;
+    }
+
+    fn stats(&self, input: &TriSurface, l: f64) -> RemeshStats {
+        let adj = Adj::build(self.pos.len(), &self.tris);
+        let mut min_a: f64 = 180.0;
+        let mut max_a: f64 = 0.0;
+        let mut below = 0usize;
+        for t in &self.tris {
+            let mut tri_min: f64 = 180.0;
+            for k in 0..3 {
+                let p = self.pos[t[k] as usize];
+                let a = sub(self.pos[t[(k + 1) % 3] as usize], p);
+                let b = sub(self.pos[t[(k + 2) % 3] as usize], p);
+                let ang = (dot(a, b) / (norm(a) * norm(b))).clamp(-1.0, 1.0).acos().to_degrees();
+                tri_min = tri_min.min(ang);
+                max_a = max_a.max(ang);
+            }
+            min_a = min_a.min(tri_min);
+            if tri_min < 30.0 {
+                below += 1;
+            }
+        }
+        let lens: Vec<f64> = adj.edges.keys().map(|&(a, b)| self.len(a, b) / l).collect();
+        let n_e = lens.len().max(1) as f64;
+        let in_band = lens.iter().filter(|&&r| (0.8..=4.0 / 3.0).contains(&r)).count();
+        let mut valence = vec![0usize; 13];
+        for v in 0..self.pos.len() as u32 {
+            valence[adj.ring(&self.tris, v).len().min(12)] += 1;
+        }
+        let result = TriSurface {
+            points: self.pos.clone(),
+            tris: self.tris.clone(),
+        };
+        let out_bvh = TriangleBvh::build(&result);
+        let dev = input
+            .points
+            .iter()
+            .filter_map(|&p| out_bvh.closest_point(p))
+            .map(|h| h.dist2.sqrt())
+            .fold(0.0, f64::max);
+        RemeshStats {
+            n_verts: self.pos.len(),
+            n_tris: self.tris.len(),
+            n_feature_edges: self.feat.len(),
+            min_angle_deg: min_a,
+            max_angle_deg: max_a,
+            frac_below_30: below as f64 / self.tris.len().max(1) as f64,
+            edge_ratio: [
+                lens.iter().copied().fold(f64::INFINITY, f64::min),
+                lens.iter().sum::<f64>() / n_e,
+                lens.iter().copied().fold(0.0, f64::max),
+            ],
+            frac_in_band: in_band as f64 / n_e,
+            valence,
+            max_input_deviation: dev,
+            orient: crate::heal::OrientStats::default(),
+        }
+    }
+}
+
+/// Closest point to `p` on any of the feature segments. Linear scan: the
+/// segment count is small next to the triangle count.
+fn closest_on_segments(segments: &[[[f64; 3]; 2]], p: [f64; 3]) -> [f64; 3] {
+    let mut best = p;
+    let mut best_d = f64::INFINITY;
+    for s in segments {
+        let d = sub(s[1], s[0]);
+        let len2 = dot(d, d);
+        let t = if len2 > 0.0 { (dot(sub(p, s[0]), d) / len2).clamp(0.0, 1.0) } else { 0.0 };
+        let q = add(s[0], scale(d, t));
+        let dist = dot(sub(p, q), sub(p, q));
+        if dist < best_d {
+            best_d = dist;
+            best = q;
+        }
+    }
+    best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load(name: &str) -> TriSurface {
+        let p = format!("{}/tests/reference/geometries/{name}.stl.gz", env!("CARGO_MANIFEST_DIR"));
+        crate::stl::read_stl_gz_file(p).unwrap().0
+    }
+
+    /// Every edge in exactly two triangles, used once in each direction.
+    fn assert_closed_manifold(s: &TriSurface) {
+        let mut directed: HashMap<(u32, u32), u32> = HashMap::new();
+        for t in &s.tris {
+            for k in 0..3 {
+                *directed.entry((t[k], t[(k + 1) % 3])).or_insert(0) += 1;
+            }
+        }
+        for (&(a, b), &n) in &directed {
+            assert_eq!(n, 1, "edge {a}->{b} used {n} times in one direction");
+            assert_eq!(directed.get(&(b, a)), Some(&1), "edge {a}->{b} has no twin");
+        }
+    }
+
+    fn euler(s: &TriSurface) -> i64 {
+        let mut e = HashSet::new();
+        for t in &s.tris {
+            for k in 0..3 {
+                e.insert(ek(t[k], t[(k + 1) % 3]));
+            }
+        }
+        s.points.len() as i64 - e.len() as i64 + s.tris.len() as i64
+    }
+
+    #[test]
+    fn weld_closes_the_sphere_soup() {
+        let s = weld(&load("sphere"), 1e-9);
+        assert_closed_manifold(&s);
+        assert_eq!(euler(&s), 2);
+    }
+
+    #[test]
+    fn sphere_remesh_is_isotropic_and_on_the_surface() {
+        let input = load("sphere");
+        let (out, st) = remesh(&input, &RemeshSettings::new(0.03));
+        assert_closed_manifold(&out);
+        assert_eq!(euler(&out), 2, "topology changed");
+        assert_eq!(st.n_feature_edges, 0);
+        assert!(st.frac_in_band > 0.9, "{st}");
+        assert!(st.min_angle_deg > 20.0, "{st}");
+        assert!(st.frac_below_30 < 0.02, "{st}");
+        // Faceted input: the result lies on the facets, so it can only
+        // sit inside the input polyhedron's corners by a little.
+        assert!(st.max_input_deviation < 0.01, "{st}");
+        let bvh = TriangleBvh::build(&weld(&input, 1e-9));
+        for p in &out.points {
+            assert!(bvh.closest_point(*p).unwrap().dist2.sqrt() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn cube_keeps_its_edges_and_corners() {
+        // Unit cube as 12 triangles: every edge is sharp.
+        let c = [
+            [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0],
+        ];
+        let quads = [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [2, 3, 7, 6], [0, 4, 7, 3], [1, 2, 6, 5]];
+        let mut tris = Vec::new();
+        for q in quads {
+            tris.push([q[0], q[1], q[2]]);
+            tris.push([q[0], q[2], q[3]]);
+        }
+        let cube = TriSurface { points: c.to_vec(), tris };
+        let (out, st) = remesh(&cube, &RemeshSettings::new(0.1));
+        assert_closed_manifold(&out);
+        assert_eq!(euler(&out), 2);
+        // All 8 corners survive exactly, and the shape is unchanged.
+        for corner in c {
+            assert!(out.points.iter().any(|p| norm(sub(*p, corner)) < 1e-12), "lost corner {corner:?}");
+        }
+        assert!(st.max_input_deviation < 1e-12, "{st}");
+        // 12 edges of length 1, split to something between 0.08 and 0.13.
+        assert!((12 * 8..=12 * 12).contains(&st.n_feature_edges), "{st}");
+        assert!(st.frac_in_band > 0.85, "{st}");
+    }
+
+    #[test]
+    fn cone_keeps_its_tip() {
+        let input = load("cone");
+        let (out, st) = remesh(&input, &RemeshSettings::new(0.05));
+        assert_closed_manifold(&out);
+        // Every input vertex, the apex included, is still on the result.
+        assert!(st.max_input_deviation < 0.01, "{st}");
+    }
+}

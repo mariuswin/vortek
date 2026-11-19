@@ -47,6 +47,9 @@ pub struct Advanced {
     pub peel_layers: u32,
     /// 2:1 rule across faces only, or faces, edges and corners. Default full.
     pub balance: BalanceKind,
+    /// Wall triangle edge length over the wall cell size. Default 1: the
+    /// layer columns and the first core cells come out about equally wide.
+    pub surface_ratio: f64,
 }
 
 impl Default for Advanced {
@@ -56,6 +59,7 @@ impl Default for Advanced {
             buffer_layers: 2,
             peel_layers: 1,
             balance: BalanceKind::Full,
+            surface_ratio: 1.0,
         }
     }
 }
@@ -113,6 +117,8 @@ pub struct Sizing {
     pub keep_out: f64,
     pub buffer_layers: u32,
     pub balance: BalanceKind,
+    /// Target edge length of the remeshed wall.
+    pub surface_size: f64,
 }
 
 impl Sizing {
@@ -133,6 +139,9 @@ impl Sizing {
         let a = &s.advanced;
         if !(a.transition_ratio > 0.0) {
             return Err(SettingsError::NonPositive("transition ratio"));
+        }
+        if !(a.surface_ratio > 0.0) {
+            return Err(SettingsError::NonPositive("surface ratio"));
         }
         let max_cell = s.max_cell_size.unwrap_or(domain / 16.0);
         if !(max_cell > 0.0) {
@@ -173,6 +182,7 @@ impl Sizing {
             keep_out: stack + a.peel_layers as f64 * wall_cell,
             buffer_layers: a.buffer_layers,
             balance: a.balance,
+            surface_size: a.surface_ratio * wall_cell,
         })
     }
 }
@@ -182,7 +192,8 @@ impl std::fmt::Display for Sizing {
         writeln!(f, "layer stack   {:.4e} (top layer {:.4e})", self.stack_height, self.top_layer_height)?;
         writeln!(f, "wall cell     {:.4e} (level {})", self.wall_cell, self.wall_level)?;
         writeln!(f, "coarse cell   {:.4e} (level {})", self.coarse_cell, self.coarse_level)?;
-        write!(f, "keep-out      {:.4e}, {} buffer layers", self.keep_out, self.buffer_layers)
+        writeln!(f, "keep-out      {:.4e}, {} buffer layers", self.keep_out, self.buffer_layers)?;
+        write!(f, "surface edge  {:.4e}", self.surface_size)
     }
 }
 

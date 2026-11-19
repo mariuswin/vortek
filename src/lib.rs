@@ -18,6 +18,8 @@ pub mod settings;
 pub mod polymesh;
 pub mod check;
 pub mod foam;
+pub mod remesh;
+pub mod heal;
 
 /// Axis-aligned bounding box. Used all over the place (octree leaves, triangle
 /// query acceleration), so it stays a plain `Copy` type rather than being
