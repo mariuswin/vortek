@@ -4,8 +4,11 @@ Copied from the OpenFOAM v2606 tutorial resources
 (`share/openfoam/tutorials/resources/geometry/`). They are gzipped STL,
 some of them ascii, some binary; the reader has to deal with both.
 
-All of these are open surfaces in a few places (a ship hull ends at the
-waterline), which is fine for the mesher: the domain box closes them.
+Closed: sphere, cone, blob, simpleCar. Open: cyclone (54 open edges at the
+in/outlet stubs, an internal-flow part), wigley (392, the hull ends at the
+waterline and needs a symmetry plane to close it), aerofoil (512 of 1024
+edges: an extruded 2D section without end caps). The domain box does not
+close an open surface for the flood fill; the fill reports a leak instead.
 
 | file | source | faces | bbox (x, y, z) | why it is here |
 |---|---|---|---|---|

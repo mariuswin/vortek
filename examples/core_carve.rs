@@ -1,0 +1,88 @@
+//! Refine, balance, flood fill and carve the gap for one reference geometry,
+//! then write a VTK file and three PNG slices through the centre.
+//!
+//!     cargo run --release --example core_carve -- [name] [max_level] [layer_thickness]
+//!
+//! `name` is a file under tests/reference/geometries without `.stl.gz`
+//! (default `sphere`). Output goes to target/debug-out/.
+//!
+//! The material point is a corner of the domain (external flow). The bbox
+//! centre is passed as a "must be solid" leak check when the ray oracle
+//! votes it inside; on a non-convex body it may simply be outside.
+
+use hexcoremesher::bvh::TriangleBvh;
+use hexcoremesher::classify::{self, CellClass};
+use hexcoremesher::inside::{InsideOracle, Side};
+use hexcoremesher::orthotree::{BalanceKind, Orthotree};
+use hexcoremesher::{debug, stl, Aabb};
+use std::time::Instant;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().collect();
+    let name = args.get(1).map(String::as_str).unwrap_or("sphere");
+    let max_level: u32 = args.get(2).map(|s| s.parse()).transpose()?.unwrap_or(7);
+    let thickness: f64 = args.get(3).map(|s| s.parse()).transpose()?.unwrap_or(0.05);
+
+    let root_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let path = root_dir.join("tests/reference/geometries").join(format!("{name}.stl.gz"));
+    let (surface, _) = stl::read_stl_gz_file(&path)?;
+    let bb = surface.bbox().ok_or("empty surface")?;
+    let size = bb.size();
+    let c = bb.center();
+    // Domain: cube four times the body size, body in the middle.
+    let domain = Aabb::from_center_size(c, [4.0 * size; 3]);
+
+    let t = Instant::now();
+    let bvh = TriangleBvh::build(&surface);
+    let tree = classify::refine_near_surface(&domain, &bvh, max_level, thickness, 2.0, BalanceKind::Full);
+    let t_refine = t.elapsed();
+    let ortho = Orthotree::build(&tree);
+    let cut = classify::mark_cut(&tree, &bvh);
+    let seed = [domain.min[0] + 0.01 * size, domain.min[1] + 0.01 * size, domain.min[2] + 0.01 * size];
+    let solid_hint: Vec<[f64; 3]> = match InsideOracle::from_surface(&surface).classify(c) {
+        Side::Inside => vec![c],
+        _ => vec![],
+    };
+    let mut class = classify::flood_fill(&tree, &ortho, &cut, seed, &solid_hint)?;
+    let carved = classify::carve_gap(&tree, &bvh, &mut class, |t, cell| thickness + t.cell_size(cell));
+    let t_all = t.elapsed();
+
+    let count = |k| class.iter().filter(|&&x| x == k).count();
+    let finest = tree.root_size / (1u64 << max_level) as f64;
+    println!("{name}: {} triangles, finest cell {finest:.4}, layer thickness {thickness}", surface.num_tris());
+    println!(
+        "leaves {}  core {}  gap {} (carved {carved})  cut {}  solid {}",
+        tree.num_cells(),
+        count(CellClass::Core),
+        count(CellClass::Gap),
+        count(CellClass::Cut),
+        count(CellClass::Solid)
+    );
+    println!("refine+balance {:.2?}, total {:.2?}", t_refine, t_all);
+
+    let out = root_dir.join("target/debug-out");
+    std::fs::create_dir_all(&out)?;
+    let vtk = out.join(format!("{name}_octree.vtk"));
+    debug::write_vtk(&vtk, &tree, &class, |k| k != CellClass::Solid)?;
+    println!("wrote {}", vtk.display());
+
+    // Slices through the body centre, framed on the body with some margin.
+    let half = 0.5 * size * 1.4;
+    for axis in 0..3 {
+        let (ua, va) = [(1, 2), (0, 2), (0, 1)][axis];
+        let png = out.join(format!("{name}_slice_{}.png", ["x", "y", "z"][axis]));
+        debug::slice_png(
+            &png,
+            &tree,
+            &class,
+            &bvh,
+            axis,
+            c[axis] + 1e-7 * size, // off the octree planes
+            (c[ua] - half, c[ua] + half),
+            (c[va] - half, c[va] + half),
+            900,
+        )?;
+        println!("wrote {}", png.display());
+    }
+    Ok(())
+}

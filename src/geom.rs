@@ -74,6 +74,57 @@ pub fn ray_triangle_hit(origin: [f64; 3], dir: [f64; 3], a: [f64; 3], b: [f64; 3
     }
 }
 
+/// Does the triangle touch the closed box? Separating axis test after
+/// Akenine-Möller ("Fast 3D triangle-box overlap testing", 2001): the three
+/// box axes, the triangle normal, and the nine cross products of box axes
+/// with triangle edges. Touching counts as overlapping, so a triangle lying
+/// exactly in a face of the box touches it; flood fill relies on that.
+pub fn triangle_box_overlap(t: &[[f64; 3]; 3], b: &Aabb) -> bool {
+    let c = b.center();
+    let h = [
+        0.5 * (b.max[0] - b.min[0]),
+        0.5 * (b.max[1] - b.min[1]),
+        0.5 * (b.max[2] - b.min[2]),
+    ];
+    let v = [sub(t[0], c), sub(t[1], c), sub(t[2], c)];
+
+    // Box axes: plain interval test.
+    for i in 0..3 {
+        let lo = v[0][i].min(v[1][i]).min(v[2][i]);
+        let hi = v[0][i].max(v[1][i]).max(v[2][i]);
+        if lo > h[i] || hi < -h[i] {
+            return false;
+        }
+    }
+
+    let e = [sub(v[1], v[0]), sub(v[2], v[1]), sub(v[0], v[2])];
+
+    // Triangle plane.
+    let n = cross(e[0], e[1]);
+    let d = dot(n, v[0]);
+    let r = h[0] * n[0].abs() + h[1] * n[1].abs() + h[2] * n[2].abs();
+    if d.abs() > r {
+        return false;
+    }
+
+    // Box axis x triangle edge.
+    for edge in &e {
+        for i in 0..3 {
+            let mut axis = [0.0; 3];
+            axis[i] = 1.0;
+            let a = cross(axis, *edge);
+            let p = [dot(a, v[0]), dot(a, v[1]), dot(a, v[2])];
+            let r = h[0] * a[0].abs() + h[1] * a[1].abs() + h[2] * a[2].abs();
+            let lo = p[0].min(p[1]).min(p[2]);
+            let hi = p[0].max(p[1]).max(p[2]);
+            if lo > r || hi < -r {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 pub fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
@@ -152,6 +203,48 @@ mod tests {
         assert!(ray_triangle_hit([5.0, 0.0, -1.0], [0.0, 0.0, 1.0], a, b, c).is_none());
         // pointing away from the plane
         assert!(ray_triangle_hit([0.0, 0.0, -1.0], [0.0, 0.0, -1.0], a, b, c).is_none());
+    }
+
+    #[test]
+    fn slanted_triangle_misses_box_its_aabb_overlaps() {
+        // The case the AABB prefilter gets wrong: a big diagonal triangle
+        // whose bounding box swallows the unit box, while the triangle
+        // itself passes well clear of it.
+        let t = [[3.0, 0.0, 0.0], [0.0, 3.0, 0.0], [0.0, 0.0, 3.0]]; // plane x+y+z=3
+        let b = Aabb::new([0.0; 3], [0.9; 3]); // far corner sums to 2.7
+        assert!(triangle_aabb(t[0], t[1], t[2]).overlaps(&b));
+        assert!(!triangle_box_overlap(&t, &b));
+        // Grow the box past the plane and it hits.
+        assert!(triangle_box_overlap(&t, &Aabb::new([0.0; 3], [1.1; 3])));
+    }
+
+    #[test]
+    fn triangle_box_edge_axis_matters() {
+        // Triangle in the plane z = 0.5, which cuts the box, and its
+        // projections overlap the box on all three axes; only the axis
+        // z x hypotenuse = (1,1,0) separates it (x+y >= 2.1 vs box <= 2).
+        let b = Aabb::new([0.0; 3], [1.0; 3]);
+        let t = [[1.6, 0.5, 0.5], [0.5, 1.6, 0.5], [1.6, 1.6, 0.5]];
+        assert!(!triangle_box_overlap(&t, &b));
+        // Pull the hypotenuse in to x+y = 1.9 and it reaches the corner.
+        let t = [[1.4, 0.5, 0.5], [0.5, 1.4, 0.5], [1.4, 1.4, 0.5]];
+        assert!(triangle_box_overlap(&t, &b));
+    }
+
+    #[test]
+    fn triangle_box_touching_counts() {
+        let b = Aabb::new([0.0; 3], [1.0; 3]);
+        // In the face x = 1.
+        let t = [[1.0, 0.2, 0.2], [1.0, 0.8, 0.2], [1.0, 0.2, 0.8]];
+        assert!(triangle_box_overlap(&t, &b));
+        // Just outside it.
+        let t = [[1.001, 0.2, 0.2], [1.001, 0.8, 0.2], [1.001, 0.2, 0.8]];
+        assert!(!triangle_box_overlap(&t, &b));
+        // Triangle fully inside, and box fully inside triangle.
+        let t = [[0.2, 0.2, 0.5], [0.8, 0.2, 0.5], [0.2, 0.8, 0.5]];
+        assert!(triangle_box_overlap(&t, &b));
+        let t = [[-10.0, -10.0, 0.5], [10.0, -10.0, 0.5], [0.0, 10.0, 0.5]];
+        assert!(triangle_box_overlap(&t, &b));
     }
 
     #[test]

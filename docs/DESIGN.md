@@ -122,7 +122,14 @@ That is the plan below.
   demoted to a cross-check, see Decided).
 - Octree with anchor+level keys, face neighbours, 2:1 balance (face or
   full 26-neighbour) done.
-- Next: exact triangle/box test, flood fill, distance-based core deletion.
+- Exact triangle/box test (SAT) behind the BVH box queries.
+- `classify`: sizing by distance band, cut marking, flood fill from a
+  material point with leak check, distance-based gap carving.
+- `debug`: VTK output and PNG slices; `examples/core_carve.rs` runs the
+  chain on a reference geometry. Sphere, blob, simpleCar carve cleanly;
+  cyclone and wigley leak as expected (open surfaces).
+- Next: M2.5 topology validator; drop or coarsen solid leaves (about 20% of
+  the sphere's leaves are refined solid interior).
 
 ## Milestones
 

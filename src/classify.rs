@@ -1,0 +1,321 @@
+//! Which octree leaves become hex core.
+//!
+//! Three steps, see docs/DESIGN.md pipeline 5-8:
+//!
+//! 1. `refine_near_surface`: a sizing rule that refines towards the surface
+//!    with a band that scales with each level's cell size, so the grading
+//!    away from the wall comes out by itself.
+//! 2. `flood_fill`: leaves touched by the surface are `Cut`. Starting from a
+//!    material point, flood across faces shared by two uncut leaves; what is
+//!    reached is fluid, the rest is `Solid`. Sound for closed surfaces: the
+//!    segment between two adjacent uncut leaves stays inside their closed
+//!    boxes, which no triangle touches, so the flood never crosses the
+//!    surface. On an open surface the flood leaks through holes larger than
+//!    the local cells; `solid_points` turns that into an error.
+//! 3. `carve_gap`: fluid leaves within a keep-out distance of the surface are
+//!    moved to `Gap`. That is the room for the layers and the transition.
+
+use crate::bvh::TriangleBvh;
+use crate::octree::{Cell, Octree, WORLD_SIZE};
+use crate::orthotree::{FaceNeighbour, Orthotree};
+use crate::Aabb;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CellClass {
+    /// Fluid, far enough from the wall: becomes a hex.
+    Core,
+    /// Fluid, but within the keep-out distance: removed, the gap is
+    /// meshed by layers and the transition fill.
+    Gap,
+    /// Touched by the surface.
+    Cut,
+    /// Not reachable from the material point.
+    Solid,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum FillError {
+    /// The material point is outside the root cube.
+    SeedOutsideDomain([f64; 3]),
+    /// The material point sits in a leaf the surface touches; move it away
+    /// from the wall or refine less there.
+    SeedInCutCell([f64; 3]),
+    /// The flood reached a point that was declared solid: the surface has a
+    /// hole bigger than the cells around it.
+    Leaked([f64; 3]),
+}
+
+impl std::fmt::Display for FillError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FillError::SeedOutsideDomain(p) => write!(f, "material point {p:?} is outside the octree domain"),
+            FillError::SeedInCutCell(p) => write!(f, "material point {p:?} lies in a cell the surface touches"),
+            FillError::Leaked(p) => write!(f, "flood fill leaked into {p:?}, which should be solid: surface has a hole"),
+        }
+    }
+}
+
+impl std::error::Error for FillError {}
+
+/// Lower bound on the distance from any point of `bbox` to the surface.
+/// Centre distance minus half the diagonal: cheap and never too large,
+/// so decisions based on it err towards "close".
+fn box_distance_lower_bound(bvh: &TriangleBvh, bbox: &Aabb) -> f64 {
+    let c = bbox.center();
+    let half_diag = 0.5
+        * ((bbox.max[0] - bbox.min[0]).powi(2)
+            + (bbox.max[1] - bbox.min[1]).powi(2)
+            + (bbox.max[2] - bbox.min[2]).powi(2))
+        .sqrt();
+    match bvh.closest_point(c) {
+        Some(hit) => hit.dist2.sqrt() - half_diag,
+        None => f64::INFINITY,
+    }
+}
+
+/// Refine every leaf whose distance to the surface is below
+/// `band + cells * own_size`, down to `max_level`. Each level gets a band
+/// `cells` of its own cells thick, so sizes grow away from the wall roughly
+/// geometrically. Then balance.
+pub fn refine_near_surface(
+    root: &Aabb,
+    bvh: &TriangleBvh,
+    max_level: u32,
+    band: f64,
+    cells: f64,
+    balance: crate::orthotree::BalanceKind,
+) -> Octree {
+    let mut tree = crate::octree::build(root, max_level, |t, c| {
+        let bb = t.cell_bbox(c);
+        box_distance_lower_bound(bvh, &bb) < band + cells * t.cell_size(c)
+    });
+    crate::orthotree::balance(&mut tree, balance);
+    tree
+}
+
+/// Leaves touched by the surface. The box is grown by a hair so a triangle
+/// lying in a cell face is seen by the cells on both sides even after
+/// rounding.
+pub fn mark_cut(tree: &Octree, bvh: &TriangleBvh) -> Vec<bool> {
+    let eps = 1e-9 * tree.root_size;
+    tree.cells()
+        .iter()
+        .map(|c| {
+            let mut bb = tree.cell_bbox(c);
+            for i in 0..3 {
+                bb.min[i] -= eps;
+                bb.max[i] += eps;
+            }
+            bvh.any_in(&bb)
+        })
+        .collect()
+}
+
+/// Integer point of the root cube for a model point, `None` if outside.
+pub fn to_int_point(tree: &Octree, p: [f64; 3]) -> Option<[u32; 3]> {
+    let mut out = [0u32; 3];
+    for i in 0..3 {
+        let u = (p[i] - tree.origin[i]) / tree.root_size * WORLD_SIZE as f64;
+        if !(u >= 0.0 && u < WORLD_SIZE as f64) {
+            return None;
+        }
+        out[i] = u as u32;
+    }
+    Some(out)
+}
+
+/// Flood fill from `seed`. Returns `Core` for reached leaves, `Cut` and
+/// `Solid` for the others. `solid_points` must not be reached.
+pub fn flood_fill(
+    tree: &Octree,
+    ortho: &Orthotree,
+    cut: &[bool],
+    seed: [f64; 3],
+    solid_points: &[[f64; 3]],
+) -> Result<Vec<CellClass>, FillError> {
+    let start = to_int_point(tree, seed)
+        .and_then(|p| tree.leaf_containing(p))
+        .ok_or(FillError::SeedOutsideDomain(seed))?;
+    if cut[start] {
+        return Err(FillError::SeedInCutCell(seed));
+    }
+
+    let mut class: Vec<CellClass> = cut
+        .iter()
+        .map(|&c| if c { CellClass::Cut } else { CellClass::Solid })
+        .collect();
+    class[start] = CellClass::Core;
+    let mut stack = vec![start];
+    let visit = |j: usize, class: &mut Vec<CellClass>, stack: &mut Vec<usize>| {
+        if class[j] == CellClass::Solid {
+            class[j] = CellClass::Core;
+            stack.push(j);
+        }
+    };
+    while let Some(i) = stack.pop() {
+        for f in ortho.faces[i].iter() {
+            match f {
+                FaceNeighbour::Boundary => {}
+                FaceNeighbour::Same(j) | FaceNeighbour::Coarser(j) => visit(*j, &mut class, &mut stack),
+                FaceNeighbour::Finer(list) => {
+                    for &j in list {
+                        visit(j, &mut class, &mut stack);
+                    }
+                }
+            }
+        }
+    }
+
+    for &p in solid_points {
+        if let Some(i) = to_int_point(tree, p).and_then(|q| tree.leaf_containing(q)) {
+            if class[i] == CellClass::Core {
+                return Err(FillError::Leaked(p));
+            }
+        }
+    }
+    Ok(class)
+}
+
+/// Move fluid leaves closer than `keep_out(cell)` to the surface into the
+/// gap. Uses the conservative box distance, so it may carve slightly more
+/// than asked, never less. Returns how many leaves were carved.
+pub fn carve_gap(
+    tree: &Octree,
+    bvh: &TriangleBvh,
+    class: &mut [CellClass],
+    keep_out: impl Fn(&Octree, &Cell) -> f64,
+) -> usize {
+    let mut n = 0;
+    for (i, c) in tree.cells().iter().enumerate() {
+        if class[i] != CellClass::Core {
+            continue;
+        }
+        let bb = tree.cell_bbox(c);
+        if box_distance_lower_bound(bvh, &bb) < keep_out(tree, c) {
+            class[i] = CellClass::Gap;
+            n += 1;
+        }
+    }
+    n
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::orthotree::BalanceKind;
+    use crate::stl::TriSurface;
+
+    /// Closed axis-aligned box surface, outward winding.
+    fn box_surface(lo: [f64; 3], hi: [f64; 3]) -> TriSurface {
+        let c = |x: usize, y: usize, z: usize| {
+            [
+                if x == 0 { lo[0] } else { hi[0] },
+                if y == 0 { lo[1] } else { hi[1] },
+                if z == 0 { lo[2] } else { hi[2] },
+            ]
+        };
+        let corners = vec![
+            c(0, 0, 0), c(1, 0, 0), c(1, 1, 0), c(0, 1, 0),
+            c(0, 0, 1), c(1, 0, 1), c(1, 1, 1), c(0, 1, 1),
+        ];
+        let quads = [
+            [0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4],
+            [2, 3, 7, 6], [0, 4, 7, 3], [1, 2, 6, 5],
+        ];
+        let mut tris = Vec::new();
+        for q in quads {
+            tris.push([q[0], q[1], q[2]]);
+            tris.push([q[0], q[2], q[3]]);
+        }
+        TriSurface { points: corners, tris }
+    }
+
+    fn setup(surface: &TriSurface) -> (Octree, TriangleBvh, Orthotree, Vec<bool>) {
+        let bvh = TriangleBvh::build(surface);
+        let root = Aabb::new([-2.0; 3], [2.0; 3]);
+        let tree = refine_near_surface(&root, &bvh, 5, 0.0, 1.0, BalanceKind::Full);
+        let ortho = Orthotree::build(&tree);
+        let cut = mark_cut(&tree, &bvh);
+        (tree, bvh, ortho, cut)
+    }
+
+    #[test]
+    fn box_inside_is_solid_outside_is_fluid() {
+        // Box faces off the octree planes, so cells are really cut.
+        let s = box_surface([-0.63, -0.41, -0.52], [0.57, 0.49, 0.38]);
+        let (tree, _bvh, ortho, cut) = setup(&s);
+        let class = flood_fill(&tree, &ortho, &cut, [1.9, 1.9, 1.9], &[[0.0; 3]]).unwrap();
+
+        let mut counts = std::collections::HashMap::new();
+        for (c, k) in tree.cells().iter().zip(class.iter()) {
+            *counts.entry(*k).or_insert(0) += 1;
+            let center = tree.cell_center(c);
+            let inside = (0..3).all(|i| center[i] > s.points[0][i] && center[i] < s.points[6][i]);
+            match k {
+                CellClass::Core => assert!(!inside, "fluid cell inside the box: {center:?}"),
+                CellClass::Solid => assert!(inside, "solid cell outside the box: {center:?}"),
+                _ => {}
+            }
+        }
+        assert!(counts[&CellClass::Solid] > 0 && counts[&CellClass::Core] > 0 && counts[&CellClass::Cut] > 0);
+    }
+
+    #[test]
+    fn surface_on_cell_faces_still_seals() {
+        // Box faces exactly on octree planes: no cell is cut through its
+        // interior, only touched on a face. Both sides must count as cut or
+        // the flood would walk straight through the wall.
+        let s = box_surface([-0.5; 3], [0.5; 3]);
+        let (tree, _bvh, ortho, cut) = setup(&s);
+        let class = flood_fill(&tree, &ortho, &cut, [1.9, 1.9, 1.9], &[[0.0; 3]]).unwrap();
+        assert!(class.contains(&CellClass::Solid));
+    }
+
+    #[test]
+    fn hole_in_surface_is_reported_as_leak() {
+        let mut s = box_surface([-0.63, -0.41, -0.52], [0.57, 0.49, 0.38]);
+        s.tris.truncate(10); // drop the +x face: a hole the size of a face
+        let (tree, _bvh, ortho, cut) = setup(&s);
+        let err = flood_fill(&tree, &ortho, &cut, [1.9, 1.9, 1.9], &[[0.0; 3]]).unwrap_err();
+        assert_eq!(err, FillError::Leaked([0.0; 3]));
+    }
+
+    #[test]
+    fn bad_seeds() {
+        let s = box_surface([-0.63, -0.41, -0.52], [0.57, 0.49, 0.38]);
+        let (tree, _bvh, ortho, cut) = setup(&s);
+        assert!(matches!(
+            flood_fill(&tree, &ortho, &cut, [5.0, 0.0, 0.0], &[]),
+            Err(FillError::SeedOutsideDomain(_))
+        ));
+        assert!(matches!(
+            flood_fill(&tree, &ortho, &cut, [0.57, 0.0, 0.0], &[]),
+            Err(FillError::SeedInCutCell(_))
+        ));
+    }
+
+    #[test]
+    fn carved_core_keeps_its_distance() {
+        let s = box_surface([-0.63, -0.41, -0.52], [0.57, 0.49, 0.38]);
+        let (tree, bvh, ortho, cut) = setup(&s);
+        let mut class = flood_fill(&tree, &ortho, &cut, [1.9, 1.9, 1.9], &[]).unwrap();
+        let keep = 0.1;
+        let n = carve_gap(&tree, &bvh, &mut class, |t, c| keep + t.cell_size(c));
+        assert!(n > 0);
+        for (c, k) in tree.cells().iter().zip(class.iter()) {
+            if *k == CellClass::Core {
+                // Every corner of a core cell is at least `keep` away.
+                let bb = tree.cell_bbox(c);
+                for corner in 0..8 {
+                    let p = [
+                        if corner & 1 == 0 { bb.min[0] } else { bb.max[0] },
+                        if corner & 2 == 0 { bb.min[1] } else { bb.max[1] },
+                        if corner & 4 == 0 { bb.min[2] } else { bb.max[2] },
+                    ];
+                    let d = bvh.closest_point(p).unwrap().dist2.sqrt();
+                    assert!(d >= keep, "core corner {p:?} only {d} from the wall");
+                }
+            }
+        }
+    }
+}

@@ -37,8 +37,8 @@ pub struct SurfaceHit {
 pub struct TriangleBvh {
     nodes: Vec<Node>,
     indices: Vec<u32>,
-    /// Triangle bounding boxes, cached so the closest-point loop does not
-    /// recompute them for every query.
+    /// Triangle corners, copied out of the surface so queries do not chase
+    /// the index indirection.
     tri_points: Vec<[[f64; 3]; 3]>,
 }
 
@@ -147,8 +147,9 @@ impl TriangleBvh {
         count
     }
 
-    /// All triangles whose box overlaps `q`. Used when a cell needs the raw
-    /// triangles intersecting it, not just a distance.
+    /// All triangles touching the closed box `q` (exact test, not just the
+    /// triangle's bounding box). Used when a cell needs the raw triangles
+    /// intersecting it, not just a distance.
     pub fn triangles_in(&self, q: &Aabb, out: &mut Vec<usize>) {
         out.clear();
         if self.nodes.is_empty() {
@@ -168,15 +169,15 @@ impl TriangleBvh {
             }
             for &ti in &self.indices[node.start as usize..(node.start + node.count) as usize] {
                 let t = &self.tri_points[ti as usize];
-                if geom::triangle_aabb(t[0], t[1], t[2]).overlaps(q) {
+                if geom::triangle_box_overlap(t, q) {
                     out.push(ti as usize);
                 }
             }
         }
     }
 
-    /// Does any triangle box overlap `q`? Cheaper than `triangles_in` when
-    /// the answer is all that matters.
+    /// Does any triangle touch the closed box `q`? Cheaper than
+    /// `triangles_in` when the answer is all that matters.
     pub fn any_in(&self, q: &Aabb) -> bool {
         if self.nodes.is_empty() {
             return false;
@@ -195,7 +196,7 @@ impl TriangleBvh {
             }
             for &ti in &self.indices[node.start as usize..(node.start + node.count) as usize] {
                 let t = &self.tri_points[ti as usize];
-                if geom::triangle_aabb(t[0], t[1], t[2]).overlaps(q) {
+                if geom::triangle_box_overlap(t, q) {
                     return true;
                 }
             }
