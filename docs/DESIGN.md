@@ -104,6 +104,21 @@ That is the plan below.
 - Licence: MIT/Apache. That rules out linking TetGen (AGPL). External tools
   are fine as a temporary pipeline step only.
 
+## Quality goals (user, 2026-11-19)
+
+Solver stability first: keep non-orthogonality (angle between face normal
+and the line joining the two cell centres) and skewness (how far that line
+misses the face centre) small everywhere, and judge every stage by them,
+not only by validity. Where the freedom is:
+
+- 2:1 hex steps: faces stay axis-aligned as in snappyHexMesh; about 25 deg
+  non-orthogonality is the geometric floor there.
+- Transition polyhedra and the interfaces to layers and core: the dual
+  points (tet and face centroids) are free and get moved by an
+  optimisation pass (M9) that minimises the worst non-orthogonality and
+  skewness while keeping every cell valid.
+- Layer columns: normals and smoothing decide it (M4, M8).
+
 ## Settings
 
 As few inputs as possible, sane defaults, everything derivable derived
