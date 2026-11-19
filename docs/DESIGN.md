@@ -65,6 +65,12 @@ later (flat vectors, Morton keys, no pointers between cells).
 - Collision handling details: Garimella & Shephard 2000 plus engrid's
   front logic is the intended reading before that milestone.
 
+## Progress
+
+- STL reader done (ascii + binary, gzip), tested against the tutorial
+  geometries in tests/reference/geometries/.
+- Next: AABB tree over the triangles, then the inside/outside oracle.
+
 ## Milestones
 
 - M1  STL reader, AABB tree, inside/outside oracle
