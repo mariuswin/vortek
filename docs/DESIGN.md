@@ -234,9 +234,22 @@ Closed surfaces only for now; symmetry planes and open geometry after M6.
   keep their stacks apart. Rare pinched sector pairs in the dual are
   merged (cone: 1). Layer *count* reduction is left for when compression
   makes cells too flat.
-- Next: M9 quality pass: move the free dual points (transition region) to
-  cut the worst non-orthogonality and skewness, which also targets the
-  remaining bad faces (sphere 26, blob 22, car 8, cone 82).
+- M9 quality pass (`optimize`): moves only the dual's interior transition
+  points. Scores are checkMesh's (OpenFOAM face/cell centres,
+  non-orthogonality, skewness, face pyramids). Phase 1 minimises an energy
+  sum m^2 + (m-35)^4 (worst faces dominate, bulk stays put); phase 2 is
+  minimax on what is left; faces whose pyramid test still fails merge their
+  two transition cells, then it runs again. Faces may not shrink below 5%
+  of their area. Tried and dropped: pure minimax (bulk drifts up, mean
+  non-ortho 11.7 -> 14.7) and minimax with a sum-of-squares tie-break
+  (a pyramid penalty in the sum lets everything else get worse).
+  checkMesh "Mesh OK" for the assembled sphere (max non-ortho 50.0, skew
+  2.37), blob (50.0, 2.30) and simpleCar (60.5, 2.57); cone: 63.5 and 5
+  faces with skewness > 4 near the apex. 2-13 s per geometry.
+  Threshold 40 instead of 50: sphere 45.0 / mean 10.8, but 13x slower;
+  incremental candidate tracking would make that affordable.
+- Next: speed up the quality pass; then our own tet mesher (licence) and
+  ONERA M6.
 
 ## Milestones
 
@@ -253,7 +266,7 @@ Closed surfaces only for now; symmetry planes and open geometry after M6.
       sphere
 - M7  feature edges/corners in the dual (done), curvature-adaptive remesh
 - M8  collision handling and local layer termination (v1: compression, done)
-- M9  own tet mesher, smoothing, quality optimisation, ONERA M6 wing
+- M9  own tet mesher, smoothing, quality optimisation (v1 done), ONERA M6 wing
 - M10 parallel pass
 
 ## Reference cases

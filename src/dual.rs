@@ -166,6 +166,9 @@ pub const FACE_KINDS: [&str; 6] = ["core", "layer", "boundary-quad", "sector-sep
 pub struct DualReport {
     /// Per face of the result: how it was made (see `FACE_KINDS`).
     pub face_kind: Vec<u8>,
+    /// Per point of the result: inside the transition region, free to move
+    /// for the quality pass without changing any boundary or interface.
+    pub free_points: Vec<bool>,
     /// For every transition cell (index minus core and layer cells): its
     /// node, how many sectors that node has, and the node's kind
     /// ('c' core, 'l' layer top, 's' Steiner).
@@ -1049,6 +1052,18 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill) -> (PolyMesh, 
         }
     }
 
+    // Points the quality pass may move: everything the dual created strictly
+    // inside the transition region.
+    let mut free = vec![false; pts.pos.len()];
+    for (k, &i) in &pts.id {
+        free[i as usize] = match *k {
+            Key::TetCentroid(_) => true,
+            Key::FaceCentroid(f) => !is_bface(f),
+            Key::EdgeMid(e) => !edge_on_boundary[e as usize],
+            _ => false,
+        };
+    }
+    rep.free_points = free;
     let (mesh, kinds) = b.finish_tagged(pts.pos, n_cells);
     rep.face_kind = kinds;
     (mesh, rep)

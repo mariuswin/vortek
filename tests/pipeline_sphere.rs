@@ -47,7 +47,10 @@ fn coarse_sphere_end_to_end() {
     let boundary = tetfill::gap_boundary(&core, &lay, &lmesh);
     let fill = tetfill::run_tetgen(&boundary, &work, 1.3).unwrap();
 
-    let (mesh, rep) = dual::assemble(&core, &lay, &fill);
+    let (mut mesh, rep) = dual::assemble(&core, &lay, &fill);
+    let first_trans = rep.core_cells + rep.layer_cells;
+    let mergeable: Vec<bool> = (0..mesh.n_cells).map(|c| c >= first_trans).collect();
+    hexcoremesher::optimize::optimize(&mut mesh, &rep.free_points, &mergeable, 10);
     let r = check::check(&mesh);
     assert!(r.is_ok(), "{r}");
     assert_eq!(rep.fan_fallbacks, 0);
@@ -66,8 +69,9 @@ fn coarse_sphere_end_to_end() {
     let dom = domain.size().powi(3);
     assert!(((r.total_volume + enclosed) - dom).abs() < 1e-9 * dom, "{} + {enclosed} vs {dom}", r.total_volume);
 
-    // Quality: the few remaining bad faces are slivers between sector
-    // cells; keep them few.
+    // Quality after the optimisation pass: what checkMesh insists on.
     let q = check::quality(&mesh, &check::geometry(&mesh));
-    assert!(q.bad_pyramid_faces.len() * 1000 < mesh.faces.len(), "{} bad pyramids", q.bad_pyramid_faces.len());
+    assert!(q.bad_pyramid_faces.is_empty(), "{} bad pyramids", q.bad_pyramid_faces.len());
+    assert!(q.max_non_ortho_deg < 70.0, "non-orthogonality {}", q.max_non_ortho_deg);
+    assert!(q.max_skewness < 4.0, "skewness {}", q.max_skewness);
 }

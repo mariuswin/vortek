@@ -98,9 +98,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // One mesh.
     let t = Instant::now();
-    let (mesh, drep) = hexcoremesher::dual::assemble(&core, &lay, &fill);
+    let (mut mesh, drep) = hexcoremesher::dual::assemble(&core, &lay, &fill);
+    println!("\n-- dual + assembly {:.2?}: {drep:?}", t.elapsed());
+    let t = Instant::now();
+    let first_trans = drep.core_cells + drep.layer_cells;
+    let mergeable: Vec<bool> = (0..mesh.n_cells).map(|c| c >= first_trans).collect();
+    let orep = hexcoremesher::optimize::optimize(&mut mesh, &drep.free_points, &mergeable, 10);
     let mcheck = check::check(&mesh);
-    println!("\n-- dual + assembly {:.2?}: {drep:?}\n{mcheck}", t.elapsed());
+    println!("-- quality pass {:.2?}: {orep:?}\n{mcheck}", t.elapsed());
     foam::write_case(&out.join("mesh"), &mesh)?;
     {
         // How well the wall patch keeps the wall: enclosed volume and the

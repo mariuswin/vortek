@@ -265,24 +265,53 @@ pub struct Geometry {
     pub cell_volumes: Vec<f64>,
 }
 
+/// Face centre and area vector, OpenFOAM style.
+pub fn face_centre_area(points: &[[f64; 3]], face: &[u32]) -> ([f64; 3], [f64; 3]) {
+    let n = face.len();
+    let mut est = [0.0; 3];
+    for &i in face {
+        est = add(est, points[i as usize]);
+    }
+    est = scale(est, 1.0 / n as f64);
+    let (mut sum_n, mut sum_a, mut sum_ac) = ([0.0; 3], 0.0, [0.0; 3]);
+    for k in 0..n {
+        let (a, b) = (points[face[k] as usize], points[face[(k + 1) % n] as usize]);
+        let nn = cross(sub(b, a), sub(est, a));
+        let m = norm(nn);
+        sum_n = add(sum_n, nn);
+        sum_a += m;
+        sum_ac = add(sum_ac, scale(add(add(a, b), est), m));
+    }
+    let c = if sum_a > 0.0 { scale(sum_ac, 1.0 / (3.0 * sum_a)) } else { est };
+    (c, scale(sum_n, 0.5))
+}
+
+/// Cell centre and volume from its faces as (centre, area, +1 if the area
+/// points out of the cell else -1), OpenFOAM style.
+pub fn cell_centre_volume(faces: &[([f64; 3], [f64; 3], f64)]) -> ([f64; 3], f64) {
+    let mut est = [0.0; 3];
+    for f in faces {
+        est = add(est, f.0);
+    }
+    est = scale(est, 1.0 / faces.len().max(1) as f64);
+    let (mut cc, mut vol) = ([0.0; 3], 0.0);
+    for &(fc, fa, sign) in faces {
+        let v3 = sign * dot(fa, sub(fc, est));
+        cc = add(cc, scale(add(scale(fc, 0.75), scale(est, 0.25)), v3));
+        vol += v3;
+    }
+    let c = if vol.abs() > 0.0 { scale(cc, 1.0 / vol) } else { est };
+    (c, vol / 3.0)
+}
+
 pub fn geometry(mesh: &PolyMesh) -> Geometry {
     let nf = mesh.faces.len();
     let mut fc = Vec::with_capacity(nf);
     let mut fa = Vec::with_capacity(nf);
     for face in &mesh.faces {
-        let p: Vec<[f64; 3]> = face.iter().map(|&i| mesh.points[i as usize]).collect();
-        let est = scale(p.iter().fold([0.0; 3], |a, b| add(a, *b)), 1.0 / p.len() as f64);
-        let (mut sum_n, mut sum_a, mut sum_ac) = ([0.0; 3], 0.0, [0.0; 3]);
-        for k in 0..p.len() {
-            let (a, b) = (p[k], p[(k + 1) % p.len()]);
-            let n = cross(sub(b, a), sub(est, a));
-            let m = norm(n);
-            sum_n = add(sum_n, n);
-            sum_a += m;
-            sum_ac = add(sum_ac, scale(add(add(a, b), est), m));
-        }
-        fc.push(if sum_a > 0.0 { scale(sum_ac, 1.0 / (3.0 * sum_a)) } else { est });
-        fa.push(scale(sum_n, 0.5));
+        let (c, a) = face_centre_area(&mesh.points, face);
+        fc.push(c);
+        fa.push(a);
     }
     let nc = mesh.n_cells;
     let mut est = vec![[0.0; 3]; nc];
