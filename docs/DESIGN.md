@@ -101,6 +101,22 @@ That is the plan below.
 - Licence: MIT/Apache. That rules out linking TetGen (AGPL). External tools
   are fine as a temporary pipeline step only.
 
+## Settings
+
+As few inputs as possible, sane defaults, everything derivable derived
+(`src/settings.rs`). User-facing: first layer height (no default), layer
+count (5), growth (1.2), max cell size (domain/16). Hidden in `Advanced`:
+transition ratio (top layer / first core cell, 0.5), buffer layers (cells
+per size before the core coarsens, 2, like Fluent hexcore), peel layers
+(extra wall cells between stack and core, 1), balance kind (full).
+
+Size chain: first height, count, growth -> top layer and stack height;
+top layer / transition ratio -> wall cell, rounded to the nearest octree
+level; stack + peel * wall cell -> keep-out. Derived values are printed,
+not asked for.
+
+Closed surfaces only for now; symmetry planes and open geometry after M6.
+
 ## Open / next questions
 
 - Tet mesher: our own constrained Delaunay + boundary recovery long term;
@@ -128,8 +144,10 @@ That is the plan below.
 - `debug`: VTK output and PNG slices; `examples/core_carve.rs` runs the
   chain on a reference geometry. Sphere, blob, simpleCar carve cleanly;
   cyclone and wigley leak as expected (open surfaces).
-- Next: M2.5 topology validator; drop or coarsen solid leaves (about 20% of
-  the sphere's leaves are refined solid interior).
+- Settings/sizing chain with buffer and peel layers.
+- Next: core hexes to a polyMesh-style face list + M2.5 validator; drop
+  solid leaves (31% of the sphere's leaves are refined solid interior,
+  because refinement uses unsigned distance).
 
 ## Milestones
 

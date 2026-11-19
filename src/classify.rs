@@ -16,7 +16,7 @@
 //!    moved to `Gap`. That is the room for the layers and the transition.
 
 use crate::bvh::TriangleBvh;
-use crate::octree::{Cell, Octree, WORLD_SIZE};
+use crate::octree::{Octree, WORLD_SIZE};
 use crate::orthotree::{FaceNeighbour, Orthotree};
 use crate::Aabb;
 
@@ -73,23 +73,26 @@ fn box_distance_lower_bound(bvh: &TriangleBvh, bbox: &Aabb) -> f64 {
     }
 }
 
-/// Refine every leaf whose distance to the surface is below
-/// `band + cells * own_size`, down to `max_level`. Each level gets a band
-/// `cells` of its own cells thick, so sizes grow away from the wall roughly
-/// geometrically. Then balance.
-pub fn refine_near_surface(
-    root: &Aabb,
-    bvh: &TriangleBvh,
-    max_level: u32,
-    band: f64,
-    cells: f64,
-    balance: crate::orthotree::BalanceKind,
-) -> Octree {
-    let mut tree = crate::octree::build(root, max_level, |t, c| {
+/// Build the octree for `sizing`: everything down to the coarse level,
+/// then towards the surface down to the wall level, then balance.
+///
+/// Buffer layers: beyond the keep-out distance we want `b` cells of the
+/// wall size, then `b` cells of twice that, and so on. Level `l` therefore
+/// has to reach out to `keep_out + b * (h_W + 2 h_W + ... + h_l)`, which is
+/// `keep_out + b * (2 h_l - h_W)`. A cell of size `s = 2 h_l` is split when
+/// it comes closer than `keep_out + b * (s - h_W)`. The distance used is a
+/// lower bound, so bands come out a little wider, never narrower.
+pub fn refine_near_surface(root: &Aabb, bvh: &TriangleBvh, sizing: &crate::settings::Sizing) -> Octree {
+    let b = sizing.buffer_layers as f64;
+    let mut tree = crate::octree::build(root, sizing.wall_level, |t, c| {
+        if c.level() < sizing.coarse_level {
+            return true;
+        }
+        let s = t.cell_size(c);
         let bb = t.cell_bbox(c);
-        box_distance_lower_bound(bvh, &bb) < band + cells * t.cell_size(c)
+        box_distance_lower_bound(bvh, &bb) < sizing.keep_out + b * (s - sizing.wall_cell)
     });
-    crate::orthotree::balance(&mut tree, balance);
+    crate::orthotree::balance(&mut tree, sizing.balance);
     tree
 }
 
@@ -176,22 +179,17 @@ pub fn flood_fill(
     Ok(class)
 }
 
-/// Move fluid leaves closer than `keep_out(cell)` to the surface into the
-/// gap. Uses the conservative box distance, so it may carve slightly more
-/// than asked, never less. Returns how many leaves were carved.
-pub fn carve_gap(
-    tree: &Octree,
-    bvh: &TriangleBvh,
-    class: &mut [CellClass],
-    keep_out: impl Fn(&Octree, &Cell) -> f64,
-) -> usize {
+/// Move fluid leaves closer than `keep_out` to the surface into the gap.
+/// Uses the conservative box distance, so it may carve slightly more than
+/// asked, never less. Returns how many leaves were carved.
+pub fn carve_gap(tree: &Octree, bvh: &TriangleBvh, class: &mut [CellClass], keep_out: f64) -> usize {
     let mut n = 0;
     for (i, c) in tree.cells().iter().enumerate() {
         if class[i] != CellClass::Core {
             continue;
         }
         let bb = tree.cell_bbox(c);
-        if box_distance_lower_bound(bvh, &bb) < keep_out(tree, c) {
+        if box_distance_lower_bound(bvh, &bb) < keep_out {
             class[i] = CellClass::Gap;
             n += 1;
         }
@@ -203,6 +201,7 @@ pub fn carve_gap(
 mod tests {
     use super::*;
     use crate::orthotree::BalanceKind;
+    use crate::settings::Sizing;
     use crate::stl::TriSurface;
 
     /// Closed axis-aligned box surface, outward winding.
@@ -233,7 +232,19 @@ mod tests {
     fn setup(surface: &TriSurface) -> (Octree, TriangleBvh, Orthotree, Vec<bool>) {
         let bvh = TriangleBvh::build(surface);
         let root = Aabb::new([-2.0; 3], [2.0; 3]);
-        let tree = refine_near_surface(&root, &bvh, 5, 0.0, 1.0, BalanceKind::Full);
+        // Level-5 wall cells (4/32 = 0.125), nothing carved by default.
+        let sizing = Sizing {
+            top_layer_height: 0.0,
+            stack_height: 0.0,
+            wall_level: 5,
+            wall_cell: 0.125,
+            coarse_level: 2,
+            coarse_cell: 1.0,
+            keep_out: 0.0,
+            buffer_layers: 1,
+            balance: BalanceKind::Full,
+        };
+        let tree = refine_near_surface(&root, &bvh, &sizing);
         let ortho = Orthotree::build(&tree);
         let cut = mark_cut(&tree, &bvh);
         (tree, bvh, ortho, cut)
@@ -300,7 +311,7 @@ mod tests {
         let (tree, bvh, ortho, cut) = setup(&s);
         let mut class = flood_fill(&tree, &ortho, &cut, [1.9, 1.9, 1.9], &[]).unwrap();
         let keep = 0.1;
-        let n = carve_gap(&tree, &bvh, &mut class, |t, c| keep + t.cell_size(c));
+        let n = carve_gap(&tree, &bvh, &mut class, keep);
         assert!(n > 0);
         for (c, k) in tree.cells().iter().zip(class.iter()) {
             if *k == CellClass::Core {
