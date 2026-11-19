@@ -1,6 +1,6 @@
 //! Mesh one closed surface, start to finish.
 //!
-//!     cargo run --release --example mesh -- <geometry> [first_layer_height] [--inside x,y,z] [--no-optimise]
+//!     cargo run --release --example mesh -- <geometry> [first_layer_height] [--inside x,y,z] [--peel n] [--no-optimise]
 //!
 //! `<geometry>` is either a path to an STL file (ascii or binary, plain or
 //! gzipped) or the name of one of the reference geometries in
@@ -38,9 +38,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args: Vec<String> = Vec::new();
     let mut inside: Option<[f64; 3]> = None;
     let mut skip_optimise = false;
+    let mut peel: Option<u32> = None;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
-        if a == "--no-optimise" {
+        if a == "--peel" {
+            peel = Some(it.next().unwrap_or_default().parse()?);
+        } else if a == "--no-optimise" {
             skip_optimise = true;
         } else if a == "--inside" {
             let v: Vec<f64> = it.next().unwrap_or_default().split(',').map(|x| x.trim().parse()).collect::<Result<_, _>>()?;
@@ -51,7 +54,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let Some(geometry) = args.first() else {
-        eprintln!("usage: mesh <stl file or reference name> [first_layer_height] [--inside x,y,z] [--no-optimise]");
+        eprintln!("usage: mesh <stl file or reference name> [first_layer_height] [--inside x,y,z] [--peel n] [--no-optimise]");
         std::process::exit(2);
     };
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -68,7 +71,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // around the surface, everything outside it is solid anyway.
     let domain = Aabb::from_center_size(centre, [if inside.is_some() { 1.02 } else { 4.0 } * size; 3]);
     let first: f64 = args.get(1).map(|s| s.parse()).transpose()?.unwrap_or(size / 250.0);
-    let settings = MeshSettings::new(first);
+    let mut settings = MeshSettings::new(first);
+    if let Some(p) = peel {
+        settings.advanced.peel_layers = p;
+    }
     let sizing = Sizing::derive(&settings, domain.size())?;
     println!("{name}: {} triangles, first layer {first:.3e}\n{sizing}\n", input.num_tris());
 
@@ -169,6 +175,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             *by.entry(dual::FACE_KINDS[drep.face_kind[f] as usize]).or_insert(0) += 1;
         }
         println!("failed face tets by how the face was made: {by:?}");
+        let mut nodes: std::collections::BTreeMap<String, usize> = Default::default();
+        let label = |c: u32| -> String {
+            let c = c as usize;
+            if c < drep.core_cells {
+                "hex".into()
+            } else if c < first_transition {
+                "layer".into()
+            } else {
+                let (_, sectors, k) = drep.trans_info[c - first_transition];
+                format!("{}{}", k, if sectors > 1 { "*" } else { "" })
+            }
+        };
+        for &f in &q.bad_face_tets {
+            if f < mesh.neighbour.len() {
+                let mut pair = [label(mesh.owner[f]), label(mesh.neighbour[f])];
+                pair.sort();
+                *nodes.entry(pair.join("-")).or_insert(0) += 1;
+            }
+        }
+        println!("  by node kind of the two cells (c core, l layer top, s interior, * split): {nodes:?}");
     }
     if !q.bad_pyramid_faces.is_empty() || q.max_non_ortho_deg > 70.0 {
         // Where the trouble is: which kinds of cell meet at the bad faces,
