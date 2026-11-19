@@ -17,7 +17,7 @@ use hexcoremesher::classify::{self, CellClass};
 use hexcoremesher::inside::{InsideOracle, Side};
 use hexcoremesher::orthotree::Orthotree;
 use hexcoremesher::settings::{MeshSettings, Sizing};
-use hexcoremesher::{debug, stl, Aabb};
+use hexcoremesher::{check, debug, foam, polymesh, stl, Aabb};
 use std::time::Instant;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -64,6 +64,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let out = root_dir.join("target/debug-out");
     std::fs::create_dir_all(&out)?;
+
+    let t = Instant::now();
+    let mesh = polymesh::core_mesh(&tree, &ortho, &class);
+    let report = check::check(&mesh);
+    println!("core mesh in {:.2?}\n{report}", t.elapsed());
+    let case = out.join(format!("{name}_core"));
+    foam::write_case(&case, &mesh)?;
+    println!("wrote {}", case.display());
     let vtk = out.join(format!("{name}_octree.vtk"));
     debug::write_vtk(&vtk, &tree, &class, |k| k != CellClass::Solid)?;
     println!("wrote {}", vtk.display());

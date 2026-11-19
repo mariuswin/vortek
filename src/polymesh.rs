@@ -1,0 +1,339 @@
+//! The mesh in OpenFOAM's polyMesh layout, and building it from the hex core.
+//!
+//! Layout (same as OpenFOAM): faces are point lists ordered so the right-hand
+//! normal points out of the owner. Internal faces come first, sorted by
+//! owner then neighbour, with owner < neighbour. Boundary faces follow,
+//! grouped by patch.
+//!
+//! Building the core: every face is emitted at the size of the smaller of
+//! the two cells it separates, so a coarse cell next to finer ones simply
+//! has more faces. Hanging nodes: any mesh point lying on a face's edge is
+//! inserted into that face, so every cell edge is split the same way in all
+//! faces that use it. That is what turns a 2:1 hex core into valid
+//! polyhedra without any special cases.
+
+use crate::classify::CellClass;
+use crate::octree::{Cell, Octree};
+use crate::orthotree::{opposite, FaceNeighbour, Orthotree, FACE_DIRS};
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PatchKind {
+    Patch,
+    Wall,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Patch {
+    pub name: String,
+    pub kind: PatchKind,
+    pub start: usize,
+    pub size: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PolyMesh {
+    pub points: Vec<[f64; 3]>,
+    pub faces: Vec<Vec<u32>>,
+    pub owner: Vec<u32>,
+    /// One entry per internal face.
+    pub neighbour: Vec<u32>,
+    pub patches: Vec<Patch>,
+    pub n_cells: usize,
+}
+
+impl PolyMesh {
+    pub fn n_internal_faces(&self) -> usize {
+        self.neighbour.len()
+    }
+}
+
+/// Patch indices used by `core_mesh`.
+pub const PATCH_DOMAIN: usize = 0;
+pub const PATCH_GAP: usize = 1;
+
+/// Corners of the face of `cell` in direction `dir`, ordered so the normal
+/// points along `dir` (out of the cell).
+fn face_quad(cell: &Cell, dir: usize) -> [[u32; 3]; 4] {
+    let axis = dir / 2;
+    let positive = FACE_DIRS[dir][axis] > 0;
+    let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+    let (lo, hi) = cell.int_bbox();
+    let plane = if positive { hi[axis] } else { lo[axis] };
+    let p = |uu: u64, vv: u64| {
+        let mut q = [0u32; 3];
+        q[axis] = plane as u32;
+        q[u] = uu as u32;
+        q[v] = vv as u32;
+        q
+    };
+    // e_u x e_v = e_axis for cyclic (axis, u, v).
+    let quad = [p(lo[u], lo[v]), p(hi[u], lo[v]), p(hi[u], hi[v]), p(lo[u], hi[v])];
+    if positive {
+        quad
+    } else {
+        [quad[0], quad[3], quad[2], quad[1]]
+    }
+}
+
+struct RawFace {
+    quad: [[u32; 3]; 4],
+    from: u32,
+    to: Option<u32>,
+    patch: usize,
+}
+
+/// Points sorted along every axis-parallel line they sit on, for finding
+/// hanging nodes on an edge with a binary search.
+struct Lines {
+    lines: HashMap<(u8, u32, u32), Vec<u32>>,
+}
+
+impl Lines {
+    fn new(points: &[[u32; 3]]) -> Self {
+        let mut lines: HashMap<(u8, u32, u32), Vec<u32>> = HashMap::new();
+        for p in points {
+            for a in 0..3 {
+                let (u, v) = ((a + 1) % 3, (a + 2) % 3);
+                lines.entry((a as u8, p[u], p[v])).or_default().push(p[a]);
+            }
+        }
+        for l in lines.values_mut() {
+            l.sort_unstable();
+            l.dedup();
+        }
+        Lines { lines }
+    }
+
+    /// Points strictly between `a` and `b` (axis-parallel), in order from a.
+    fn between(&self, a: [u32; 3], b: [u32; 3], out: &mut Vec<[u32; 3]>) {
+        let axis = (0..3).find(|&i| a[i] != b[i]).expect("degenerate edge");
+        let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+        let Some(line) = self.lines.get(&(axis as u8, a[u], a[v])) else {
+            return;
+        };
+        let (lo, hi) = (a[axis].min(b[axis]), a[axis].max(b[axis]));
+        let start = line.partition_point(|&x| x <= lo);
+        let end = line.partition_point(|&x| x < hi);
+        let mk = |x: u32| {
+            let mut p = a;
+            p[axis] = x;
+            p
+        };
+        if a[axis] < b[axis] {
+            for &x in &line[start..end] {
+                out.push(mk(x));
+            }
+        } else {
+            for &x in line[start..end].iter().rev() {
+                out.push(mk(x));
+            }
+        }
+    }
+}
+
+/// The hex core as a polyMesh. Patches: `domain` (outer faces of the root
+/// cube) and `gap` (faces towards gap, cut or solid leaves; this is where
+/// the transition fill will attach).
+pub fn core_mesh(tree: &Octree, ortho: &Orthotree, class: &[CellClass]) -> PolyMesh {
+    let cells = tree.cells();
+    let mut cell_id = vec![u32::MAX; cells.len()];
+    let mut n_cells = 0u32;
+    for (i, c) in class.iter().enumerate() {
+        if *c == CellClass::Core {
+            cell_id[i] = n_cells;
+            n_cells += 1;
+        }
+    }
+    let is_core = |i: usize| cell_id[i] != u32::MAX;
+
+    // Pass 1: faces as integer quads.
+    let mut raw = Vec::new();
+    for i in 0..cells.len() {
+        if !is_core(i) {
+            continue;
+        }
+        let me = cell_id[i];
+        for d in 0..6 {
+            let own = || face_quad(&cells[i], d);
+            let boundary = |patch| RawFace { quad: own(), from: me, to: None, patch };
+            match &ortho.faces[i][d] {
+                FaceNeighbour::Boundary => raw.push(boundary(PATCH_DOMAIN)),
+                FaceNeighbour::Same(j) | FaceNeighbour::Coarser(j) => {
+                    let j = *j;
+                    let same = matches!(ortho.faces[i][d], FaceNeighbour::Same(_));
+                    if !is_core(j) {
+                        raw.push(boundary(PATCH_GAP));
+                    } else if !same || i < j {
+                        // Same-size pairs once; small-big pairs from the small side.
+                        raw.push(RawFace { quad: own(), from: me, to: Some(cell_id[j]), patch: usize::MAX });
+                    }
+                }
+                FaceNeighbour::Finer(list) => {
+                    // Core pieces are emitted by the small cells; the rest
+                    // become gap faces of this cell.
+                    for &k in list {
+                        if !is_core(k) {
+                            let q = face_quad(&cells[k], opposite(d));
+                            raw.push(RawFace {
+                                quad: [q[0], q[3], q[2], q[1]],
+                                from: me,
+                                to: None,
+                                patch: PATCH_GAP,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Points: every quad corner.
+    let mut point_id: HashMap<[u32; 3], u32> = HashMap::new();
+    let mut int_points: Vec<[u32; 3]> = Vec::new();
+    for f in &raw {
+        for p in f.quad {
+            point_id.entry(p).or_insert_with(|| {
+                int_points.push(p);
+                (int_points.len() - 1) as u32
+            });
+        }
+    }
+    let lines = Lines::new(&int_points);
+
+    // Pass 2: polygons with hanging nodes, oriented out of the owner.
+    struct Face {
+        pts: Vec<u32>,
+        owner: u32,
+        neighbour: Option<u32>,
+        patch: usize,
+    }
+    let mut faces: Vec<Face> = Vec::with_capacity(raw.len());
+    let mut buf = Vec::new();
+    for f in raw {
+        let mut pts = Vec::with_capacity(8);
+        for k in 0..4 {
+            let a = f.quad[k];
+            let b = f.quad[(k + 1) % 4];
+            pts.push(point_id[&a]);
+            buf.clear();
+            lines.between(a, b, &mut buf);
+            pts.extend(buf.iter().map(|p| point_id[p]));
+        }
+        let (owner, neighbour) = match f.to {
+            Some(t) if t < f.from => {
+                pts.reverse();
+                (t, Some(f.from))
+            }
+            other => (f.from, other),
+        };
+        faces.push(Face { pts, owner, neighbour, patch: f.patch });
+    }
+    faces.sort_by_key(|f| match f.neighbour {
+        Some(n) => (0usize, f.owner, n),
+        None => (1 + f.patch, f.owner, 0),
+    });
+
+    let n_internal = faces.iter().filter(|f| f.neighbour.is_some()).count();
+    let mut patches = vec![
+        Patch { name: "domain".into(), kind: PatchKind::Patch, start: 0, size: 0 },
+        Patch { name: "gap".into(), kind: PatchKind::Wall, start: 0, size: 0 },
+    ];
+    for f in &faces[n_internal..] {
+        patches[f.patch].size += 1;
+    }
+    patches[0].start = n_internal;
+    patches[1].start = n_internal + patches[0].size;
+
+    let scale = tree.root_size / crate::octree::WORLD_SIZE as f64;
+    let points = int_points
+        .iter()
+        .map(|p| {
+            [
+                tree.origin[0] + p[0] as f64 * scale,
+                tree.origin[1] + p[1] as f64 * scale,
+                tree.origin[2] + p[2] as f64 * scale,
+            ]
+        })
+        .collect();
+
+    PolyMesh {
+        points,
+        owner: faces.iter().map(|f| f.owner).collect(),
+        neighbour: faces[..n_internal].iter().map(|f| f.neighbour.unwrap()).collect(),
+        faces: faces.into_iter().map(|f| f.pts).collect(),
+        patches,
+        n_cells: n_cells as usize,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::check::check;
+    use crate::orthotree::{balance, BalanceKind};
+    use crate::Aabb;
+
+    fn all_core(tree: &Octree) -> Vec<CellClass> {
+        vec![CellClass::Core; tree.num_cells()]
+    }
+
+    fn mesh_of(tree: &Octree, class: &[CellClass]) -> PolyMesh {
+        core_mesh(tree, &Orthotree::build(tree), class)
+    }
+
+    #[test]
+    fn uniform_block() {
+        let tree = crate::octree::build(&Aabb::new([0.0; 3], [1.0; 3]), 2, |_, _| true);
+        let mesh = mesh_of(&tree, &all_core(&tree));
+        let r = check(&mesh);
+        assert!(r.is_ok(), "{r}");
+        // 4x4x4 hexes: 3*4*4*3 internal faces, 6*16 boundary faces, 5^3 points.
+        assert_eq!(mesh.n_cells, 64);
+        assert_eq!(mesh.n_internal_faces(), 144);
+        assert_eq!(mesh.faces.len() - 144, 96);
+        assert_eq!(mesh.points.len(), 125);
+        assert!((r.total_volume - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn hanging_nodes_make_valid_polyhedra() {
+        let w = crate::octree::WORLD_SIZE as u32;
+        let p = [w / 2 - 1, w / 3, w / 3];
+        let mut tree = crate::octree::build(&Aabb::new([0.0; 3], [1.0; 3]), 5, |_, c| c.key.contains_point(p));
+        for kind in [BalanceKind::Face, BalanceKind::Full] {
+            balance(&mut tree, kind);
+            let mesh = mesh_of(&tree, &all_core(&tree));
+            let r = check(&mesh);
+            assert!(r.is_ok(), "{kind:?}: {r}");
+            assert!((r.total_volume - 1.0).abs() < 1e-12);
+            // Coarse cells next to fine ones carry hanging nodes.
+            assert!(r.face_sizes.keys().any(|&n| n > 4), "{:?}", r.face_sizes);
+        }
+    }
+
+    #[test]
+    fn core_with_a_hole_has_gap_patch() {
+        // Knock out the leaves around the centre; their faces become `gap`.
+        let tree = crate::octree::build(&Aabb::new([0.0; 3], [1.0; 3]), 3, |_, c| c.level() < 2 || c.origin == [0; 3]);
+        let class: Vec<CellClass> = tree
+            .cells()
+            .iter()
+            .map(|c| {
+                let ctr = tree.cell_center(c);
+                if (0..3).all(|i| (ctr[i] - 0.5).abs() < 0.3) {
+                    CellClass::Gap
+                } else {
+                    CellClass::Core
+                }
+            })
+            .collect();
+        let mesh = mesh_of(&tree, &class);
+        let r = check(&mesh);
+        assert!(r.is_ok(), "{r}");
+        assert!(mesh.patches[PATCH_GAP].size > 0);
+        // 16 quads per side of the cube, but the refined corner cell puts
+        // four instead of one on each of its three outer faces.
+        assert_eq!(mesh.patches[PATCH_DOMAIN].size, 6 * 16 + 3 * 3);
+    }
+}

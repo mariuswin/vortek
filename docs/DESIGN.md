@@ -145,16 +145,23 @@ Closed surfaces only for now; symmetry planes and open geometry after M6.
   chain on a reference geometry. Sphere, blob, simpleCar carve cleanly;
   cyclone and wigley leak as expected (open surfaces).
 - Settings/sizing chain with buffer and peel layers.
-- Next: core hexes to a polyMesh-style face list + M2.5 validator; drop
-  solid leaves (31% of the sphere's leaves are refined solid interior,
-  because refinement uses unsigned distance).
+- Hex core to polyMesh (`polymesh::core_mesh`): faces at the smaller
+  cell's size, hanging nodes inserted on face edges, patches `domain` and
+  `gap`. ASCII polyMesh writer (`foam`).
+- M2.5 validator (`check`): layout, face validity, closed cells, edge
+  orientation, positive volume, manifold boundary. Sphere, blob, cone,
+  simpleCar cores pass it, and OpenFOAM v2606 checkMesh says "Mesh OK"
+  for the sphere core (max non-orthogonality 25 deg at 2:1 faces).
+- Next: drop solid leaves (31% of the sphere's leaves are refined solid
+  interior, because refinement uses unsigned distance); then M4 layers.
 
 ## Milestones
 
 - M1  STL reader, AABB tree, inside/outside              (done)
-- M2  octree build + 2:1 balance, core hexes of a box
+- M2  octree build + 2:1 balance, core hexes of a box     (done)
 - M2.5 topology validator and quality metrics, gated into every later stage
-- M3  flood fill + distance-based core deletion on the sphere
+      (validator done, quality metrics with the first non-hex cells)
+- M3  flood fill + distance-based core deletion on the sphere (done)
 - M4  prism layers on the sphere (no collision handling)
 - M5  gap tet fill via an external tet mesher
 - M6  dual conversion + polyMesh writer: first end-to-end poly-hexcore

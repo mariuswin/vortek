@@ -15,6 +15,9 @@ pub mod orthotree;
 pub mod classify;
 pub mod debug;
 pub mod settings;
+pub mod polymesh;
+pub mod check;
+pub mod foam;
 
 /// Axis-aligned bounding box. Used all over the place (octree leaves, triangle
 /// query acceleration), so it stays a plain `Copy` type rather than being
