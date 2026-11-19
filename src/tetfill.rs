@@ -37,6 +37,7 @@ pub enum Source {
 
 pub const MARK_LAYER: u32 = 1;
 pub const MARK_CORE: u32 = 2;
+pub const MARK_WALL: u32 = 3;
 
 pub struct GapBoundary {
     pub points: Vec<[f64; 3]>,
@@ -58,8 +59,10 @@ pub fn gap_boundary(core: &PolyMesh, layers: &Layers, layer_mesh: &PolyMesh, int
         marker: Vec::new(),
         holes: Vec::new(),
     };
-    let add_faces = |mesh: &PolyMesh, patch: usize, mark: u32, b: &mut GapBoundary| {
-        let mut id = crate::HashMap::default();
+    // Point maps per source mesh, so facets from the same mesh share points.
+    let mut core_id: crate::HashMap<u32, u32> = crate::HashMap::default();
+    let mut layer_id: crate::HashMap<u32, u32> = crate::HashMap::default();
+    let add_faces = |mesh: &PolyMesh, patch: usize, mark: u32, id: &mut crate::HashMap<u32, u32>, b: &mut GapBoundary| {
         let p = &mesh.patches[patch];
         for f in p.start..p.start + p.size {
             let facet = mesh.faces[f]
@@ -76,8 +79,31 @@ pub fn gap_boundary(core: &PolyMesh, layers: &Layers, layer_mesh: &PolyMesh, int
             b.marker.push(mark);
         }
     };
-    add_faces(core, PATCH_GAP, MARK_CORE, &mut b);
-    add_faces(layer_mesh, PATCH_TOP, MARK_LAYER, &mut b);
+    add_faces(core, PATCH_GAP, MARK_CORE, &mut core_id, &mut b);
+    add_faces(layer_mesh, PATCH_TOP, MARK_LAYER, &mut layer_id, &mut b);
+    // Walls without layers bound the gap directly. They start at the top of
+    // the columns next to them, so they use the top-level layer points (for
+    // vertices without a column those are the wall points).
+    let nv = layers.wall.points.len() as u32;
+    let top = layers.n_layers as u32 * nv;
+    for (t, tri) in layers.wall.tris.iter().enumerate() {
+        if layers.layered[t] {
+            continue;
+        }
+        let facet = tri
+            .iter()
+            .map(|&v| {
+                let p = top + v;
+                *layer_id.entry(p).or_insert_with(|| {
+                    b.points.push(layer_mesh.points[p as usize]);
+                    b.source.push(Source::Layer(p));
+                    (b.points.len() - 1) as u32
+                })
+            })
+            .collect();
+        b.facets.push(facet);
+        b.marker.push(MARK_WALL);
+    }
 
     if internal {
         // The core is enclosed by the gap: one hole per connected piece of
@@ -105,8 +131,9 @@ pub fn gap_boundary(core: &PolyMesh, layers: &Layers, layer_mesh: &PolyMesh, int
         return b;
     }
 
-    // One hole per connected piece of the wall: a wall vertex is inside the
-    // closed layer-top surface around it.
+    // One hole per connected piece of the wall, inside the body. A vertex
+    // with a column is inside the closed layer-top surface around it; a
+    // piece without layers gets a point just behind its wall instead.
     let nv = layers.wall.points.len();
     let mut parent: Vec<usize> = (0..nv).collect();
     fn find(p: &mut [usize], mut x: usize) -> usize {
@@ -122,10 +149,29 @@ pub fn gap_boundary(core: &PolyMesh, layers: &Layers, layer_mesh: &PolyMesh, int
             parent[a] = c;
         }
     }
-    let mut seen = crate::HashSet::default();
+    let mut best: crate::HashMap<usize, usize> = crate::HashMap::default();
     for v in 0..nv {
-        if seen.insert(find(&mut parent, v)) {
+        let r = find(&mut parent, v);
+        let e = best.entry(r).or_insert(v);
+        if !layers.column[*e] && layers.column[v] {
+            *e = v;
+        }
+    }
+    let mut pieces: Vec<(usize, usize)> = best.into_iter().collect();
+    pieces.sort_unstable();
+    let size = layers.wall.bbox().map_or(1.0, |bb| bb.size());
+    for (_, v) in pieces {
+        if layers.column[v] {
             b.holes.push(layers.wall.points[v]);
+        } else {
+            let mut n = [0.0; 3];
+            for (t, tri) in layers.wall.tris.iter().enumerate() {
+                if tri.contains(&(v as u32)) {
+                    n = crate::geom::add(n, layers.wall.normal(t).unwrap_or([0.0; 3]));
+                }
+            }
+            let n = crate::geom::normalize(n).unwrap_or([0.0, 0.0, 1.0]);
+            b.holes.push(crate::geom::sub(layers.wall.points[v], crate::geom::scale(n, 1e-4 * size)));
         }
     }
     b

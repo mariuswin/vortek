@@ -1,6 +1,6 @@
 //! Mesh one closed surface, start to finish.
 //!
-//!     cargo run --release --example mesh -- <geometry> [first_layer_height] [--inside x,y,z] [--peel n] [--no-optimise]
+//!     cargo run --release --example mesh -- <geometry> [first_layer_height] [--inside x,y,z] [--layers part,part] [--peel n] [--no-optimise]
 //!
 //! `<geometry>` is either a path to an STL file (ascii or binary, plain or
 //! gzipped) or the name of one of the reference geometries in
@@ -39,9 +39,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut inside: Option<[f64; 3]> = None;
     let mut skip_optimise = false;
     let mut peel: Option<u32> = None;
+    let mut layer_parts: Option<Vec<String>> = None;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
-        if a == "--peel" {
+        if a == "--layers" {
+            layer_parts = Some(it.next().unwrap_or_default().split(',').map(|x| x.trim().to_string()).collect::<Vec<_>>());
+        } else if a == "--peel" {
             peel = Some(it.next().unwrap_or_default().parse()?);
         } else if a == "--no-optimise" {
             skip_optimise = true;
@@ -54,7 +57,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let Some(geometry) = args.first() else {
-        eprintln!("usage: mesh <stl file or reference name> [first_layer_height] [--inside x,y,z] [--peel n] [--no-optimise]");
+        eprintln!("usage: mesh <stl file or reference name> [first_layer_height] [--inside x,y,z] [--layers part,part] [--peel n] [--no-optimise]");
         std::process::exit(2);
     };
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -64,7 +67,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let started = Instant::now();
 
     // Settings: one number from the user, the rest derived.
-    let (input, _) = stl::read_stl_file(&path)?;
+    let (input, loaded) = stl::read_stl_file(&path)?;
     let bb = input.bbox().ok_or("the STL file has no triangles")?;
     let (size, centre) = (bb.size(), bb.center());
     // External flow: a cube four times the body. Internal flow: a cube just
@@ -80,7 +83,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 1. Wall: heal and remesh to the wall cell size.
     let t = Instant::now();
-    let (mut wall, rs) = remesh::remesh(&input, &remesh::RemeshSettings::new(sizing.surface_size));
+    let (mut wall, parts, rs) = remesh::remesh_parts(&input, &loaded.parts, &remesh::RemeshSettings::new(sizing.surface_size));
     // The remesher points the normals out of the enclosed volume. Layers
     // grow along them, so for internal flow they have to point inwards.
     if inside.is_some() {
@@ -90,20 +93,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     step("wall", t, format!("{} triangles, {:.0}% of edges within 20% of target", rs.n_tris, 100.0 * rs.frac_in_band));
 
-    // 2. Prism layers.
+    // 2. Prism layers, on the chosen parts (all of them by default).
     let t = Instant::now();
-    let (lay, lrep) = layers::grow(&wall, &layers::LayerSpec::from_settings(&settings));
+    let layered_parts: Vec<bool> = match &layer_parts {
+        None => vec![true; loaded.part_names.len()],
+        Some(names) => {
+            for n in names {
+                if !loaded.part_names.contains(n) {
+                    return Err(format!("--layers: no part called {n}; the parts are {:?}", loaded.part_names).into());
+                }
+            }
+            loaded.part_names.iter().map(|n| names.contains(n)).collect()
+        }
+    };
+    let layered: Vec<bool> = parts.iter().map(|&p| layered_parts[p as usize]).collect();
+    let (lay, lrep) = layers::grow_on(&wall, &layers::LayerSpec::from_settings(&settings), &layered);
     let layer_mesh = layers::layer_mesh(&lay);
     step(
         "layers",
         t,
         format!(
-            "{} prisms, {} invalid, {} vertices compressed, {} near concave edges",
-            lrep.n_prisms, lrep.n_bad_prisms, lrep.n_compressed, lrep.n_concave_zone
+            "{} prisms, {} invalid, {} vertices compressed, {} sliding along unlayered parts",
+            lrep.n_prisms, lrep.n_bad_prisms, lrep.n_compressed, lrep.n_sliding
         ),
     );
 
-    if lrep.n_bad_prisms > 0 {
+    if lrep.n_bad_prisms > 0 || lrep.shrink_folds > 0 {
         println!("{lrep}");
     }
 
@@ -125,7 +140,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     };
     let mut class = classify::flood_fill(&tree, &Orthotree::build(&tree), &cut, material_point, &must_be_solid)?;
-    classify::carve_gap_multi(&tree, &[(&wall_bvh, sizing.keep_out), (&top_bvh, sizing.top_clearance)], &mut class);
+    // The core keeps the layer stack plus a cell away from walls with
+    // layers, one cell from walls without, and one cell from the layer top.
+    let part_surface = |want: bool| stl::TriSurface {
+        points: wall.points.clone(),
+        tris: wall.tris.iter().zip(&layered).filter(|(_, &l)| l == want).map(|(t, _)| *t).collect(),
+    };
+    let layered_bvh = TriangleBvh::build(&part_surface(true));
+    let bare_bvh = TriangleBvh::build(&part_surface(false));
+    classify::carve_gap_multi(
+        &tree,
+        &[(&layered_bvh, sizing.keep_out), (&bare_bvh, sizing.top_clearance), (&top_bvh, sizing.top_clearance)],
+        &mut class,
+    );
     classify::coarsen_solid(&mut tree, &mut class, sizing.balance);
     let core = polymesh::core_mesh(&tree, &Orthotree::build(&tree), &class);
     step("hex core", t, format!("{} hexes", core.n_cells));
@@ -139,7 +166,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 5. Turn tets and prisms into polyhedra and join everything.
     let t = Instant::now();
-    let (mut mesh, drep) = dual::assemble(&core, &lay, &fill);
+    let (mut mesh, drep) = dual::assemble(&core, &lay, &fill, &parts, &loaded.part_names);
     step(
         "polyhedra",
         t,

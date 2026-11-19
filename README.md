@@ -145,12 +145,17 @@ For a flow *inside* a surface, a duct or a box around a model, say where
 the fluid is:
 
 ```
-cargo run --release --example mesh -- onera_m6_box 0.005 --inside 1.9,0.5,1.5
+cargo run --release --example mesh -- onera_m6_box 0.005 --inside 1.9,0.5,1.5 --layers wing
 ```
 
 `onera_m6_box` is the ONERA M6 wing stitched into a box, built by
-`cargo run --release --example wing_in_box`. It meshes, but see the
-limitations: every wall gets layers, the box walls included.
+`cargo run --release --example wing_in_box`. Every `solid` in an ascii STL
+file is a part, and every part becomes its own patch in the mesh; here they
+are `wing`, `symmetry` and `farfield`. `--layers wing` puts prism layers on
+the wing only. Where the wing meets the symmetry plane its layers slide
+along the plane, and the plane's mesh moves aside to make room for them.
+
+<!-- screenshot: the wing root on the symmetry plane, layers sliding along it -->
 
 To see just what the remesher does with a surface:
 
@@ -166,22 +171,27 @@ On the closed reference geometries, with default settings:
 
 | geometry | cells | max non-orthogonality | max skewness | `checkMesh` |
 |---|---|---|---|---|
-| sphere | 199k | 50° | 2.4 | OK |
-| blob | 223k | 50° | 2.3 | OK |
-| simpleCar | 150k | 61° | 2.6 | OK |
-| cone | 166k | 64° | 5.4 | five skewed faces at the tip |
+| sphere | 198k | 77° | 2.1 | OK |
+| blob | 222k | 61° | 2.1 | OK |
+| simpleCar | 149k | 65° | 2.8 | OK |
+| cone | 165k | 64° | 4.9 | three skewed faces at the tip |
 
-The mean non-orthogonality is around 11–12° in all of them. Note that a
-2:1 step between hexes always has about 25°, as it does in snappyHexMesh.
+The mean non-orthogonality is around 10–12° in all of them; a 2:1 step
+between hexes always has about 25°, as it does in snappyHexMesh. That is
+`checkMesh` with its standard checks. With `-allGeometry` it also flags many
+faces whose decomposition into tets is poor and many concave cells, mostly
+in the polyhedra right against the hexes; improving those is the next big
+item.
 
 ## Limitations
 
-- Closed surfaces only, with the flow either outside or inside them. No
-  symmetry planes yet; the ONERA M6 wing can only be meshed stitched into a
-  box (`onera_m6_box`).
-- Every wall gets prism layers. There are no separate patches yet, so a box
-  around a model gets layers on its walls too, and its inside corners are
-  where the layers are worst.
+- Closed surfaces only, with the flow either outside or inside them. An
+  open model on a symmetry plane has to be stitched into a box first (as
+  `examples/wing_in_box.rs` does for the ONERA M6 wing).
+- Patch types are guessed: parts with layers become `wall`, the others
+  `patch`. Change them in `constant/polyMesh/boundary` as needed.
+- Every wall is remeshed and refined to the same size, so a large box around
+  a small model costs a lot of cells along its walls.
 - The gap is filled by TetGen, called as an external program. TetGen is
   AGPL licensed, so it is never linked into this crate; replacing it with
   our own tet mesher is planned.

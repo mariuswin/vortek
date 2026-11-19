@@ -47,7 +47,8 @@ fn coarse_sphere_end_to_end() {
     let boundary = tetfill::gap_boundary(&core, &lay, &lmesh, false);
     let fill = tetfill::run_tetgen(&boundary, &work, 1.3).unwrap();
 
-    let (mut mesh, rep) = dual::assemble(&core, &lay, &fill);
+    let parts = vec![0; lay.wall.num_tris()];
+    let (mut mesh, rep) = dual::assemble(&core, &lay, &fill, &parts, &["wall".to_string()]);
     let first_trans = rep.core_cells + rep.layer_cells;
     let mergeable: Vec<bool> = (0..mesh.n_cells).map(|c| c >= first_trans).collect();
     hexcoremesher::optimize::optimize(&mut mesh, &rep.free_points, &mergeable, 10);

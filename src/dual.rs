@@ -39,11 +39,14 @@ use crate::tetfill::{Source, TetFill};
 use crate::HashMap;
 
 const NONE: u32 = u32::MAX;
+/// Quads towards a wall patch carry `TO_PATCH - patch` as their "to" cell.
+const TO_PATCH: u32 = u32::MAX - 1;
 const SECTOR_ANGLE_DEG: f64 = 45.0;
 /// Wall edges sharper than this are kept in the poly-prism columns.
 const WALL_FEATURE_ANGLE_DEG: f64 = 45.0;
 
 pub const PATCH_OUT_DOMAIN: usize = 0;
+/// The patch of the first part (the only one for a single-part wall).
 pub const PATCH_OUT_WALL: usize = 1;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -201,7 +204,10 @@ fn cell_of_corner(corner_cell: &[[u32; 4]], tets: &[[u32; 4]], t: u32, a: u32) -
     corner_cell[t as usize][i]
 }
 
-pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill) -> (PolyMesh, DualReport) {
+/// Join hex core, layers and the dual of the tet fill into one mesh.
+/// `parts[t]` names the part of every wall triangle (an index into
+/// `part_names`); every part becomes a patch, after `domain`.
+pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill, parts: &[u32], part_names: &[String]) -> (PolyMesh, DualReport) {
     let mut rep = DualReport::default();
     let wall = &layers.wall;
     let nv = wall.points.len() as u32;
@@ -383,8 +389,14 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill) -> (PolyMesh, 
     // section runs through the vertex, so the wall keeps its edges, and
     // each column stays a straight slab (a single column folded round the
     // edge would be L-shaped, centroid outside its own faces).
+    // Only layered triangles carry columns. A vertex on the border to an
+    // unlayered part has an open fan; its cross-sections run through the
+    // vertex, like those split at a sharp edge.
     let mut around: Vec<Vec<(u32, u32, u32)>> = vec![Vec::new(); nv as usize];
     for (t, tri) in wall.tris.iter().enumerate() {
+        if !layers.layered[t] {
+            continue;
+        }
         for i in 0..3 {
             around[tri[i] as usize].push((tri[(i + 1) % 3], tri[(i + 2) % 3], t as u32));
         }
@@ -409,17 +421,34 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill) -> (PolyMesh, 
         .collect();
     let mut col_order: Vec<Vec<usize>> = Vec::with_capacity(nv as usize);
     let mut col_sectors: Vec<Vec<Vec<usize>>> = Vec::with_capacity(nv as usize);
+    let mut col_open: Vec<bool> = Vec::with_capacity(nv as usize);
     let mut wall_sector: HashMap<(u32, u32), u32> = HashMap::default();
     for v in 0..nv {
         let tris = &around[v as usize];
+        if tris.is_empty() {
+            col_order.push(Vec::new());
+            col_sectors.push(Vec::new());
+            col_open.push(false);
+            continue;
+        }
         let pairs: Vec<(u32, u32)> = tris.iter().map(|t| (t.0, t.1)).collect();
-        let mut order = match fans(&pairs).as_deref() {
-            Some([(order, true)]) => order.clone(),
-            _ => panic!("wall vertex {v} is not surrounded by one closed fan"),
+        let (mut order, open) = match fans(&pairs).as_deref() {
+            Some([(order, closed)]) => (order.clone(), !closed),
+            _ => panic!("wall vertex {v}: its layered triangles do not form one fan"),
         };
         let is_feat = |i: usize| wall_feature.contains(&sorted2(v, tris[i].0));
         let n_feat = order.iter().filter(|&&i| is_feat(i)).count();
-        let sectors: Vec<Vec<usize>> = if n_feat >= 2 {
+        let sectors: Vec<Vec<usize>> = if open {
+            // From the open start, a new sector at every sharp edge inside.
+            let mut out: Vec<Vec<usize>> = vec![Vec::new()];
+            for (j, &i) in order.iter().enumerate() {
+                if j > 0 && is_feat(i) {
+                    out.push(Vec::new());
+                }
+                out.last_mut().unwrap().push(i);
+            }
+            out
+        } else if n_feat >= 2 {
             let s0 = order.iter().position(|&i| is_feat(i)).unwrap();
             order.rotate_left(s0);
             let mut out: Vec<Vec<usize>> = Vec::new();
@@ -441,6 +470,7 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill) -> (PolyMesh, 
         rep.wall_sector_vertices += (sectors.len() > 1) as usize;
         col_order.push(order);
         col_sectors.push(sectors);
+        col_open.push(open);
     }
     let mut col_base = Vec::with_capacity(nv as usize);
     let mut n_col = 0u32;
@@ -798,7 +828,14 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill) -> (PolyMesh, 
     };
     let tet_c = |pts: &mut Points, t: u32| pts.get(Key::TetCentroid(t), || tet_centre(t));
 
-    let mut b = Builder::new(&[("domain", PatchKind::Patch), ("wall", PatchKind::Wall)]);
+    // Patches: the domain, then one per part; parts with layers are walls.
+    let mut patch_list: Vec<(&str, PatchKind)> = vec![("domain", PatchKind::Patch)];
+    for (i, name) in part_names.iter().enumerate() {
+        let layered = parts.iter().zip(&layers.layered).any(|(&p, &l)| p as usize == i && l);
+        patch_list.push((name.as_str(), if layered { PatchKind::Wall } else { PatchKind::Patch }));
+    }
+    let patch_of = |t: u32| 1 + parts[t as usize] as usize;
+    let mut b = Builder::new(&patch_list);
 
     // ---- core faces other than the gap, with midpoints where a core edge
     // was split by the dual.
@@ -836,8 +873,12 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill) -> (PolyMesh, 
         let order = &col_order[v as usize];
         let sectors = &col_sectors[v as usize];
         let n = layers.normals[v as usize];
+        if sectors.is_empty() {
+            continue;
+        }
         for k in 0..nl {
-            if sectors.len() == 1 {
+            if sectors.len() == 1 && !col_open[v as usize] {
+                let wall_patch = patch_of(tris[order[0]].2);
                 let mut poly = Vec::with_capacity(2 * order.len());
                 for &i in order {
                     let (x, _, t) = tris[i];
@@ -848,7 +889,7 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill) -> (PolyMesh, 
                 if k == 0 {
                     let mut down = poly;
                     down.reverse();
-                    b.boundary(down, layer_cell(0, v, 0), PATCH_OUT_WALL);
+                    b.boundary(down, layer_cell(0, v, 0), wall_patch);
                 } else {
                     b.internal(poly, layer_cell(k - 1, v, 0), layer_cell(k, v, 0));
                 }
@@ -870,7 +911,7 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill) -> (PolyMesh, 
                 if k == 0 {
                     let mut down = poly;
                     down.reverse();
-                    b.boundary(down, layer_cell(0, v, si), PATCH_OUT_WALL);
+                    b.boundary(down, layer_cell(0, v, si), patch_of(tris[sec[0]].2));
                 } else {
                     b.internal(poly, layer_cell(k - 1, v, si), layer_cell(k, v, si));
                 }
@@ -883,13 +924,44 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill) -> (PolyMesh, 
     let mut wall_edges: Vec<(u32, u32)> = edge_tris.keys().copied().collect();
     wall_edges.sort_unstable();
     for (v, w) in wall_edges {
-        let ts = &edge_tris[&(v, w)];
+        let all = &edge_tris[&(v, w)];
+        let ts: Vec<u32> = all.iter().copied().filter(|&t| layers.layered[t as usize]).collect();
+        let sv = |u: u32, t: u32| wall_sector[&(u, t)];
+        if ts.len() == 1 {
+            // Border to an unlayered part: a quad between the two columns
+            // on the layered side, and a boundary face of each column on
+            // the unlayered part, which the columns slide along.
+            let t = ts[0];
+            let Some(&other) = all.iter().find(|&&o| !layers.layered[o as usize]) else { continue };
+            let out_of_column = scale(wall.normal(other as usize).unwrap_or([0.0; 3]), -1.0);
+            for k in 0..nl {
+                let dir = sub(add(lpos(k, w), lpos(k + 1, w)), add(lpos(k, v), lpos(k + 1, v)));
+                let poly = vec![
+                    layer_c(&mut pts, k, t),
+                    layer_m(&mut pts, k, v, w),
+                    layer_m(&mut pts, k + 1, v, w),
+                    layer_c(&mut pts, k + 1, t),
+                ];
+                let poly = orient(&pts.pos, poly, dir);
+                b.internal(poly, layer_cell(k, v, sv(v, t)), layer_cell(k, w, sv(w, t)));
+                for u in [v, w] {
+                    let poly = vec![
+                        pts.get(Key::LayerVertex(k, u), || lpos(k, u)),
+                        layer_m(&mut pts, k, v, w),
+                        layer_m(&mut pts, k + 1, v, w),
+                        pts.get(Key::LayerVertex(k + 1, u), || lpos(k + 1, u)),
+                    ];
+                    let poly = orient(&pts.pos, poly, out_of_column);
+                    b.boundary(poly, layer_cell(k, u, sv(u, t)), patch_of(other));
+                }
+            }
+            continue;
+        }
         if ts.len() != 2 {
             continue;
         }
         let (t0, t1) = (ts[0], ts[1]);
         let sharp = wall_feature.contains(&(v, w));
-        let sv = |u: u32, t: u32| wall_sector[&(u, t)];
         for k in 0..nl {
             let dir = sub(add(lpos(k, w), lpos(k + 1, w)), add(lpos(k, v), lpos(k + 1, v)));
             if !sharp {
@@ -951,11 +1023,12 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill) -> (PolyMesh, 
             let (a, x, y) = (nodes[i], nodes[(i + 1) % 3], nodes[(i + 2) % 3]);
             if let Some(bf) = bfaces.get(&f) {
                 let from = cell_at(bf.tet, a);
-                let to = if bf.wall_tri != NONE {
-                    {
-                        let v = layer_vertex(a).unwrap();
-                        layer_cell(nl - 1, v, wall_sector[&(v, bf.wall_tri)])
-                    }
+                let to = if bf.wall_tri != NONE && layers.layered[bf.wall_tri as usize] {
+                    let v = layer_vertex(a).unwrap();
+                    layer_cell(nl - 1, v, wall_sector[&(v, bf.wall_tri)])
+                } else if bf.wall_tri != NONE {
+                    // A wall without layers: boundary of the transition cell.
+                    TO_PATCH - patch_of(bf.wall_tri) as u32
                 } else {
                     core.owner[bf.core_face as usize]
                 };
@@ -998,8 +1071,12 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill) -> (PolyMesh, 
                 poly.push(edge_m(&mut pts, a, list[*order.last().unwrap()].y));
             }
             // Winding already points out of `from`.
-            b.tag(if to < first_trans { 2 } else { 3 });
-            b.internal(poly, from, to);
+            b.tag(if to < first_trans || to > TO_PATCH - 4096 { 2 } else { 3 });
+            if to > TO_PATCH - 4096 {
+                b.boundary(poly, from, (TO_PATCH - to) as usize);
+            } else {
+                b.internal(poly, from, to);
+            }
         }
     }
 

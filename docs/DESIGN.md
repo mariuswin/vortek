@@ -103,6 +103,36 @@ transition cells on either side of it are merged.
 **8. Write** (`foam`). An OpenFOAM polyMesh in ascii, with minimal
 `system/` files so that `checkMesh` and ParaView work straight away.
 
+## Parts, patches and partial layers
+
+Every `solid` in an ascii STL file is a *part*, and every part becomes a
+patch of the mesh. The remesher keeps part borders as sharp edges. It hands
+each output triangle the part of its patch (the triangles between sharp
+edges) by majority vote, rather than trusting the nearest input triangle
+alone: in a narrow corner, like where a wing's leading edge meets a floor,
+a sliver's centroid can be closer to the wrong part.
+
+Layers grow only on the parts you choose. Where a layered part meets an
+unlayered one, say a wing standing on a symmetry plane, the columns along
+the border slide along the unlayered surface instead of growing along their
+own normal. The unlayered triangles next to them then start at the top of
+those columns, which leaves some of them squashed or folded, so the
+unlayered mesh around the border is pushed back like a rubber sheet (the
+displacement of the nearest column, fading out) and smoothed. SALOME calls
+this shrinking.
+
+In the dual, unlayered walls bound the gap directly: the polyhedra there
+have faces on the wall patch. Columns on the border have open cross
+sections that run through their wall vertex, plus a face on the unlayered
+part.
+
+## Internal flow
+
+With a point inside the surface given, the fluid is the inside: the wall
+normals are flipped so layers grow inwards, the octree domain fits the
+surface snugly, and the hex core, which is now enclosed by the gap, gets
+TetGen hole points.
+
 ## Decisions, and why
 
 **Hexes are never moved onto the wall.** snappyHexMesh snaps hex vertices
@@ -139,6 +169,19 @@ a cross-check.)
 coordinates at each cell's own level. That is ambiguous: two different cells
 on different levels can end up with the same key.
 
+**The same input gives the same mesh.** Rust's standard hash maps seed
+their hasher randomly per process, and iterating over one visits entries in
+a different order each time. Several decisions in the remesher and the dual
+depend on that order, so the crate uses hash maps with a fixed hasher
+throughout, and a test checks that remeshing twice gives identical results.
+
+**The quality pass may not tangle the mesh.** Each point may move at most
+half its shortest edge from where it started, and moves are checked with a
+face-tet test: every triangle of the fan around a face centre must face
+away from the owner's centre and towards the neighbour's. Without these,
+points walked step by step through the wall of the box around the wing,
+each step looking fine by angles alone.
+
 ## Things we tried and dropped
 
 These are worth writing down, because each of them looked like the obvious
@@ -156,30 +199,56 @@ choice at the time.
   Valid, but the cells come out jagged: 33,000 bad faces instead of 26.
 - *A single folded layer column at a sharp wall edge.* The wall is exact,
   but the thin folded cell is L-shaped and fails the pyramid test.
+- *Layers on every wall of a box around a model.* The layers of two walls
+  meeting at the box's inside edges and corners run into each other, and
+  no amount of compression makes those cells good. Box walls get no layers
+  now.
+- *Treating a column folded round a concave sharp edge as one cell.* A
+  thin folded slab is L-shaped whichever way it bends: 3000 bad faces.
+- *A wider gap, or stricter TetGen settings, to fix bad polyhedra.* Two wall
+  cells of room instead of one removes about a quarter of the faces whose
+  tet decomposition fails; three cells or better tets change almost
+  nothing. Most of those faces (87% on the sphere) touch the split cells on
+  the hex staircase, which is where the next quality work has to go.
 - *Pure minimax optimisation.* It does lower the worst face, but it lets
   everything else drift up towards it; the mean non-orthogonality got worse.
 
 ## Where things stand
 
-On the closed reference geometries the whole pipeline takes 10 to 30
-seconds, and the result passes `checkMesh`:
+On the closed reference geometries the whole pipeline takes one and a half
+to four minutes, most of it in the quality pass, and the result passes
+`checkMesh` with its standard checks:
 
 | geometry | cells | max non-orthogonality | max skewness | checkMesh |
 |---|---|---|---|---|
-| sphere | 199k | 50° | 2.4 | OK |
-| blob | 223k | 50° | 2.3 | OK |
-| simpleCar | 150k | 61° | 2.6 | OK |
-| cone | 166k | 64° | 5.4 | five skewed faces at the apex |
+| sphere | 198k | 77° | 2.1 | OK |
+| blob | 222k | 61° | 2.1 | OK |
+| simpleCar | 149k | 65° | 2.8 | OK |
+| cone | 165k | 64° | 4.9 | three skewed faces at the apex |
 
-The 50° on the sphere and blob is simply where the optimiser stops looking;
-with a threshold of 40° the sphere goes down to 45°, at about ten times the
-run time.
+With `-allGeometry`, `checkMesh` also reports faces whose tet decomposition
+is poor (a few percent of all faces) and concave cells, mostly in the
+polyhedra against the hex staircase.
+
+The ONERA M6 wing in a box (layers on the wing only, 358k cells) is not
+there yet: 14 faces fail the face-pyramid test and 19 are more than 70°
+non-orthogonal, at the trailing edge where it meets the symmetry plane and
+at the wing tip.
 
 ## Known limitations
 
-- **Closed surfaces only.** Symmetry planes, open walls and internal flow
-  are not supported yet. That rules out the ONERA M6 wing in the reference
-  set for now, since it sits on a symmetry plane.
+- **Closed surfaces only.** An open model on a symmetry plane has to be
+  stitched into a box first, as `examples/wing_in_box.rs` does for the
+  ONERA M6 wing.
+- **Patch types are guessed.** Parts with layers become `wall`, the others
+  `patch`.
+- **Polyhedra on the hex staircase.** The split cells at protruding hex
+  edges produce most of the faces whose tet decomposition fails, and many
+  concave cells.
+- **The quality pass is slow** since it learned not to tangle the mesh
+  (sphere: 90 s instead of 6 s).
+- **Every wall is refined to the same size**, so a large box costs many
+  cells along its walls.
 - **TetGen is an external dependency.** It is AGPL, so it is called as a
   separate program and never linked. Our own constrained tet mesher is the
   biggest item on the list.
@@ -194,12 +263,14 @@ run time.
 
 ## Roadmap
 
-1. Faster optimisation, so the 40° threshold can be the default.
-2. Symmetry planes, then the ONERA M6 wing end to end.
+1. Better polyhedra against the hex staircase (a regular first row of
+   cells against the hex faces, instead of the dual right up to them).
+2. A faster quality pass.
 3. Our own constrained tet mesher, with sliver removal, to replace TetGen.
-4. Layer termination where compression is not enough.
-5. Curvature-adaptive wall sizing.
-6. Parallel octree and dual.
+4. Sizing per part, so far-field walls stay coarse.
+5. Layer termination where compression is not enough.
+6. Curvature-adaptive wall sizing.
+7. Parallel octree and dual.
 
 ## References
 
