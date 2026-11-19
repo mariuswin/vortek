@@ -1,0 +1,14 @@
+[package]
+name = "hexcoremesher"
+version = "0.1.0"
+edition = "2021"
+description = "Hexahedral-dominant volume mesher with polyhedral transition and prism boundary layers"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+
+[release]
+# Mesh building is a lot of small vector math in tight loops; keep debug
+# symbols in release builds so a crash in a deeply nested refinement pass is
+# readable.
+debug = 1
