@@ -263,6 +263,21 @@ choice at the time.
   planes pulls cells apart. It probably needs a regular layer of tets of
   our own on the staircase, which is easier once we have our own tet
   mesher.
+- *A skin of our own on the staircase (branch `conformal-staircase`).*
+  The second try at one polyhedron per hex face, this time without
+  leaving anything near the staircase to TetGen. An offset surface a
+  quarter cell in front of the staircase, with nodes over every face
+  centre and vertex (and convex edge, or the surface cuts across the
+  corner of the hex there), each pushed out along the direction its faces
+  see best; TetGen fills only from there outwards, and below it every
+  node's cell reaches down to its face, vertex or edge. On a flat stretch
+  the faces between neighbouring hex-face cells are exact planes through
+  the hex edge. It works, but the small cells at every staircase vertex
+  and convex edge are worse than what they replace: on the car 550 failed
+  face pyramids before the quality pass against 1, 32k more cells, and a
+  quality pass that does not finish in 25 minutes. Sharing the vertex and
+  edge nodes out between the face cells instead brings the stitched faces
+  back, one level up. Worth another look with our own tet mesher.
 - *Pure minimax optimisation.* It does lower the worst face, but it lets
   everything else drift up towards it; the mean non-orthogonality got worse.
 
