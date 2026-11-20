@@ -279,20 +279,36 @@ fn shrink(wall: &mut TriSurface, layered: &[bool], column: &[bool], points: &mut
             pinned[b as usize] = true;
         }
     }
+    // At least SHRINK_RINGS rings, and as far as the rubber-sheet push
+    // below reaches, however small the triangles there are.
+    let reach_all = (0..nv)
+        .filter(|&v| column[v] && !vt[v].is_empty())
+        .map(|v| SHRINK_FADE * norm(sub(top(points, v), wall.points[v])))
+        .fold(0.0, f64::max);
     let mut ring = vec![usize::MAX; nv];
+    let mut src = vec![usize::MAX; nv];
     let mut frontier: Vec<usize> = (0..nv).filter(|&v| column[v] && !vt[v].is_empty()).collect();
     for &v in &frontier {
         ring[v] = 0;
+        src[v] = v;
     }
-    for r in 1..=SHRINK_RINGS {
+    let mut r = 0;
+    while !frontier.is_empty() {
+        r += 1;
         let mut next = Vec::new();
         for &v in &frontier {
             for &i in &vt[v] {
                 for &w in &wall.tris[unl[i]] {
-                    if ring[w as usize] == usize::MAX {
-                        ring[w as usize] = r;
-                        next.push(w as usize);
+                    let w = w as usize;
+                    if ring[w] != usize::MAX {
+                        continue;
                     }
+                    if r > SHRINK_RINGS && norm(sub(wall.points[w], wall.points[src[v]])) > reach_all {
+                        continue;
+                    }
+                    ring[w] = r;
+                    src[w] = src[v];
+                    next.push(w);
                 }
             }
         }
@@ -370,6 +386,51 @@ fn shrink(wall: &mut TriSurface, layered: &[bool], column: &[bool], points: &mut
                     points[lvl * nv + v] = old;
                 }
             }
+        }
+    }
+    // Untangle what smoothing could not: a vertex of a folded triangle
+    // tries positions on a few circles around it (in the plane of its
+    // surface) and keeps the best. Where columns fan out round a tight
+    // bend the right spot can be a few triangles away.
+    for _ in 0..SHRINK_ITERATIONS {
+        let mut any = false;
+        for &v in &movable {
+            if quality(points, v) > 0.0 {
+                continue;
+            }
+            any = true;
+            let old = top(points, v);
+            let mut best = (quality(points, v), old);
+            let nrm = vt[v].iter().map(|&i| ref_n[i]).fold([0.0; 3], add);
+            let Some(nrm) = normalize(nrm) else { continue };
+            let Some(u) = normalize(cross(nrm, if nrm[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] })) else { continue };
+            let w = cross(nrm, u);
+            let mut el = 0.0;
+            for &i in &vt[v] {
+                for &x in &wall.tris[unl[i]] {
+                    el = f64::max(el, norm(sub(top(points, x as usize), old)));
+                }
+            }
+            for r in [0.25, 0.5, 1.0, 1.5, 2.0] {
+                for k in 0..16 {
+                    let a = k as f64 * std::f64::consts::PI / 8.0;
+                    let c = add(old, add(scale(u, r * el * a.cos()), scale(w, r * el * a.sin())));
+                    let Some(hit) = bvh.closest_point(c) else { continue };
+                    for lvl in 0..=n {
+                        points[lvl * nv + v] = hit.point;
+                    }
+                    let q = quality(points, v);
+                    if q > best.0 {
+                        best = (q, hit.point);
+                    }
+                }
+            }
+            for lvl in 0..=n {
+                points[lvl * nv + v] = best.1;
+            }
+        }
+        if !any {
+            break;
         }
     }
     for v in 0..nv {

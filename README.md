@@ -16,8 +16,8 @@ measured.
 
 Starting from an STL file, the mesher
 
-1. heals the surface and remeshes it into evenly sized triangles, keeping
-   sharp edges and corners;
+1. heals the surface and remeshes it into evenly sized triangles (smaller
+   in tight bends), keeping sharp edges and corners;
 2. grows prism layers from the wall, thinning them where they would not fit;
 3. builds an octree of hexahedra around the body and carves out a gap next
    to the wall;
@@ -210,8 +210,6 @@ faces are not quite flat.
   AGPL licensed, so it is never linked into this crate; replacing it with
   our own tet mesher is planned.
 - Layers get thinner where they do not fit, but never fewer.
-- The wall is remeshed with a single edge length; there is no
-  curvature-based sizing yet.
 - The domain is a cube around the body, and everything runs on one core.
 
 ## Layout

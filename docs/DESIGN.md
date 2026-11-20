@@ -49,6 +49,15 @@ corners: vertices where a feature line kinks, and tips like the apex of a
 cone, where no single edge is sharp but the angles around the vertex fall
 well short of 360°.
 
+Where the surface bends tightly, edges get shorter: about 20° of turn per
+edge, measured by how much the vertex normals of the input turn along each
+of its edges, down to a quarter of the wall cell size, and growing back by
+at most 0.3 per unit distance. Without this a bend whose radius is close
+to the cell size, like the rounded tip of the ONERA M6 wing, is cut across
+by single triangles in a zig-zag, and the layers grown from it fold. It
+only ever refines; coarsening flat regions below the wall cell size is a
+separate item.
+
 **3. Grow prism layers** (`layers`). Each wall vertex gets a direction to
 grow in. A plain average of the face normals goes wrong at corners, so we
 use the *most normal* direction (Aubry & Löhner): the one that the worst
@@ -284,8 +293,9 @@ at the wing tip.
   biggest item on the list.
 - **Layers get thinner, never fewer.** Where compression makes cells very
   flat, dropping layers locally would be better.
-- **The wall is remeshed with one edge length.** Curvature-adaptive sizing
-  would save a lot of cells on large models.
+- **The wall is never coarser than the wall cell.** Edges get shorter in
+  tight bends but never longer on flat regions, which would save a lot of
+  cells on large models.
 - **Serial.** The data structures are flat arrays and Morton keys, so they
   are meant to split well, but nothing runs in parallel yet.
 - **The domain is a cube around the body.** A long external-flow box would
@@ -301,7 +311,7 @@ at the wing tip.
 3. Our own constrained tet mesher, with sliver removal, to replace TetGen.
 4. Sizing per part, so far-field walls stay coarse.
 5. Layer termination where compression is not enough.
-6. Curvature-adaptive wall sizing.
+6. Coarser wall triangles on flat regions.
 7. Parallel octree and dual.
 
 ## References

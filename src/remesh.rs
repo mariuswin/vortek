@@ -11,6 +11,13 @@
 //! not move. Feature edges are never flipped, collapses only run along them,
 //! and splitting one makes a new feature vertex.
 //!
+//! Edges get shorter where the surface bends tightly: a rounded wingtip or
+//! a leading edge whose radius is close to the target length would
+//! otherwise be cut across by single triangles, and the layers grown from
+//! them fold. The local length is `CURVATURE_ANGLE` times the radius of
+//! curvature, but no less than `min_size_ratio` of the target, and it
+//! grows by at most `SIZE_GRADING` per unit distance.
+//!
 //! Every operation works on an independent set: a pass picks operations
 //! whose one-rings do not overlap, applies them, and rebuilds the adjacency.
 //! Slower than a half-edge structure, but there is no incremental
@@ -22,6 +29,11 @@ use crate::stl::TriSurface;
 use crate::{HashMap, HashSet};
 
 const NONE: u32 = u32::MAX;
+/// Turn of the surface normal along one edge, in radians (about 20 deg):
+/// a half circle gets nine edges.
+const CURVATURE_ANGLE: f64 = 0.35;
+/// How fast the edge length may grow away from a tight bend.
+const SIZE_GRADING: f64 = 0.3;
 
 #[derive(Clone, Debug)]
 pub struct RemeshSettings {
@@ -31,6 +43,9 @@ pub struct RemeshSettings {
     pub iterations: u32,
     /// Dihedral angle above which an edge counts as sharp. Default 45.
     pub feature_angle_deg: f64,
+    /// Smallest edge length in tight bends, as a fraction of the target.
+    /// Default 1/4; 1 gives a uniform mesh.
+    pub min_size_ratio: f64,
 }
 
 impl RemeshSettings {
@@ -39,6 +54,7 @@ impl RemeshSettings {
             target,
             iterations: 10,
             feature_angle_deg: 45.0,
+            min_size_ratio: 0.25,
         }
     }
 }
@@ -177,8 +193,10 @@ struct Work {
     kind: Vec<Kind>,
     tris: Vec<[u32; 3]>,
     feat: HashSet<(u32, u32)>,
-    lo: f64,
-    hi: f64,
+    /// Target edge length at each vertex.
+    size: Vec<f64>,
+    /// Target length per input triangle, looked up through the input BVH.
+    tri_size: Vec<f64>,
 }
 
 /// Summary of a remeshed surface, against the target length.
@@ -287,22 +305,25 @@ pub fn remesh_parts(input: &TriSurface, parts: &[u32], settings: &RemeshSettings
         }
     }
 
+    let vsize = curvature_sizes(&welded, &adj, &feat, l, settings.min_size_ratio);
+    let tri_size: Vec<f64> = welded.tris.iter().map(|t| t.iter().map(|&v| vsize[v as usize]).fold(l, f64::min)).collect();
     let mut w = Work {
         pos: welded.points.clone(),
         kind: vec![Kind::Smooth; welded.points.len()],
         tris: welded.tris.clone(),
         feat,
-        lo: 0.8 * l,
-        hi: 4.0 / 3.0 * l,
+        size: vsize,
+        tri_size,
     };
     w.classify_vertices();
     w.mark_extra_corners(&adj, settings.feature_angle_deg.to_radians());
 
     for _ in 0..settings.iterations {
-        w.split_long();
+        w.split_long(&bvh);
         w.collapse_short();
         w.flip_for_valence();
         w.smooth_and_project(&bvh, &segments);
+        w.refresh_sizes(&bvh);
     }
     w.compact();
 
@@ -310,7 +331,7 @@ pub fn remesh_parts(input: &TriSurface, parts: &[u32], settings: &RemeshSettings
         points: w.pos.clone(),
         tris: w.tris.clone(),
     };
-    let mut stats = w.stats(&welded, l);
+    let mut stats = w.stats(&welded);
     stats.orient = orient;
     // Part of each output triangle. Part borders are feature edges of the
     // result, so the triangles between feature edges form patches that lie
@@ -427,15 +448,30 @@ impl Work {
         norm(sub(self.pos[a as usize], self.pos[b as usize]))
     }
 
-    fn split_long(&mut self) {
+    /// Edge length over the local target.
+    fn rel(&self, a: u32, b: u32) -> f64 {
+        self.len(a, b) / (0.5 * (self.size[a as usize] + self.size[b as usize]))
+    }
+
+    fn size_at(&self, bvh: &TriangleBvh, p: [f64; 3]) -> f64 {
+        bvh.closest_point(p).map_or(f64::INFINITY, |h| self.tri_size[h.tri])
+    }
+
+    fn refresh_sizes(&mut self, bvh: &TriangleBvh) {
+        for v in 0..self.pos.len() {
+            self.size[v] = self.size_at(bvh, self.pos[v]);
+        }
+    }
+
+    fn split_long(&mut self, bvh: &TriangleBvh) {
         for _pass in 0..64 {
             let adj = Adj::build(self.pos.len(), &self.tris);
             let mut long: Vec<((u32, u32), f64)> = adj
                 .edges
                 .iter()
                 .filter(|(_, e)| e.n <= 2)
-                .map(|(&k, _)| (k, self.len(k.0, k.1)))
-                .filter(|&(_, d)| d > self.hi)
+                .map(|(&k, _)| (k, self.rel(k.0, k.1)))
+                .filter(|&(_, d)| d > 4.0 / 3.0)
                 .collect();
             if long.is_empty() {
                 return;
@@ -454,7 +490,9 @@ impl Work {
                     changed[t as usize] = true;
                 }
                 let m = self.pos.len() as u32;
-                self.pos.push(scale(add(self.pos[a as usize], self.pos[b as usize]), 0.5));
+                let mid = scale(add(self.pos[a as usize], self.pos[b as usize]), 0.5);
+                self.size.push(self.size_at(bvh, mid));
+                self.pos.push(mid);
                 if self.feat.remove(&(a, b)) {
                     self.kind.push(Kind::Feature);
                     self.feat.insert(ek(a, m));
@@ -507,7 +545,8 @@ impl Work {
             self.pos[v as usize]
         };
         for &x in ring_u.iter().chain(ring_v) {
-            if x != u && x != v && norm(sub(self.pos[x as usize], target)) > self.hi {
+            let hi = 4.0 / 3.0 * 0.5 * (self.size[x as usize] + self.size[v as usize]);
+            if x != u && x != v && norm(sub(self.pos[x as usize], target)) > hi {
                 return None;
             }
         }
@@ -536,8 +575,8 @@ impl Work {
             let mut short: Vec<((u32, u32), f64)> = adj
                 .edges
                 .iter()
-                .map(|(&k, _)| (k, self.len(k.0, k.1)))
-                .filter(|&(_, d)| d < self.lo)
+                .map(|(&k, _)| (k, self.rel(k.0, k.1)))
+                .filter(|&(_, d)| d < 0.8)
                 .collect();
             if short.is_empty() {
                 return;
@@ -575,6 +614,7 @@ impl Work {
                     }
                 }
                 self.pos[v as usize] = target;
+                self.size[v as usize] = self.size[v as usize].min(self.size[u as usize]);
                 // Feature edges of u now end at v.
                 for &x in ring_u {
                     if self.feat.remove(&ek(u, x)) && x != v {
@@ -721,12 +761,14 @@ impl Work {
         let mut id = vec![NONE; self.pos.len()];
         let mut pos = Vec::new();
         let mut kind = Vec::new();
+        let mut size = Vec::new();
         for t in &mut self.tris {
             for v in t.iter_mut() {
                 if id[*v as usize] == NONE {
                     id[*v as usize] = pos.len() as u32;
                     pos.push(self.pos[*v as usize]);
                     kind.push(self.kind[*v as usize]);
+                    size.push(self.size[*v as usize]);
                 }
                 *v = id[*v as usize];
             }
@@ -739,9 +781,10 @@ impl Work {
             .collect();
         self.pos = pos;
         self.kind = kind;
+        self.size = size;
     }
 
-    fn stats(&self, input: &TriSurface, l: f64) -> RemeshStats {
+    fn stats(&self, input: &TriSurface) -> RemeshStats {
         let adj = Adj::build(self.pos.len(), &self.tris);
         let mut min_a: f64 = 180.0;
         let mut max_a: f64 = 0.0;
@@ -761,7 +804,7 @@ impl Work {
                 below += 1;
             }
         }
-        let lens: Vec<f64> = adj.edges.keys().map(|&(a, b)| self.len(a, b) / l).collect();
+        let lens: Vec<f64> = adj.edges.keys().map(|&(a, b)| self.rel(a, b)).collect();
         let n_e = lens.len().max(1) as f64;
         let in_band = lens.iter().filter(|&&r| (0.8..=4.0 / 3.0).contains(&r)).count();
         let folds = adj
@@ -809,6 +852,77 @@ impl Work {
             orient: crate::heal::OrientStats::default(),
         }
     }
+}
+
+/// Target edge length per input vertex: `CURVATURE_ANGLE` over the
+/// curvature along each smooth edge (the turn of the vertex normals over
+/// its length; triangle normals are too noisy on sliver-ridden STL
+/// files), clamped to `[min_ratio, 1] * target`
+/// and graded by `SIZE_GRADING`. Sharp edges are features and say nothing
+/// about curvature.
+fn curvature_sizes(s: &TriSurface, adj: &Adj, feat: &HashSet<(u32, u32)>, target: f64, min_ratio: f64) -> Vec<f64> {
+    let floor = (min_ratio * target).min(target);
+    let mut size = vec![target; s.points.len()];
+    if floor >= target {
+        return size;
+    }
+    let p = |v: u32| s.points[v as usize];
+    // Angle-weighted vertex normals; vertices on sharp edges have none
+    // that means anything.
+    let mut on_feat = vec![false; s.points.len()];
+    for &(a, b) in feat {
+        on_feat[a as usize] = true;
+        on_feat[b as usize] = true;
+    }
+    let mut vn = vec![[0.0; 3]; s.points.len()];
+    for t in &s.tris {
+        let Some(n) = normalize(tri_normal(&s.points, *t)) else { continue };
+        for k in 0..3 {
+            let o = p(t[k]);
+            let (Some(e1), Some(e2)) = (normalize(sub(p(t[(k + 1) % 3]), o)), normalize(sub(p(t[(k + 2) % 3]), o))) else {
+                continue;
+            };
+            let ang = dot(e1, e2).clamp(-1.0, 1.0).acos();
+            vn[t[k] as usize] = add(vn[t[k] as usize], scale(n, ang));
+        }
+    }
+    for (&(a, b), e) in &adj.edges {
+        if e.n != 2 || on_feat[a as usize] || on_feat[b as usize] {
+            continue;
+        }
+        let (Some(na), Some(nb)) = (normalize(vn[a as usize]), normalize(vn[b as usize])) else {
+            continue;
+        };
+        let turn = dot(na, nb).clamp(-1.0, 1.0).acos();
+        if turn < 1e-6 {
+            continue;
+        }
+        let h = (CURVATURE_ANGLE * norm(sub(p(b), p(a))) / turn).clamp(floor, target);
+        for v in [a, b] {
+            size[v as usize] = size[v as usize].min(h);
+        }
+    }
+    // Grade: Dijkstra from the small sizes outwards.
+    let mut nb: Vec<Vec<u32>> = vec![Vec::new(); s.points.len()];
+    for &(a, b) in adj.edges.keys() {
+        nb[a as usize].push(b);
+        nb[b as usize].push(a);
+    }
+    let mut heap: std::collections::BinaryHeap<(std::cmp::Reverse<u64>, u32)> =
+        (0..s.points.len() as u32).filter(|&v| size[v as usize] < target).map(|v| (std::cmp::Reverse(size[v as usize].to_bits()), v)).collect();
+    while let Some((std::cmp::Reverse(bits), v)) = heap.pop() {
+        if f64::from_bits(bits) > size[v as usize] {
+            continue;
+        }
+        for &w in &nb[v as usize] {
+            let h = size[v as usize] + SIZE_GRADING * norm(sub(p(w), p(v)));
+            if h < size[w as usize] {
+                size[w as usize] = h;
+                heap.push((std::cmp::Reverse(h.to_bits()), w));
+            }
+        }
+    }
+    size
 }
 
 /// Closest point to `p` on any of the feature segments. Linear scan: the
