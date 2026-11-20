@@ -250,6 +250,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !by.is_empty() {
             println!("not decomposable by cells: {by:?}");
         }
+        // Volume jumps: which kinds of cell meet at them.
+        let g = check::geometry(&mesh);
+        let mut jumps: std::collections::BTreeMap<String, usize> = Default::default();
+        let mut mild: std::collections::BTreeMap<String, usize> = Default::default();
+        for f in 0..mesh.neighbour.len() {
+            let (vo, vn) = (g.cell_volumes[mesh.owner[f] as usize], g.cell_volumes[mesh.neighbour[f] as usize]);
+            let r = vo.min(vn) / vo.max(vn);
+            if r < 0.1 {
+                let mut pair = [kind(mesh.owner[f]), kind(mesh.neighbour[f])];
+                pair.sort();
+                *mild.entry(pair.join("-")).or_insert(0) += 1;
+                if r < 0.01 {
+                    *jumps.entry(pair.join("-")).or_insert(0) += 1;
+                }
+            }
+        }
+        println!(
+            "volume ratio across faces: worst {:.1e}, {} below 0.1 {mild:?}, {} below 0.01 {jumps:?}",
+            q.min_volume_ratio,
+            q.n_volume_ratio_01,
+            q.volume_jump_faces.len()
+        );
     }
     if skip_optimise && !q.bad_face_tets.is_empty() {
         // Face indices still match the dual's tags only without the quality

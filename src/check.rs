@@ -376,6 +376,12 @@ pub struct Quality {
     /// Faces OpenFOAM and ParaView cannot decompose into tets
     /// (`foam_face_decomposable`); `checkMesh -allGeometry` "face tets".
     pub undecomposable_faces: Vec<usize>,
+    /// Volume of the smaller cell over the larger across a face: the
+    /// worst, how many internal faces are below 0.1, and the faces below
+    /// 0.01 (checkMesh -allGeometry "small volume ratio").
+    pub min_volume_ratio: f64,
+    pub n_volume_ratio_01: usize,
+    pub volume_jump_faces: Vec<usize>,
 }
 
 /// OpenFOAM's tet decomposition of a face (`polyMeshTetDecomposition`):
@@ -443,6 +449,19 @@ pub fn quality(mesh: &PolyMesh, g: &Geometry) -> Quality {
         }
     }
     q.mean_non_ortho_deg = sum / ni.max(1) as f64;
+
+    q.min_volume_ratio = 1.0;
+    for f in 0..ni {
+        let (vo, vn) = (g.cell_volumes[mesh.owner[f] as usize], g.cell_volumes[mesh.neighbour[f] as usize]);
+        let r = vo.min(vn) / vo.max(vn).max(f64::MIN_POSITIVE);
+        q.min_volume_ratio = q.min_volume_ratio.min(r);
+        if r < 0.1 {
+            q.n_volume_ratio_01 += 1;
+        }
+        if r < 0.01 {
+            q.volume_jump_faces.push(f);
+        }
+    }
 
     let mut ssum = 0.0;
     for f in 0..mesh.faces.len() {
