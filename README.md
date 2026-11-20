@@ -233,7 +233,9 @@ validation/export-fields.sh tests/output/sphere-re100       # C, V, grad(U) as t
 cargo run --release --example mesh -- sphere --domain 20 --refine-from tests/output/sphere-re100
 ```
 
-Use the same arguments as for the first mesh, plus `--refine-from <run>`;
+`validation/adapt.sh` does a whole round in one go (export, mesh, run;
+see the top of the script). By hand, use the same arguments as for the
+first mesh, plus `--refine-from <run>`;
 `--refine-factor f` sets how many times more cells to aim for (default 2).
 The result goes to `<name>_refined` (or `--out <name>`). Only the hex core
 is refined, down to the size of the cells next to the gap; the layers and
