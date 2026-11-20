@@ -21,7 +21,11 @@
 //! The front corners are where the two edge roundings meet (the usual CAD
 //! model), and the stilts stand 202 and 672 mm behind the nose, 163.5 mm
 //! either side of the centre plane; check those against the drawing you
-//! compare with.
+//! compare with. Unlike the original the stilts meet the body in a 10 mm
+//! fillet (`STILT_FILLET`): with a sharp corner the layers of stilt and
+//! underside squash each other into tiny cells there (80 failed face
+//! pyramids, against 1). Bigger does not fit: the stilts stand 31 mm from
+//! the body's sides.
 
 use hexcoremesher::heal;
 use hexcoremesher::remesh::weld;
@@ -37,6 +41,13 @@ const R: f64 = 0.100;
 const SLANT: f64 = 0.222;
 const CLEARANCE: f64 = 0.050;
 const STILT_D: f64 = 0.030;
+/// Radius of the fillet where a stilt meets the body. Not in the original
+/// model, whose junction is sharp; but a sharp concave corner round a
+/// cylinder as thin as the layer stack is high squashes the layers there
+/// into tiny cells. 10 mm against a body 288 mm high; 0 for the sharp
+/// corner.
+const STILT_FILLET: f64 = 0.010;
+const FILLET_RINGS: usize = 6;
 const STILT_X: [f64; 2] = [0.202, 0.672];
 const STILT_Y: f64 = 0.1635;
 /// Tunnel: x from inlet to outlet, half width, height.
@@ -79,12 +90,12 @@ impl Ring {
     }
 }
 
-fn circle(cx: f64, cy: f64) -> Vec<[f64; 2]> {
+fn circle(cx: f64, cy: f64, r: f64) -> Vec<[f64; 2]> {
     // Clockwise, starting at the point furthest in +x.
     (0..STILT_POINTS)
         .map(|k| {
             let a = -2.0 * PI * k as f64 / STILT_POINTS as f64;
-            [cx + 0.5 * STILT_D * a.cos(), cy + 0.5 * STILT_D * a.sin()]
+            [cx + r * a.cos(), cy + r * a.sin()]
         })
         .collect()
 }
@@ -149,10 +160,11 @@ fn build(angle_deg: f64) -> Result<(TriSurface, Vec<(&'static str, std::ops::Ran
         outline.push(pts.len());
         pts.push([r.x, r.y.1]);
     }
-    let holes: Vec<Vec<[f64; 2]>> = [(1, -1.0), (1, 1.0), (0, -1.0), (0, 1.0)]
-        .iter()
-        .map(|&(i, s)| circle(STILT_X[i], s * STILT_Y))
-        .collect();
+    let rs = 0.5 * STILT_D;
+    let centres: Vec<[f64; 2]> = [(1, -1.0), (1, 1.0), (0, -1.0), (0, 1.0)].iter().map(|&(i, s)| [STILT_X[i], s * STILT_Y]).collect();
+    // In the body the holes take the fillet as well, on the floor not.
+    let holes: Vec<Vec<[f64; 2]>> = centres.iter().map(|c| circle(c[0], c[1], rs + STILT_FILLET)).collect();
+    let feet: Vec<Vec<[f64; 2]>> = centres.iter().map(|c| circle(c[0], c[1], rs)).collect();
     let mut hole_idx: Vec<Vec<usize>> = Vec::new();
     for h in &holes {
         let base = pts.len();
@@ -168,12 +180,26 @@ fn build(angle_deg: f64) -> Result<(TriSurface, Vec<(&'static str, std::ops::Ran
 
     solids.push(("body", n0..out.tris.len()));
 
-    // Stilts.
+    // Stilts: straight up from the floor, then the fillet into the body.
     let n0 = out.tris.len();
-    for h in &holes {
-        for k in 0..h.len() {
-            let (a, b) = (h[k], h[(k + 1) % h.len()]);
-            add_quad(&mut out, [[a[0], a[1], 0.0], [b[0], b[1], 0.0], [b[0], b[1], zb], [a[0], a[1], zb]]);
+    for c in &centres {
+        let mut rings: Vec<(f64, f64)> = vec![(rs, 0.0), (rs, zb - STILT_FILLET)];
+        for j in 1..=FILLET_RINGS {
+            let t = 0.5 * PI * j as f64 / FILLET_RINGS as f64;
+            rings.push((rs + STILT_FILLET * (1.0 - t.cos()), zb - STILT_FILLET * (1.0 - t.sin())));
+        }
+        rings.dedup();
+        for w in rings.windows(2) {
+            let (lo, hi) = (circle(c[0], c[1], w[0].0), circle(c[0], c[1], w[1].0));
+            // The last ring is exactly the hole in the body.
+            let hi = if w[1].0 == rs + STILT_FILLET { circle(c[0], c[1], rs + STILT_FILLET) } else { hi };
+            for k in 0..lo.len() {
+                let k1 = (k + 1) % lo.len();
+                add_quad(
+                    &mut out,
+                    [[lo[k][0], lo[k][1], w[0].1], [lo[k1][0], lo[k1][1], w[0].1], [hi[k1][0], hi[k1][1], w[1].1], [hi[k][0], hi[k][1], w[1].1]],
+                );
+            }
         }
     }
     solids.push(("stilts", n0..out.tris.len()));
@@ -184,7 +210,7 @@ fn build(angle_deg: f64) -> Result<(TriSurface, Vec<(&'static str, std::ops::Ran
     let (y0, y1) = (-TUNNEL_HALF_W, TUNNEL_HALF_W);
     let mut pts: Vec<[f64; 2]> = vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
     let mut hole_idx: Vec<Vec<usize>> = Vec::new();
-    for h in &holes {
+    for h in &feet {
         let base = pts.len();
         pts.extend(h.iter().copied());
         hole_idx.push((base..base + h.len()).collect());

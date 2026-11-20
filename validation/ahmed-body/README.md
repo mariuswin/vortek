@@ -28,11 +28,11 @@ profiles and the separation on the slant in Lienhart and Becker (2003),
 and in the ERCOFTAC database. Check the drag values against the paper you
 compare with: they depend on how the stilts are counted.
 
-Not run yet. Known mesh issue: 49 (25 degrees) and 34 (35 degrees) layer
-faces at the tops of the stilts fail checkMesh's face-pyramid test, the
-one standard check that fails, where the stilts' layers meet
-those of the underside in a tight corner (the stilts are as thick as the
-layer stack).
+The stilts meet the body in a 10 mm fillet, which the original model
+does not have: with the sharp corner, the stilts' layers and those of the
+underside squashed each other into tiny cells (80 faces failing the
+face-pyramid test, 1 with the fillet). Known mesh issues left: that one
+face, and two faces with a skewness of 7.7, all at the fillets.
 
 - S. R. Ahmed, G. Ramm, G. Faltin, *Some salient features of the
   time-averaged ground vehicle wake*, SAE 840300, 1984.

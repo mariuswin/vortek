@@ -373,6 +373,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             *by.entry(format!("{}-{}", kind(mesh.owner[f]), n)).or_insert(0) += 1;
         }
         println!("bad faces (pyramid or > 70 deg) by cells: {by:?}");
+        if std::env::var("HCM_LBAD").is_ok() {
+            let mut bad: Vec<usize> = bad.clone();
+            bad.extend(&q.skew_faces);
+            for &f in bad.iter().take(12) {
+                if f >= mesh.neighbour.len() { continue; }
+                let (o, n) = (mesh.owner[f] as usize, mesh.neighbour[f] as usize);
+                let a = g.face_areas[f];
+                let d = hexcoremesher::geom::sub(g.cell_centres[n], g.cell_centres[o]);
+                let ang = (hexcoremesher::geom::dot(a, d) / (hexcoremesher::geom::norm(a) * hexcoremesher::geom::norm(d))).acos().to_degrees();
+                println!("LBAD {f} {} pts {} ang {ang:.0} fc {:.4?} nrm {:.2?} co {:.4?} vo {:.2e} cn {:.4?} vn {:.2e}", dual::FACE_KINDS[drep.face_kind[f] as usize], mesh.faces[f].len(), g.face_centres[f], hexcoremesher::geom::normalize(a).unwrap_or([0.0;3]), g.cell_centres[o], g.cell_volumes[o], g.cell_centres[n], g.cell_volumes[n]);
+            }
+        }
         for &f in bad.iter().step_by((bad.len() / 8).max(1)).take(8) {
             let c = g.face_centres[f];
             println!("   at [{:.4}, {:.4}, {:.4}]", c[0], c[1], c[2]);

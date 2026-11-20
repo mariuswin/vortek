@@ -57,10 +57,13 @@ volume term in the quality pass, are the two ideas not tried yet.
   made of long sliver triangles made the remesher churn. A proper per-part
   size, with the remesher made robust against sliver input, would let it be
   on by default.
-- **Stilts and other thin concave junctions.** The Ahmed body's stilts are
-  as thick as the layer stack; 34 to 49 layer faces at their tops fail the
-  face-pyramid test. Layers that collapse or terminate in tight concave
-  corners (instead of only getting thinner) would fix it.
+- **Thin concave junctions.** Where a cylinder no thicker than the layer
+  stack meets a wall at a sharp corner (the Ahmed body's stilts), the
+  layer growth squashes the cylinder's layers to keep its prisms valid,
+  and the dual cuts tiny cells out of the corner. The Ahmed generator now
+  rounds the corner with a 10 mm fillet (80 failed face pyramids down to
+  1); the mesher itself still has no answer. Layers that terminate in
+  tight concave corners, instead of only getting thinner, would be one.
 - **Corners where three layer fans meet** (the car's boxy corners) give
   bent layer cells; most of the layer faces `-allGeometry` still flags.
 - **Big inputs.** The DrivAer wall has 11 million input triangles and the
