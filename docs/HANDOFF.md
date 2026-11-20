@@ -44,12 +44,15 @@ volume term in the quality pass, are the two ideas not tried yet.
 
 ## Open, roughly by payoff
 
+- **Layers from a target y+** (`--yplus-from`, `--yplus`): thinner where a
+  first run's wall shear says so, never thicker. Thinner layers make the
+  step to the transition bigger: on the Ahmed body faces OpenFOAM cannot
+  cut into tets went from about 1,200 to 3,500. Growing the core closer
+  (a keep-out per wall point) would balance that.
 - **Refinement from a solution** works for the hex core (`refine.rs`,
   `--refine-from`, README "Refinement from a solution"): the sphere's
   wake went from 25% to 4% short in two passes. Next steps: refine the
-  transition too (a size field for TetGen), y+ based first-layer heights
-  from the wall shear stress of the first run (the layers have a
-  per-vertex thickness factor already), and other indicators (the user's
+  transition too (a size field for TetGen), and other indicators (the user's
   study found gradient sizing best for RANS; a Hessian or adjoint
   indicator would be the next thing to compare).
 - **Walls without layers** are coarsened by whole octree levels only

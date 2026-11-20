@@ -239,6 +239,13 @@ The result goes to `<name>_refined` (or `--out <name>`). Only the hex core
 is refined, down to the size of the cells next to the gap; the layers and
 the transition stay as they are.
 
+The same first run can also size the layers: `--yplus-from <run> --yplus
+<target>` makes the first layer `2 y+ nu / u_tau` high, with `u_tau` from
+the run's wall shear stress (y+ is measured at the first cell centre,
+hence the 2), wherever that is thinner than the first layer asked for. The
+whole stack scales with it, smoothly; it never gets thicker, so the hex
+core keeps its distance.
+
 On the sphere at Re = 100 (see `validation/sphere-re100`):
 
 | mesh | cells | drag coefficient | recirculation length / D |

@@ -172,6 +172,17 @@ come from OpenFOAM's `postProcess` as text (`validation/export-fields.sh`);
 nothing else of the old mesh is needed, so the new one may differ in
 anything but the domain.
 
+The first run can size the layers as well. From its wall shear stress
+(OpenFOAM's `wallShearStress`, written by `export-fields.sh`) comes the
+friction velocity at every wall face, and from a target y+ the first layer
+height `2 y+ nu / u_tau` (OpenFOAM measures y+ at the first cell centre).
+Where that is below the first layer asked for, the stack is scaled down at
+that wall point, through the same per-vertex factor that compression uses,
+so it is smoothed the same way. It is never scaled up: the core was carved
+for the full stack. On the Ahmed body, y+ 50 instead of the 107 the first
+run had thinned the stack at 46,000 of 57,000 wall points, and the thinner
+layers took the strain out of the stilt fillets (no failed face pyramids).
+
 On the sphere at Re = 100 one pass (141k to 254k cells) brought the
 recirculation length from 25% short to 6% short and the drag onto the
 literature value; a second (513k) to 4%. What is left is likely next to the

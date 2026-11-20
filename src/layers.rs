@@ -553,6 +553,19 @@ pub fn grow(wall: &TriSurface, spec: &LayerSpec) -> (Layers, LayerReport) {
 /// unlayered triangles next to them are pulled back to start at the top
 /// of the columns (see `shrink`).
 pub fn grow_on(input: &TriSurface, spec: &LayerSpec, input_layered: &[bool]) -> (Layers, LayerReport) {
+    grow_on_scaled(input, spec, input_layered, None)
+}
+
+/// `grow_on`, with the stack scaled down locally: `scale(p)` in (0, 1] at
+/// a wall point (from a target y+ and a first solution's wall shear, say).
+/// Never thicker than `spec`: the hex core keeps its distance for the full
+/// stack. The scale is smoothed like any other compression.
+pub fn grow_on_scaled(
+    input: &TriSurface,
+    spec: &LayerSpec,
+    input_layered: &[bool],
+    stack_scale: Option<&dyn Fn([f64; 3]) -> f64>,
+) -> (Layers, LayerReport) {
     let mut report = LayerReport::default();
     let split = crate::fan::split(input, input_layered);
     let wall = &split.wall;
@@ -716,6 +729,9 @@ pub fn grow_on(input: &TriSurface, spec: &LayerSpec, input_layered: &[bool]) -> 
                 report.n_proximity_limited += 1;
             }
             sigma[v] = s;
+        }
+        if let Some(f) = stack_scale {
+            sigma[v] = sigma[v].min(f(wall.points[v]).clamp(MIN_SIGMA, 1.0));
         }
     }
     let limit_gradient = |sigma: &mut Vec<f64>| {

@@ -212,6 +212,157 @@ fn key_at(origin: [f64; 3], root_size: f64, level: u32, p: [f64; 3]) -> Option<[
     Some(k)
 }
 
+/// The values of one patch in the `boundaryField` of an OpenFOAM field in
+/// text form, `n` numbers per face; `None` if the patch has no list there.
+pub fn read_patch_values(path: &Path, patch: &str, n: usize) -> Result<Option<Vec<f64>>, FieldError> {
+    let text = std::fs::read_to_string(path).map_err(FieldError::Io)?;
+    let Some(bf) = text.find("boundaryField") else { return Ok(None) };
+    let text = &text[bf..];
+    // The patch entry: its name alone on a line, then a block.
+    let mut at = None;
+    for (i, line) in text.lines().scan(0usize, |pos, l| {
+        let here = *pos;
+        *pos += l.len() + 1;
+        Some((here, l))
+    }) {
+        if line.trim() == patch {
+            at = Some(i);
+            break;
+        }
+    }
+    let Some(at) = at else { return Ok(None) };
+    let block = &text[at..];
+    let Some(v) = block.find("value") else { return Ok(None) };
+    let end = block.find('}').unwrap_or(block.len());
+    if v > end {
+        return Ok(None);
+    }
+    let rest = &block[v + "value".len()..];
+    if !rest.trim_start().starts_with("nonuniform") {
+        return Ok(None);
+    }
+    let open = rest.find('(').ok_or_else(|| FieldError::Format(format!("{}: {patch}: no list", path.display())))?;
+    let count: usize = rest[..open].split_whitespace().last().and_then(|w| w.parse().ok()).unwrap_or(0);
+    let mut values = Vec::with_capacity(count * n);
+    for tok in rest[open + 1..].split(|c: char| c.is_whitespace() || c == '(' || c == ')') {
+        if values.len() == count * n {
+            break;
+        }
+        if !tok.is_empty() {
+            values.push(tok.parse::<f64>().map_err(|_| FieldError::Format(format!("{}: {patch}: not a number: {tok}", path.display())))?);
+        }
+    }
+    Ok((values.len() == count * n).then_some(values))
+}
+
+/// Kinematic viscosity from a run's `constant/transportProperties`.
+pub fn read_nu(run: &Path) -> Option<f64> {
+    let text = std::fs::read_to_string(run.join("constant/transportProperties")).ok()?;
+    let line = text.lines().find(|l| l.trim_start().starts_with("nu ") || l.trim_start().starts_with("nu\t"))?;
+    line.trim_end().trim_end_matches(';').split_whitespace().last()?.parse().ok()
+}
+
+/// Friction velocity on the walls of a finished run, for choosing the
+/// first layer height from a target y+: `u_tau = sqrt(|tau_w|)` at the
+/// wall face centres (OpenFOAM's `wallShearStress` is kinematic), looked
+/// up by nearest face.
+pub struct WallShear {
+    points: Vec<[f64; 3]>,
+    u_tau: Vec<f64>,
+    grid: HashMap<[i64; 3], Vec<u32>>,
+    cell: f64,
+    pub nu: f64,
+}
+
+impl WallShear {
+    /// From `wallShearStress` and `C` in the run's latest time that has
+    /// both (`validation/export-fields.sh` writes them).
+    pub fn from_run(run: &Path) -> Result<WallShear, FieldError> {
+        let nu = read_nu(run).ok_or_else(|| FieldError::Format(format!("{}: no nu in constant/transportProperties", run.display())))?;
+        let time = latest_time_with_fields(run)
+            .filter(|t| t.join("wallShearStress").is_file())
+            .ok_or_else(|| FieldError::Format(format!("{}: no wallShearStress; run validation/export-fields.sh on it first", run.display())))?;
+        let boundary = std::fs::read_to_string(run.join("constant/polyMesh/boundary")).map_err(FieldError::Io)?;
+        // Wall patches: a name line followed by a block with type wall.
+        let lines: Vec<&str> = boundary.lines().collect();
+        let mut walls = Vec::new();
+        for i in 0..lines.len().saturating_sub(2) {
+            let name = lines[i].trim();
+            if lines[i + 1].trim() == "{" && lines[i + 2].split_whitespace().collect::<Vec<_>>() == ["type", "wall;"] && !name.is_empty() {
+                walls.push(name.to_string());
+            }
+        }
+        let mut points = Vec::new();
+        let mut u_tau = Vec::new();
+        for w in &walls {
+            let (Some(c), Some(t)) = (read_patch_values(&time.join("C"), w, 3)?, read_patch_values(&time.join("wallShearStress"), w, 3)?) else {
+                continue;
+            };
+            for i in 0..c.len() / 3 {
+                points.push([c[3 * i], c[3 * i + 1], c[3 * i + 2]]);
+                u_tau.push((t[3 * i] * t[3 * i] + t[3 * i + 1] * t[3 * i + 1] + t[3 * i + 2] * t[3 * i + 2]).sqrt().sqrt());
+            }
+        }
+        if points.is_empty() {
+            return Err(FieldError::Format(format!("{}: no wall shear stress on any wall", run.display())));
+        }
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for p in &points {
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        let extent = (0..3).map(|k| hi[k] - lo[k]).fold(0.0, f64::max).max(1e-12);
+        // About a few faces per grid cell on a surface.
+        let cell = extent / (points.len() as f64).sqrt().max(1.0) * 2.0;
+        let mut grid: HashMap<[i64; 3], Vec<u32>> = HashMap::default();
+        for (i, p) in points.iter().enumerate() {
+            grid.entry(p.map(|x| (x / cell).floor() as i64)).or_default().push(i as u32);
+        }
+        Ok(WallShear { points, u_tau, grid, cell, nu })
+    }
+
+    /// Friction velocity at the wall face nearest to `p`.
+    pub fn u_tau_at(&self, p: [f64; 3]) -> f64 {
+        let c = p.map(|x| (x / self.cell).floor() as i64);
+        let mut best = (f64::INFINITY, 0.0);
+        for r in 0..64i64 {
+            for dx in -r..=r {
+                for dy in -r..=r {
+                    for dz in -r..=r {
+                        if dx.abs().max(dy.abs()).max(dz.abs()) != r {
+                            continue;
+                        }
+                        if let Some(list) = self.grid.get(&[c[0] + dx, c[1] + dy, c[2] + dz]) {
+                            for &i in list {
+                                let q = self.points[i as usize];
+                                let d = (0..3).map(|k| (p[k] - q[k]).powi(2)).sum::<f64>();
+                                if d < best.0 {
+                                    best = (d, self.u_tau[i as usize]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Anything in a further ring is at least r cells away.
+            if best.0.is_finite() && best.0.sqrt() <= r as f64 * self.cell {
+                break;
+            }
+        }
+        best.1
+    }
+
+    /// First layer height for `yplus` at `p`. OpenFOAM measures y+ at the
+    /// first cell centre, half the cell's height above the wall.
+    pub fn first_height(&self, p: [f64; 3], yplus: f64) -> f64 {
+        let ut = self.u_tau_at(p);
+        if ut > 0.0 { 2.0 * yplus * self.nu / ut } else { f64::INFINITY }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,6 +378,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read_internal_field(&p, 3).unwrap(), vec![1.0, 2.0, 3.0, 4.5, -0.6, 7.0]);
+        let q = dir.join("T");
+        std::fs::write(
+            &q,
+            "internalField uniform (0 0 0);\nboundaryField\n{\n    inlet\n    {\n        type fixedValue;\n        value uniform (1 0 0);\n    }\n    body\n    {\n        type calculated;\n        value nonuniform List<vector> \n2\n(\n(0 3 4)\n(1 0 0)\n)\n;\n    }\n}\n",
+        )
+        .unwrap();
+        assert_eq!(read_patch_values(&q, "body", 3).unwrap(), Some(vec![0.0, 3.0, 4.0, 1.0, 0.0, 0.0]));
+        assert_eq!(read_patch_values(&q, "inlet", 3).unwrap(), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

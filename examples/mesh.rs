@@ -1,6 +1,6 @@
 //! Mesh one closed surface, start to finish.
 //!
-//!     cargo run --release --example mesh -- <geometry> [first_layer_height] [--inside x,y,z] [--layers part,part] [--peel n] [--domain n] [--bare-coarsening n] [--tilt x] [--refine-from run [--refine-factor f]] [--out name] [--no-optimise]
+//!     cargo run --release --example mesh -- <geometry> [first_layer_height] [--inside x,y,z] [--layers part,part] [--peel n] [--domain n] [--bare-coarsening n] [--tilt x] [--refine-from run [--refine-factor f]] [--yplus-from run --yplus y] [--out name] [--no-optimise]
 //!
 //! `<geometry>` is either a path to an STL file (ascii or binary, plain or
 //! gzipped) or the name of one of the reference geometries in
@@ -46,6 +46,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut tilt: Option<f64> = None;
     let mut refine_from: Option<std::path::PathBuf> = None;
     let mut refine_factor = 2.0;
+    let mut yplus_from: Option<std::path::PathBuf> = None;
+    let mut yplus: Option<f64> = None;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         if a == "--layers" {
@@ -54,6 +56,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             peel = Some(it.next().unwrap_or_default().parse()?);
         } else if a == "--refine-from" {
             refine_from = it.next().map(std::path::PathBuf::from);
+        } else if a == "--yplus-from" {
+            yplus_from = it.next().map(std::path::PathBuf::from);
+        } else if a == "--yplus" {
+            yplus = Some(it.next().unwrap_or_default().parse()?);
         } else if a == "--refine-factor" {
             refine_factor = it.next().unwrap_or_default().parse()?;
         } else if a == "--tilt" {
@@ -75,7 +81,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let Some(geometry) = args.first() else {
-        eprintln!("usage: mesh <stl file or reference name> [first_layer_height] [--inside x,y,z] [--layers part,part] [--peel n] [--domain n] [--bare-coarsening n] [--tilt x] [--refine-from run [--refine-factor f]] [--out name] [--no-optimise]");
+        eprintln!("usage: mesh <stl file or reference name> [first_layer_height] [--inside x,y,z] [--layers part,part] [--peel n] [--domain n] [--bare-coarsening n] [--tilt x] [--refine-from run [--refine-factor f]] [--yplus-from run --yplus y] [--out name] [--no-optimise]");
         std::process::exit(2);
     };
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -152,7 +158,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 2. Prism layers, on the chosen parts.
     let t = Instant::now();
     let layered: Vec<bool> = parts.iter().map(|&p| layered_parts[p as usize]).collect();
-    let (lay, lrep) = layers::grow_on(&wall, &layers::LayerSpec::from_settings(&settings), &layered);
+    // First layer from a target y+ and a first solution's wall shear: the
+    // stack gets thinner where the wall shear is high.
+    let shear = match (&yplus_from, yplus) {
+        (Some(run), Some(_)) => Some(hexcoremesher::refine::WallShear::from_run(run)?),
+        (Some(_), None) | (None, Some(_)) => return Err("--yplus-from and --yplus go together".into()),
+        _ => None,
+    };
+    let yplus_scale = |p: [f64; 3]| -> f64 {
+        match (&shear, yplus) {
+            (Some(sh), Some(yp)) => (sh.first_height(p, yp) / first).min(1.0),
+            _ => 1.0,
+        }
+    };
+    if let (Some(sh), Some(yp)) = (&shear, yplus) {
+        let f: Vec<f64> = wall.points.iter().map(|&p| yplus_scale(p)).collect();
+        let thinned = f.iter().filter(|&&x| x < 0.999).count();
+        let min = f.iter().copied().fold(1.0, f64::min);
+        println!("y+ {yp} from the wall shear of {} (nu {:e}): {thinned} of {} wall points get a thinner stack, down to {min:.2}", yplus_from.as_ref().unwrap().display(), sh.nu, f.len());
+    }
+    let (lay, lrep) = layers::grow_on_scaled(
+        &wall,
+        &layers::LayerSpec::from_settings(&settings),
+        &layered,
+        if shear.is_some() { Some(&yplus_scale) } else { None },
+    );
     let layer_mesh = layers::layer_mesh(&lay);
     step(
         "layers",
