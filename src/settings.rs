@@ -43,7 +43,9 @@ pub struct Advanced {
     /// hexcore buffer layers). Default 2.
     pub buffer_layers: u32,
     /// Finest cells left empty between the layer stack and the core, room
-    /// for the transition polyhedra (Fluent's peel layers). Default 1.
+    /// for the transition polyhedra (Fluent's peel layers). Default 2: one
+    /// cell of room left the polyhedra too cramped (77 degrees non-orthogonality
+    /// on the sphere, against 53 with two).
     pub peel_layers: u32,
     /// 2:1 rule across faces only, or faces, edges and corners. Default full.
     pub balance: BalanceKind,
@@ -57,7 +59,7 @@ impl Default for Advanced {
         Advanced {
             transition_ratio: 0.5,
             buffer_layers: 2,
-            peel_layers: 1,
+            peel_layers: 2,
             balance: BalanceKind::Full,
             surface_ratio: 1.0,
         }
@@ -227,7 +229,7 @@ mod tests {
         assert_eq!(z.coarse_level, 4);
         let target = z.top_layer_height / 0.5;
         assert!(z.wall_cell / target < 2f64.sqrt() && target / z.wall_cell < 2f64.sqrt());
-        assert!((z.keep_out - (z.stack_height + z.wall_cell)).abs() < 1e-15);
+        assert!((z.keep_out - (z.stack_height + 2.0 * z.wall_cell)).abs() < 1e-15);
     }
 
     #[test]

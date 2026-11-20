@@ -205,26 +205,38 @@ choice at the time.
   now.
 - *Treating a column folded round a concave sharp edge as one cell.* A
   thin folded slab is L-shaped whichever way it bends: 3000 bad faces.
-- *A wider gap, or stricter TetGen settings, to fix bad polyhedra.* Two wall
-  cells of room instead of one removes about a quarter of the faces whose
-  tet decomposition fails; three cells or better tets change almost
-  nothing. Most of those faces (87% on the sphere) touch the split cells on
-  the hex staircase, which is where the next quality work has to go.
+- *Stricter TetGen settings to fix bad polyhedra.* Changes almost nothing.
+  A wider gap does help, and two wall cells of room instead of one is the
+  default now (see below); three is no better than two.
+- *A row of cells on the hex staircase, with a smoothed outer surface.*
+  Each hex face extruded by most of a cell, the outer surface moved onto a
+  smooth level surface at a fixed distance from the layer top, and the
+  fill and dual built against that. It does what it promises on the
+  surface (out of 50,000 edges, 33,000 bent by more than 45 degrees
+  before, 58 after) and removes almost all split cells. But the mesh got
+  much worse: on the sphere, 136 degrees non-orthogonality and 86 failed
+  pyramids against 53 degrees and none. The reason is TetGen. Seen from the
+  gap, a smooth surface around it is slightly concave at every edge, and
+  with the boundary held fixed TetGen fills each of those shallow dents
+  with a flat tet whose corners all lie on the surface: 1488 tets below 10
+  degrees instead of 445. The flat terraces of the staircase, ugly as they
+  look, mesh far better. Worth another look once we have our own tet
+  mesher, which could put points on that surface.
 - *Pure minimax optimisation.* It does lower the worst face, but it lets
   everything else drift up towards it; the mean non-orthogonality got worse.
 
 ## Where things stand
 
-On the closed reference geometries the whole pipeline takes one and a half
-to four minutes, most of it in the quality pass, and the result passes
-`checkMesh` with its standard checks:
+On the closed reference geometries the whole pipeline takes one to four
+minutes, most of it in the quality pass. Apart from the cone's tip, the
+result passes `checkMesh` with its standard checks:
 
 | geometry | cells | max non-orthogonality | max skewness | checkMesh |
 |---|---|---|---|---|
-| sphere | 198k | 77° | 2.1 | OK |
-| blob | 222k | 61° | 2.1 | OK |
-| simpleCar | 149k | 65° | 2.8 | OK |
-| cone | 165k | 64° | 4.9 | three skewed faces at the apex |
+| sphere | 210k | 53° | 2.6 | OK |
+| blob | 234k | 63° | 2.4 | OK |
+| simpleCar | 157k | 60° | 2.8 | OK |
+| cone | 178k | 74° | 4.9 | five skewed faces and two failed pyramids at the apex |
 
 With `-allGeometry`, `checkMesh` also reports faces whose tet decomposition
 is poor (a few percent of all faces) and concave cells, mostly in the
@@ -263,8 +275,10 @@ at the wing tip.
 
 ## Roadmap
 
-1. Better polyhedra against the hex staircase (a regular first row of
-   cells against the hex faces, instead of the dual right up to them).
+1. Better polyhedra against the hex staircase. A smoothed row of cells on
+   it did not work with TetGen (see "Things we tried and dropped"); the
+   next idea is to let the dual merge the thin split cells at protruding
+   hex edges with their neighbours before the quality pass.
 2. A faster quality pass.
 3. Our own constrained tet mesher, with sliver removal, to replace TetGen.
 4. Sizing per part, so far-field walls stay coarse.

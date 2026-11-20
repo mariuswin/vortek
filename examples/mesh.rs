@@ -163,6 +163,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let fill = tetfill::run_tetgen(&boundary, &out.join("tetgen"), 1.3)?;
     let tet_mesh = tetfill::tet_mesh(&fill);
     step("gap fill", t, format!("{} tets", fill.tets.len()));
+    {
+        // Flat tets by where their corners come from: c core, l layer.
+        let mut flat: std::collections::BTreeMap<String, usize> = Default::default();
+        for (ti, tet) in fill.tets.iter().enumerate() {
+            if tetfill::tet_min_dihedral_deg(&fill, ti) < 10.0 {
+                let mut k: Vec<char> = tet
+                    .iter()
+                    .map(|&n| match fill.source[n as usize] {
+                        tetfill::Source::Core(_) => 'c',
+                        tetfill::Source::Layer(_) => 'l',
+                        tetfill::Source::Steiner => 's',
+                    })
+                    .collect();
+                k.sort();
+                *flat.entry(k.into_iter().collect()).or_insert(0) += 1;
+            }
+        }
+        println!("            tets under 10 deg by corners: {flat:?}");
+    }
 
     // 5. Turn tets and prisms into polyhedra and join everything.
     let t = Instant::now();
@@ -222,6 +241,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         println!("  by node kind of the two cells (c core, l layer top, s interior, * split): {nodes:?}");
+        let mut skew: std::collections::BTreeMap<String, usize> = Default::default();
+        for &f in &q.skew_faces {
+            let n = if f < mesh.neighbour.len() { label(mesh.neighbour[f]) } else { "boundary".into() };
+            let mut pair = [label(mesh.owner[f]), n];
+            pair.sort();
+            *skew.entry(format!("{} {}", dual::FACE_KINDS[drep.face_kind[f] as usize], pair.join("-"))).or_insert(0) += 1;
+        }
+        println!("  skewness over 4 by face and cells: {skew:?}");
     }
     if !q.bad_pyramid_faces.is_empty() || q.max_non_ortho_deg > 70.0 {
         // Where the trouble is: which kinds of cell meet at the bad faces,

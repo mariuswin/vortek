@@ -171,10 +171,10 @@ On the closed reference geometries, with default settings:
 
 | geometry | cells | max non-orthogonality | max skewness | `checkMesh` |
 |---|---|---|---|---|
-| sphere | 198k | 77° | 2.1 | OK |
-| blob | 222k | 61° | 2.1 | OK |
-| simpleCar | 149k | 65° | 2.8 | OK |
-| cone | 165k | 64° | 4.9 | three skewed faces at the tip |
+| sphere | 210k | 53° | 2.6 | OK |
+| blob | 234k | 63° | 2.4 | OK |
+| simpleCar | 157k | 60° | 2.8 | OK |
+| cone | 178k | 74° | 4.9 | five skewed faces and two failed pyramids at the tip |
 
 The mean non-orthogonality is around 10–12° in all of them; a 2:1 step
 between hexes always has about 25°, as it does in snappyHexMesh. That is

@@ -368,6 +368,7 @@ pub struct Quality {
     pub mean_skewness: f64,
     /// Faces above checkMesh's limit of 4.
     pub n_skew_4: usize,
+    pub skew_faces: Vec<usize>,
     /// Faces whose fan of triangles around the face centre does not face
     /// away from the owner centre and towards the neighbour centre: folded
     /// faces, and cells poking through faces (tangled geometry).
@@ -426,6 +427,7 @@ pub fn quality(mesh: &PolyMesh, g: &Geometry) -> Quality {
         q.max_skewness = q.max_skewness.max(skew);
         if skew > 4.0 {
             q.n_skew_4 += 1;
+            q.skew_faces.push(f);
         }
     }
     q.mean_skewness = ssum / mesh.faces.len().max(1) as f64;

@@ -362,8 +362,14 @@ pub fn tet_mesh(fill: &TetFill) -> PolyMesh {
 
 /// Smallest dihedral angle over all tets, in degrees.
 pub fn min_dihedral_deg(fill: &TetFill) -> f64 {
+    (0..fill.tets.len()).map(|t| tet_min_dihedral_deg(fill, t)).fold(180.0, f64::min)
+}
+
+/// Smallest dihedral angle of one tet.
+pub fn tet_min_dihedral_deg(fill: &TetFill, t: usize) -> f64 {
     let mut worst = 180.0f64;
-    for t in &fill.tets {
+    {
+        let t = &fill.tets[t];
         let p: Vec<[f64; 3]> = t.iter().map(|&v| fill.points[v as usize]).collect();
         for (i, j) in [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)] {
             // Edge (i, j); the other two vertices span the two faces.
