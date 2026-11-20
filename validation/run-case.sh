@@ -72,5 +72,11 @@ else
         exit 1
     fi
 fi
-echo "drag coefficient: $(awk '!/^#/ {cd = $2} END {print cd}' postProcessing/forceCoeffs/0/coefficient.dat)"
+# Steady solvers on a bluff body's wake keep oscillating a little: the mean
+# over the last third of the iterations is the number to compare.
+awk '!/^#/ {n++; t[n] = $1; cd[n] = $2} END {
+    from = int(2 * n / 3) + 1; s = 0; lo = 1e300; hi = -1e300
+    for (i = from; i <= n; i++) { s += cd[i]; if (cd[i] < lo) lo = cd[i]; if (cd[i] > hi) hi = cd[i] }
+    printf "drag coefficient: %.4f (mean of iterations %d to %d; %.4f to %.4f; last %.4f)\n", s / (n - from + 1), t[from], t[n], lo, hi, cd[n]
+}' postProcessing/forceCoeffs/0/coefficient.dat
 echo "open $run/case.foam in ParaView"
