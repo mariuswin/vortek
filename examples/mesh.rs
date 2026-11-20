@@ -1,6 +1,6 @@
 //! Mesh one closed surface, start to finish.
 //!
-//!     cargo run --release --example mesh -- <geometry> [first_layer_height] [--inside x,y,z] [--layers part,part] [--peel n] [--domain n] [--bare-coarsening n] [--tilt x] [--out name] [--no-optimise]
+//!     cargo run --release --example mesh -- <geometry> [first_layer_height] [--inside x,y,z] [--layers part,part] [--peel n] [--domain n] [--bare-coarsening n] [--tilt x] [--refine-from run [--refine-factor f]] [--out name] [--no-optimise]
 //!
 //! `<geometry>` is either a path to an STL file (ascii or binary, plain or
 //! gzipped) or the name of one of the reference geometries in
@@ -44,12 +44,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut bare_coarsening: Option<u32> = None;
     let mut out_name: Option<String> = None;
     let mut tilt: Option<f64> = None;
+    let mut refine_from: Option<std::path::PathBuf> = None;
+    let mut refine_factor = 2.0;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         if a == "--layers" {
             layer_parts = Some(it.next().unwrap_or_default().split(',').map(|x| x.trim().to_string()).collect::<Vec<_>>());
         } else if a == "--peel" {
             peel = Some(it.next().unwrap_or_default().parse()?);
+        } else if a == "--refine-from" {
+            refine_from = it.next().map(std::path::PathBuf::from);
+        } else if a == "--refine-factor" {
+            refine_factor = it.next().unwrap_or_default().parse()?;
         } else if a == "--tilt" {
             tilt = Some(it.next().unwrap_or_default().parse()?);
         } else if a == "--out" {
@@ -69,15 +75,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let Some(geometry) = args.first() else {
-        eprintln!("usage: mesh <stl file or reference name> [first_layer_height] [--inside x,y,z] [--layers part,part] [--peel n] [--domain n] [--bare-coarsening n] [--tilt x] [--out name] [--no-optimise]");
+        eprintln!("usage: mesh <stl file or reference name> [first_layer_height] [--inside x,y,z] [--layers part,part] [--peel n] [--domain n] [--bare-coarsening n] [--tilt x] [--refine-from run [--refine-factor f]] [--out name] [--no-optimise]");
         std::process::exit(2);
     };
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let (path, name) = resolve(root, geometry)?;
+    // A refined mesh does not overwrite the one it was refined from, unless
+    // asked to by name.
     let name = match (out_name, domain_factor) {
         (Some(n), _) => n,
-        (None, Some(d)) => format!("{name}_domain{d}"),
-        (None, None) => name,
+        (None, d) => {
+            let base = match d {
+                Some(d) => format!("{name}_domain{d}"),
+                None => name,
+            };
+            if refine_from.is_some() { format!("{base}_refined") } else { base }
+        }
     };
     let out = root.join("tests/output").join(&name);
     std::fs::create_dir_all(&out)?;
@@ -164,7 +177,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let layered_bvh = TriangleBvh::build(&part_surface(true));
     let bare_bvh = TriangleBvh::build(&part_surface(false));
-    let mut tree = classify::refine_near_surfaces(&domain, &layered_bvh, Some(&bare_bvh), &sizing);
+    let field = match &refine_from {
+        Some(run) => {
+            let f = hexcoremesher::refine::SizeField::from_run(run, domain.min, domain.size(), sizing.wall_level, sizing.wall_cell, refine_factor)?;
+            println!("refinement from {}: {}", run.display(), f.report);
+            Some(f)
+        }
+        None => None,
+    };
+    let mut tree = classify::refine_near_surfaces(&domain, &layered_bvh, Some(&bare_bvh), field.as_ref(), &sizing);
     let cut = classify::mark_cut(&tree, &wall_bvh);
     let corner = [domain.min[0] + 0.01 * size, domain.min[1] + 0.01 * size, domain.min[2] + 0.01 * size];
     let material_point = inside.unwrap_or(corner);

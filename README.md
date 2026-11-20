@@ -219,6 +219,35 @@ summary in `tests/output/run-all.log`.
   our own (`examples/drivaer_in_box.rs`; the geometry is downloaded by
   `tests/reference/geometries/fetch_drivaer.sh`). Not run yet.
 
+## Refinement from a solution
+
+A first solution on a coarse mesh tells where the mesh should be finer. The
+mesher reads the velocity gradient of a finished OpenFOAM run and refines
+the hex core where `|grad U|` times the cell size is large, so that it ends
+up about the same everywhere (the criterion that worked best in a
+comparison of refinement rules for steady RANS), then builds the whole
+mesh again:
+
+```sh
+validation/export-fields.sh tests/output/sphere-re100       # C, V, grad(U) as text
+cargo run --release --example mesh -- sphere --domain 20 --refine-from tests/output/sphere-re100
+```
+
+Use the same arguments as for the first mesh, plus `--refine-from <run>`;
+`--refine-factor f` sets how many times more cells to aim for (default 2).
+The result goes to `<name>_refined` (or `--out <name>`). Only the hex core
+is refined, down to the size of the cells next to the gap; the layers and
+the transition stay as they are.
+
+On the sphere at Re = 100 (see `validation/sphere-re100`):
+
+| mesh | cells | drag coefficient | recirculation length / D |
+|---|---|---|---|
+| default | 141k | 1.107 | 0.66 |
+| refined once | 254k | 1.090 | 0.83 |
+| refined twice | 513k | 1.090 | 0.84 |
+| Johnson & Patel (1999) | | 1.09 | 0.88 |
+
 ## Limitations
 
 - Closed surfaces only, with the flow either outside or inside them. An

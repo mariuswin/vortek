@@ -1,0 +1,209 @@
+//! Refinement from a solution: read the velocity gradient of a finished
+//! run and turn it into a target cell size for remeshing.
+//!
+//! The criterion is the one that came out best in the user's comparison of
+//! refinement rules for steady RANS (velocity gradient times cell size,
+//! `|grad U| * sqrt(A)` in 2D): a cell is too big where the velocity
+//! changes a lot across it. Here, in 3D, the indicator of a cell is
+//! `|grad U| h` with `h` the cube root of its volume, and the target size
+//! makes it the same everywhere: `h_target = eps / |grad U|`, never below
+//! the finest hex cell. `eps` is chosen so that the number of cells grows
+//! by a given factor. Only refinement: cells already smaller than their
+//! target stay as they are.
+//!
+//! The fields come from OpenFOAM's `postProcess` as text (cell centres
+//! `C`, volumes `V`, `grad(U)`); `validation/export-fields.sh` writes them.
+
+use crate::HashMap;
+use std::path::Path;
+
+#[derive(Debug)]
+pub enum FieldError {
+    Io(std::io::Error),
+    Format(String),
+}
+
+impl std::fmt::Display for FieldError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FieldError::Io(e) => write!(f, "{e}"),
+            FieldError::Format(s) => write!(f, "{s}"),
+        }
+    }
+}
+
+impl std::error::Error for FieldError {}
+
+/// The values of an OpenFOAM volume field in text form, `n` numbers per
+/// cell (1 scalar, 3 vector, 9 tensor).
+pub fn read_internal_field(path: &Path, n: usize) -> Result<Vec<f64>, FieldError> {
+    let text = std::fs::read_to_string(path).map_err(FieldError::Io)?;
+    let bad = |what: &str| FieldError::Format(format!("{}: {what}", path.display()));
+    let start = text.find("internalField").ok_or_else(|| bad("no internalField"))?;
+    let rest = &text[start + "internalField".len()..];
+    let rest = rest.trim_start();
+    if rest.starts_with("uniform") {
+        return Err(bad("uniform field, nothing to refine on"));
+    }
+    // nonuniform List<type> <count> ( ... )
+    let open = rest.find('(').ok_or_else(|| bad("no list"))?;
+    let count: usize = rest[..open]
+        .split_whitespace()
+        .last()
+        .and_then(|w| w.parse().ok())
+        .ok_or_else(|| bad("no list length"))?;
+    let mut values = Vec::with_capacity(count * n);
+    let body = &rest[open + 1..];
+    for tok in body.split(|c: char| c.is_whitespace() || c == '(' || c == ')') {
+        if values.len() == count * n {
+            break;
+        }
+        if tok.is_empty() {
+            continue;
+        }
+        values.push(tok.parse::<f64>().map_err(|_| bad(&format!("not a number: {tok}")))?);
+    }
+    if values.len() != count * n {
+        return Err(bad(&format!("expected {} numbers, found {}", count * n, values.len())));
+    }
+    Ok(values)
+}
+
+/// The latest time directory of a run that has the exported fields.
+pub fn latest_time_with_fields(run: &Path) -> Option<std::path::PathBuf> {
+    let mut times: Vec<(f64, std::path::PathBuf)> = std::fs::read_dir(run)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let t: f64 = name.parse().ok()?;
+            Some((t, e.path()))
+        })
+        .filter(|(_, p)| p.join("C").is_file() && p.join("V").is_file() && p.join("grad(U)").is_file())
+        .collect();
+    times.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    times.pop().map(|(_, p)| p)
+}
+
+/// Target cell sizes at points, binned per octree level so that the octree
+/// can ask "what is the smallest target inside this cell?" in one lookup.
+pub struct SizeField {
+    origin: [f64; 3],
+    root_size: f64,
+    /// Per level: smallest target among the samples in each cell.
+    levels: Vec<HashMap<[u32; 3], f64>>,
+    pub report: RefineReport,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RefineReport {
+    pub samples: usize,
+    pub eps: f64,
+    /// Cells the old mesh had, and about how many it would have with the
+    /// target sizes (before octree levels round them).
+    pub cells_before: usize,
+    pub cells_estimate: f64,
+    /// Samples whose target is below their current size.
+    pub refined_samples: usize,
+}
+
+impl std::fmt::Display for RefineReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} cells of the old mesh, {} of them to be refined; |grad U| h = {:.3e} everywhere, about {:.0} cells",
+            self.samples, self.refined_samples, self.eps, self.cells_estimate
+        )
+    }
+}
+
+impl SizeField {
+    /// From the exported fields of `run` (latest time that has them), for
+    /// an octree with this root cube and finest level. Cells grow in
+    /// number by about `factor`; no target goes below `min_size`.
+    pub fn from_run(run: &Path, origin: [f64; 3], root_size: f64, max_level: u32, min_size: f64, factor: f64) -> Result<SizeField, FieldError> {
+        let time = latest_time_with_fields(run).ok_or_else(|| {
+            FieldError::Format(format!("{}: no time directory with C, V and grad(U); run validation/export-fields.sh on it first", run.display()))
+        })?;
+        let c = read_internal_field(&time.join("C"), 3)?;
+        let v = read_internal_field(&time.join("V"), 1)?;
+        let g = read_internal_field(&time.join("grad(U)"), 9)?;
+        let n = v.len();
+        if c.len() != 3 * n || g.len() != 9 * n {
+            return Err(FieldError::Format("C, V and grad(U) have different lengths".into()));
+        }
+        let grad: Vec<f64> = (0..n).map(|i| g[9 * i..9 * i + 9].iter().map(|x| x * x).sum::<f64>().sqrt()).collect();
+        let h: Vec<f64> = v.iter().map(|&x| x.max(0.0).cbrt()).collect();
+        // Cells for a given eps: each cell becomes (h / target)^3 cells,
+        // at least the one it is.
+        let target = |eps: f64, i: usize| if grad[i] > 0.0 { (eps / grad[i]).max(min_size) } else { f64::INFINITY };
+        let count = |eps: f64| (0..n).map(|i| (h[i] / target(eps, i)).powi(3).max(1.0)).sum::<f64>();
+        let want = factor.max(1.0) * n as f64;
+        // Bisection in log space: count falls as eps grows.
+        let (mut lo, mut hi) = (1e-12f64, 1e12f64);
+        for _ in 0..200 {
+            let mid = (lo * hi).sqrt();
+            if count(mid) > want {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let eps = hi;
+        let mut report = RefineReport { samples: n, eps, cells_before: n, cells_estimate: count(eps), refined_samples: 0 };
+        let mut levels: Vec<HashMap<[u32; 3], f64>> = vec![HashMap::default(); max_level as usize + 1];
+        for i in 0..n {
+            let t = target(eps, i);
+            if t >= h[i] {
+                continue;
+            }
+            report.refined_samples += 1;
+            let p = [c[3 * i], c[3 * i + 1], c[3 * i + 2]];
+            for (l, map) in levels.iter_mut().enumerate() {
+                let Some(key) = key_at(origin, root_size, l as u32, p) else { break };
+                let e = map.entry(key).or_insert(f64::INFINITY);
+                *e = e.min(t);
+            }
+        }
+        Ok(SizeField { origin, root_size, levels, report })
+    }
+
+    /// Smallest target among the samples inside the octree cell at `level`
+    /// that contains `centre` (model coordinates).
+    pub fn min_target(&self, level: u32, centre: [f64; 3]) -> f64 {
+        let Some(map) = self.levels.get(level as usize) else { return f64::INFINITY };
+        key_at(self.origin, self.root_size, level, centre).and_then(|k| map.get(&k).copied()).unwrap_or(f64::INFINITY)
+    }
+}
+
+fn key_at(origin: [f64; 3], root_size: f64, level: u32, p: [f64; 3]) -> Option<[u32; 3]> {
+    let cells = (1u64 << level) as f64;
+    let mut k = [0u32; 3];
+    for i in 0..3 {
+        let u = (p[i] - origin[i]) / root_size * cells;
+        if !(u >= 0.0 && u < cells) {
+            return None;
+        }
+        k[i] = u as u32;
+    }
+    Some(k)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_an_openfoam_list() {
+        let dir = std::env::temp_dir().join(format!("hcm-field-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("U");
+        std::fs::write(
+            &p,
+            "FoamFile { class volVectorField; }\ndimensions [0 1 -1 0 0 0 0];\n\ninternalField   nonuniform List<vector> \n2\n(\n(1 2 3)\n(4.5 -6e-1 7)\n)\n;\nboundaryField { }\n",
+        )
+        .unwrap();
+        assert_eq!(read_internal_field(&p, 3).unwrap(), vec![1.0, 2.0, 3.0, 4.5, -0.6, 7.0]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

@@ -8,9 +8,12 @@
 # the physical ones on most machines). Uses simpleFoam from the path, or
 # OpenFOAM's `openfoam` launcher if that is what is installed.
 set -e
-template="$1"
-mesh="$2"
-run="$3"
+[ $# -eq 3 ] || { echo "usage: run-case.sh <case template dir> <mesh dir> <run dir>" >&2; exit 1; }
+# Absolute paths: the script changes directory on the way.
+abs() { case "$1" in /*) echo "$1" ;; *) echo "$(pwd)/$1" ;; esac; }
+template="$(abs "$1")"
+mesh="$(abs "$2")"
+run="$(abs "$3")"
 np="${NP:-$(( $(getconf _NPROCESSORS_ONLN) / 2 ))}"
 [ "$np" -ge 1 ] || np=1
 

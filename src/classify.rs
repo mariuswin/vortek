@@ -81,12 +81,21 @@ fn box_closer_than(bvh: &TriangleBvh, bbox: &Aabb, limit: f64) -> bool {
 /// it comes closer than `keep_out + b * (s - h_W)`. The distance used is a
 /// lower bound, so bands come out a little wider, never narrower.
 pub fn refine_near_surface(root: &Aabb, bvh: &TriangleBvh, sizing: &crate::settings::Sizing) -> Octree {
-    refine_near_surfaces(root, bvh, None, sizing)
+    refine_near_surfaces(root, bvh, None, None, sizing)
 }
 
 /// `refine_near_surface`, with walls that carry no layers (`bare`) only
 /// refined down to the coarser `bare_level`.
-pub fn refine_near_surfaces(root: &Aabb, layered: &TriangleBvh, bare: Option<&TriangleBvh>, sizing: &crate::settings::Sizing) -> Octree {
+///
+/// With a `field` (refinement from a solution), a cell is also split while
+/// it is bigger than the smallest target size inside it.
+pub fn refine_near_surfaces(
+    root: &Aabb,
+    layered: &TriangleBvh,
+    bare: Option<&TriangleBvh>,
+    field: Option<&crate::refine::SizeField>,
+    sizing: &crate::settings::Sizing,
+) -> Octree {
     let b = sizing.buffer_layers as f64;
     let mut tree = crate::octree::build(root, sizing.wall_level, |t, c| {
         if c.level() < sizing.coarse_level {
@@ -96,6 +105,11 @@ pub fn refine_near_surfaces(root: &Aabb, layered: &TriangleBvh, bare: Option<&Tr
         let bb = t.cell_bbox(c);
         if box_closer_than(layered, &bb, sizing.keep_out + b * (s - sizing.wall_cell)) {
             return true;
+        }
+        if let Some(field) = field {
+            if s > field.min_target(c.level(), bb.center()) {
+                return true;
+            }
         }
         match bare {
             Some(bare) if c.level() < sizing.bare_level => {

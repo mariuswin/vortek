@@ -156,6 +156,27 @@ letting the pattern search of the quality pass loose on these points. It
 gets the angle down to 3 degrees, by moving every point its own way; the
 result is a jumble no two cells of which look alike.)
 
+**Refinement from a solution** (`refine`). After a first run, the mesh
+can be built again with the hex core refined where the flow needs it. The
+criterion is the one that came out best in a comparison of refinement rules
+for steady RANS (splitting cells with the largest `|grad U| sqrt(A)`, in
+2D): per cell of the old mesh the indicator `|grad U| h`, `h` the cube root
+of its volume, and a target size `eps / |grad U|` that would make it the
+same everywhere, never below the cells next to the gap. `eps` is found by
+bisection so that the cell count grows by a given factor (2 by default).
+The targets are binned per octree level (smallest per cell), and the
+octree splits every cell bigger than the smallest target inside it; the
+2:1 balance grades the rest. Only refinement: nothing gets coarser than
+the first mesh. The old run's cell centres, volumes and velocity gradient
+come from OpenFOAM's `postProcess` as text (`validation/export-fields.sh`);
+nothing else of the old mesh is needed, so the new one may differ in
+anything but the domain.
+
+On the sphere at Re = 100 one pass (141k to 254k cells) brought the
+recirculation length from 25% short to 6% short and the drag onto the
+literature value; a second (513k) to 4%. What is left is likely next to the
+wall, which this does not refine (layers and transition keep their size).
+
 **8. Write** (`foam`). An OpenFOAM polyMesh in ascii, with minimal
 `system/` files so that `checkMesh` and ParaView work straight away.
 

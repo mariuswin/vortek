@@ -28,7 +28,23 @@ box, `linearUpwind` for U.
 
 The solution settles within 500 iterations, residuals below 1e-8.
 
-Drag is within 1.5%. The recirculation bubble is 25% short. The mesh is
+Refined from its own solution (see "Refinement from a solution" in the
+main README), once and twice:
+
+| mesh | cells | drag coefficient | recirculation length / D |
+|---|---|---|---|
+| default | 141k | 1.107 | 0.66 |
+| refined once | 254k | 1.090 | 0.83 |
+| refined twice | 513k | 1.090 | 0.84 |
+
+```sh
+validation/export-fields.sh tests/output/sphere-re100
+cargo run --release --example mesh -- sphere --domain 20 --refine-from tests/output/sphere-re100
+../run-case.sh . ../../tests/output/sphere_domain20_refined/mesh ../../tests/output/sphere-re100-refined
+```
+
+On the default mesh drag is within 1.5% and the recirculation bubble 25%
+short. The mesh is
 refined towards the wall only, so the hexes behind the sphere coarsen
 quickly and the wake gets a handful of cells; a refinement region along the
 wake, or adaptation from this solution, is the obvious next step. The

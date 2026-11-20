@@ -44,13 +44,14 @@ volume term in the quality pass, are the two ideas not tried yet.
 
 ## Open, roughly by payoff
 
-- **Wake refinement / sizing per region.** The sphere's recirculation
-  bubble comes out 25% short because the octree only refines towards
-  walls. A refinement box (or a size field read from a coarse solution,
-  which the user wants for adaptation later; see the user's study of
-  refinement rules in their blog notes) is the next sizing feature. Keep
-  the boundary layer in prisms; y+ based first-layer heights per region
-  should come from the layers' per-vertex thickness factor, which exists.
+- **Refinement from a solution** works for the hex core (`refine.rs`,
+  `--refine-from`, README "Refinement from a solution"): the sphere's
+  wake went from 25% to 4% short in two passes. Next steps: refine the
+  transition too (a size field for TetGen), y+ based first-layer heights
+  from the wall shear stress of the first run (the layers have a
+  per-vertex thickness factor already), and other indicators (the user's
+  study found gradient sizing best for RANS; a Hessian or adjoint
+  indicator would be the next thing to compare).
 - **Walls without layers** are coarsened by whole octree levels only
   (`--bare-coarsening`), off by default because in the tight ONERA box it
   costs quality next to the wing, and because a large fine zone on a plane
