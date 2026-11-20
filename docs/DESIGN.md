@@ -331,8 +331,14 @@ leading edge at the tip.
 - **Cells at corners where three fans meet are bent** (the boxy corners of
   the car); their faces are most of the layer faces checkMesh
   `-allGeometry` still flags.
-- **Every wall is refined to the same size**, so a large box costs many
-  cells along its walls.
+- **Sizing is per kind of wall, not per part.** Walls without layers can
+  be made coarser by whole octree levels (`advanced.bare_coarsening`); the
+  wall remesher then grades from the body's size to theirs, holding the
+  fine size for a keep-out distance where the two meet so that sliding
+  layer columns have room. Off by default: in the tight ONERA box it costs
+  quality next to the wing (112 against 79 degrees), and a large fine
+  zone on a symmetry plane made of long sliver triangles made the remesher
+  churn without settling. Wind tunnels round a car need it.
 - **TetGen is an external dependency.** It is AGPL, so it is called as a
   separate program and never linked. Our own constrained tet mesher is the
   biggest item on the list.
@@ -354,7 +360,8 @@ leading edge at the tip.
    hex edges with their neighbours before the quality pass.
 2. A faster quality pass.
 3. Our own constrained tet mesher, with sliver removal, to replace TetGen.
-4. Sizing per part, so far-field walls stay coarse.
+4. Sizing per part and per region (a wake box), so far-field walls stay
+   coarse without hurting the body, and so a wake can be refined.
 5. Layer termination where compression is not enough.
 6. Coarser wall triangles on flat regions.
 7. Parallel octree and dual.

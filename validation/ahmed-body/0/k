@@ -1,0 +1,21 @@
+FoamFile
+{
+    version     2.0;
+    format      ascii;
+    class       volScalarField;
+    object      k;
+}
+
+// 0.5% turbulence at 40 m/s.
+dimensions      [0 2 -2 0 0 0 0];
+internalField   uniform 0.06;
+boundaryField
+{
+    inlet   { type fixedValue; value uniform 0.06; }
+    outlet  { type inletOutlet; inletValue uniform 0.06; value uniform 0.06; }
+    // The octree's own boundary: empty for internal flow.
+    domain  { type zeroGradient; }
+    walls   { type slip; }
+    floor   { type kqRWallFunction; value uniform 0.06; }
+    "(body|stilts)" { type kqRWallFunction; value uniform 0.06; }
+}

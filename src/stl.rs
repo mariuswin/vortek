@@ -145,8 +145,16 @@ fn read_ascii(bytes: &[u8]) -> Result<(TriSurface, LoadStats), StlError> {
                     if t == "facet" || t == "endsolid" {
                         break;
                     }
-                    words.push(t);
                     tokens.next();
+                    if t == "color" {
+                        // Some writers add a colour: three numbers, not
+                        // part of the name.
+                        for _ in 0..3 {
+                            tokens.next();
+                        }
+                        continue;
+                    }
+                    words.push(t);
                 }
                 let name = if words.is_empty() { format!("part{}", stats.part_names.len()) } else { words.join("_") };
                 part = Some(match stats.part_names.iter().position(|n| *n == name) {

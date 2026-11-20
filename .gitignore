@@ -15,3 +15,7 @@
 *.swp
 *~
 .DS_Store
+
+# Too large to keep, fetched by tests/reference/geometries/fetch_drivaer.sh
+/tests/reference/geometries/drivaer_notchback.stl.gz
+/tests/reference/geometries/drivaer_box.stl.gz

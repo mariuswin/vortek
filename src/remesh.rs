@@ -46,6 +46,14 @@ pub struct RemeshSettings {
     /// Smallest edge length in tight bends, as a fraction of the target.
     /// Default 1/8; 1 gives a uniform mesh.
     pub min_size_ratio: f64,
+    /// Target per part, for `remesh_parts` (empty: `target` everywhere).
+    /// Where parts of different targets meet, the edges grade from one to
+    /// the other.
+    pub part_target: Vec<f64>,
+    /// Where parts of different targets meet, the finer size holds this far
+    /// into the coarser part before it starts to grow (room for layer
+    /// columns sliding along an unlayered part).
+    pub fine_near: f64,
 }
 
 impl RemeshSettings {
@@ -55,6 +63,8 @@ impl RemeshSettings {
             iterations: 10,
             feature_angle_deg: 45.0,
             min_size_ratio: 0.125,
+            part_target: Vec::new(),
+            fine_near: 0.0,
         }
     }
 }
@@ -195,8 +205,25 @@ struct Work {
     feat: HashSet<(u32, u32)>,
     /// Target edge length at each vertex.
     size: Vec<f64>,
-    /// Target length per input triangle, looked up through the input BVH.
-    tri_size: Vec<f64>,
+    /// Target length at the input's vertices and the input's triangles,
+    /// looked up through the input BVH: inside a triangle the size grows
+    /// away from each corner as fast as the grading allows.
+    in_size: Vec<f64>,
+    in_points: Vec<[f64; 3]>,
+    in_tris: Vec<[u32; 3]>,
+    /// ... never above the target of the triangle's part.
+    in_tri_target: Vec<f64>,
+    /// Whether parts have different targets. Only then does the size grow
+    /// inside an input triangle; with one target everywhere a triangle
+    /// takes the smallest size of its corners, which keeps a trailing edge
+    /// on a symmetry plane well resolved.
+    graded: bool,
+    /// Points where parts of different targets meet, with the finer
+    /// target, binned on a grid of cell `border_cell`: within `fine_near`
+    /// of them the size holds, then grows.
+    border: HashMap<[i64; 3], Vec<([f64; 3], f64)>>,
+    border_cell: f64,
+    fine_near: f64,
 }
 
 /// Summary of a remeshed surface, against the target length.
@@ -305,16 +332,62 @@ pub fn remesh_parts(input: &TriSurface, parts: &[u32], settings: &RemeshSettings
         }
     }
 
-    let vsize = curvature_sizes(&welded, &adj, &feat, l, settings.min_size_ratio);
-    let tri_size: Vec<f64> = welded.tris.iter().map(|t| t.iter().map(|&v| vsize[v as usize]).fold(l, f64::min)).collect();
+    let mut vtarget = vec![f64::INFINITY; welded.points.len()];
+    for (t, tri) in welded.tris.iter().enumerate() {
+        let target = settings.part_target.get(welded_parts[t] as usize).copied().unwrap_or(l);
+        for &v in tri {
+            vtarget[v as usize] = vtarget[v as usize].min(target);
+        }
+    }
+    for x in &mut vtarget {
+        if !x.is_finite() {
+            *x = l;
+        }
+    }
+    let vsize = curvature_sizes(&welded, &adj, &feat, &vtarget, settings.min_size_ratio * l);
+
     let mut w = Work {
         pos: welded.points.clone(),
         kind: vec![Kind::Smooth; welded.points.len()],
         tris: welded.tris.clone(),
         feat,
-        size: vsize,
-        tri_size,
+        size: vsize.clone(),
+        in_size: vsize,
+        in_points: welded.points.clone(),
+        in_tris: welded.tris.clone(),
+        graded: settings.part_target.iter().any(|&t| t != settings.part_target.first().copied().unwrap_or(l)),
+        border: HashMap::default(),
+        border_cell: 1.0,
+        fine_near: settings.fine_near,
+        in_tri_target: (0..welded.tris.len()).map(|t| settings.part_target.get(welded_parts[t] as usize).copied().unwrap_or(l)).collect(),
     };
+    if settings.fine_near > 0.0 {
+        let mut lo = vec![f64::INFINITY; welded.points.len()];
+        let mut hi = vec![0.0f64; welded.points.len()];
+        for (t, tri) in welded.tris.iter().enumerate() {
+            let target = settings.part_target.get(welded_parts[t] as usize).copied().unwrap_or(l);
+            for &v in tri {
+                lo[v as usize] = lo[v as usize].min(target);
+                hi[v as usize] = hi[v as usize].max(target);
+            }
+        }
+        let coarsest = settings.part_target.iter().copied().fold(l, f64::max);
+        // Beyond this a border point cannot matter any more.
+        w.border_cell = settings.fine_near + coarsest / SIZE_GRADING;
+        // One point per half target is plenty.
+        let mut seen: HashSet<[i64; 3]> = HashSet::default();
+        for v in 0..welded.points.len() {
+            if hi[v] > lo[v] {
+                let p = welded.points[v];
+                if seen.insert(cell_of(p, 0.5 * l)) {
+                    // The part's target, not a local curvature refinement:
+                    // a leading edge on the border must not make the
+                    // whole neighbourhood that fine.
+                    w.border.entry(cell_of(p, w.border_cell)).or_default().push((p, lo[v]));
+                }
+            }
+        }
+    }
     w.classify_vertices();
     w.mark_extra_corners(&adj, settings.feature_angle_deg.to_radians());
 
@@ -454,7 +527,39 @@ impl Work {
     }
 
     fn size_at(&self, bvh: &TriangleBvh, p: [f64; 3]) -> f64 {
-        bvh.closest_point(p).map_or(f64::INFINITY, |h| self.tri_size[h.tri])
+        bvh.closest_point(p).map_or(f64::INFINITY, |h| {
+            if !self.graded {
+                return self.in_tris[h.tri].iter().map(|&v| self.in_size[v as usize]).fold(self.in_tri_target[h.tri], f64::min);
+            }
+            self.in_tris[h.tri]
+                .iter()
+                .map(|&v| self.in_size[v as usize] + SIZE_GRADING * norm(sub(h.point, self.in_points[v as usize])))
+                .fold(self.in_tri_target[h.tri], f64::min)
+                .min(self.border_size(h.point))
+        })
+    }
+
+    /// Size from the nearest border points between parts of different
+    /// targets: their own size within `fine_near`, then growing.
+    fn border_size(&self, p: [f64; 3]) -> f64 {
+        if self.border.is_empty() {
+            return f64::INFINITY;
+        }
+        let c = cell_of(p, self.border_cell);
+        let mut best = f64::INFINITY;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    if let Some(list) = self.border.get(&[c[0] + dx, c[1] + dy, c[2] + dz]) {
+                        for &(q, s) in list {
+                            let d = (norm(sub(p, q)) - self.fine_near).max(0.0);
+                            best = best.min(s + SIZE_GRADING * d);
+                        }
+                    }
+                }
+            }
+        }
+        best
     }
 
     fn refresh_sizes(&mut self, bvh: &TriangleBvh) {
@@ -854,18 +959,19 @@ impl Work {
     }
 }
 
+fn cell_of(p: [f64; 3], h: f64) -> [i64; 3] {
+    [(p[0] / h).floor() as i64, (p[1] / h).floor() as i64, (p[2] / h).floor() as i64]
+}
+
 /// Target edge length per input vertex: `CURVATURE_ANGLE` over the
 /// curvature along each smooth edge (the turn of the vertex normals over
 /// its length; triangle normals are too noisy on sliver-ridden STL
 /// files), clamped to `[min_ratio, 1] * target`
 /// and graded by `SIZE_GRADING`. Sharp edges are features and say nothing
 /// about curvature.
-fn curvature_sizes(s: &TriSurface, adj: &Adj, feat: &HashSet<(u32, u32)>, target: f64, min_ratio: f64) -> Vec<f64> {
-    let floor = (min_ratio * target).min(target);
-    let mut size = vec![target; s.points.len()];
-    if floor >= target {
-        return size;
-    }
+fn curvature_sizes(s: &TriSurface, adj: &Adj, feat: &HashSet<(u32, u32)>, target: &[f64], floor: f64) -> Vec<f64> {
+    let mut size = target.to_vec();
+    let curvature = target.iter().any(|&t| floor < t);
     let p = |v: u32| s.points[v as usize];
     // Angle-weighted vertex normals; vertices on sharp edges have none
     // that means anything.
@@ -897,7 +1003,10 @@ fn curvature_sizes(s: &TriSurface, adj: &Adj, feat: &HashSet<(u32, u32)>, target
         if turn < 1e-6 {
             continue;
         }
-        let h = (CURVATURE_ANGLE * norm(sub(p(b), p(a))) / turn).clamp(floor, target);
+        if !curvature {
+            break;
+        }
+        let h = (CURVATURE_ANGLE * norm(sub(p(b), p(a))) / turn).max(floor);
         for v in [a, b] {
             size[v as usize] = size[v as usize].min(h);
         }
@@ -909,7 +1018,7 @@ fn curvature_sizes(s: &TriSurface, adj: &Adj, feat: &HashSet<(u32, u32)>, target
         nb[b as usize].push(a);
     }
     let mut heap: std::collections::BinaryHeap<(std::cmp::Reverse<u64>, u32)> =
-        (0..s.points.len() as u32).filter(|&v| size[v as usize] < target).map(|v| (std::cmp::Reverse(size[v as usize].to_bits()), v)).collect();
+        (0..s.points.len() as u32).map(|v| (std::cmp::Reverse(size[v as usize].to_bits()), v)).collect();
     while let Some((std::cmp::Reverse(bits), v)) = heap.pop() {
         if f64::from_bits(bits) > size[v as usize] {
             continue;

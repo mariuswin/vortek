@@ -1,0 +1,21 @@
+FoamFile
+{
+    version     2.0;
+    format      ascii;
+    class       volScalarField;
+    object      omega;
+}
+
+// Length scale 1 cm.
+dimensions      [0 0 -1 0 0 0 0];
+internalField   uniform 45;
+boundaryField
+{
+    inlet   { type fixedValue; value uniform 45; }
+    outlet  { type inletOutlet; inletValue uniform 45; value uniform 45; }
+    // The octree's own boundary: empty for internal flow.
+    domain  { type zeroGradient; }
+    walls   { type slip; }
+    floor   { type omegaWallFunction; value uniform 45; }
+    car { type omegaWallFunction; value uniform 45; }
+}

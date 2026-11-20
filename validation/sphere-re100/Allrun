@@ -1,17 +1,36 @@
 #!/bin/sh
 # Laminar flow round the unit sphere at Re = 100, on a mesh from
 #     cargo run --release --example mesh -- sphere --domain 20
-# Needs OpenFOAM in the path. Runs in tests/output/sphere-re100, so the
-# repository stays clean.
+# Runs in tests/output/sphere-re100, so the repository stays clean. Uses
+# simpleFoam from the path, or OpenFOAM's `openfoam` launcher if that is
+# what is installed.
 set -e
 here="$(cd "$(dirname "$0")" && pwd)"
-root="$here/../.."
+root="$(cd "$here/../.." && pwd)"
 mesh="$root/tests/output/sphere_domain20/mesh/constant/polyMesh"
 run="$root/tests/output/sphere-re100"
-[ -d "$mesh" ] || { echo "mesh the sphere first: cargo run --release --example mesh -- sphere --domain 20"; exit 1; }
+if command -v simpleFoam >/dev/null 2>&1; then
+    foam=""
+elif command -v openfoam >/dev/null 2>&1; then
+    foam="openfoam"
+else
+    echo "no OpenFOAM found: neither simpleFoam nor openfoam is in the path" >&2
+    exit 1
+fi
+if [ ! -d "$mesh" ]; then
+    echo "no mesh yet, run first:  cargo run --release --example mesh -- sphere --domain 20" >&2
+    exit 1
+fi
 rm -rf "$run" && mkdir -p "$run"
 cp -r "$here/0" "$here/constant" "$here/system" "$run/"
 cp -r "$mesh" "$run/constant/polyMesh"
+touch "$run/case.foam"
 cd "$run"
-simpleFoam > log.simpleFoam 2>&1
-tail -1 postProcessing/forceCoeffs/0/coefficient.dat
+echo "running simpleFoam in $run (log: $run/log.simpleFoam)"
+if ! $foam simpleFoam > log.simpleFoam 2>&1; then
+    echo "simpleFoam failed, see $run/log.simpleFoam:" >&2
+    tail -20 log.simpleFoam >&2
+    exit 1
+fi
+echo "drag coefficient: $(awk '!/^#/ {cd = $2} END {print cd}' postProcessing/forceCoeffs/0/coefficient.dat)"
+echo "open $run/case.foam in ParaView"

@@ -1,0 +1,11 @@
+FoamFile
+{
+    version     2.0;
+    format      ascii;
+    class       dictionary;
+    object      transportProperties;
+}
+
+transportModel  Newtonian;
+// Air. Re = 40 * 1.044 / nu = 2.8e6 on the body length.
+nu              1.5e-05;

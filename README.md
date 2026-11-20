@@ -201,9 +201,18 @@ faces are not quite flat.
 
 ## Validation
 
-`validation/sphere-re100` runs laminar flow round the sphere at Re = 100
-with `simpleFoam`: drag within 1.5% of the literature, recirculation bubble
-25% short because the wake is not refined. See its README.
+Each folder in `validation/` has an OpenFOAM case, an `Allrun` script and a
+README with the commands and the reference data.
+
+- `sphere-re100`: laminar flow round the sphere at Re = 100. Drag within
+  1.5% of the literature, recirculation bubble 25% short because the wake
+  is not refined.
+- `ahmed-body`: the Ahmed body (25 or 35 degree slant) on its stilts in a
+  wind tunnel, k-omega SST at 40 m/s. Geometry from
+  `examples/ahmed_in_box.rs`. Not run yet.
+- `drivaer`: the DrivAer notchback of the AutoCFD workshop in a tunnel of
+  our own (`examples/drivaer_in_box.rs`; the geometry is downloaded by
+  `tests/reference/geometries/fetch_drivaer.sh`). Not run yet.
 
 ## Limitations
 
@@ -212,8 +221,10 @@ with `simpleFoam`: drag within 1.5% of the literature, recirculation bubble
   `examples/wing_in_box.rs` does for the ONERA M6 wing).
 - Patch types are guessed: parts with layers become `wall`, the others
   `patch`. Change them in `constant/polyMesh/boundary` as needed.
-- Every wall is remeshed and refined to the same size, so a large box around
-  a small model costs a lot of cells along its walls.
+- Walls without layers can be made coarser (`--bare-coarsening 3`, eight
+  times), but only by whole octree levels and for all of them alike; there
+  is no sizing per part or region yet. In a tight box (the ONERA wing) the
+  coarse walls cost quality next to the body, so it is off by default.
 - The gap is filled by TetGen, called as an external program. TetGen is
   AGPL licensed, so it is never linked into this crate; replacing it with
   our own tet mesher is planned.
@@ -238,7 +249,8 @@ with `simpleFoam`: drag within 1.5% of the literature, recirculation bubble
 | `src/foam.rs` | OpenFOAM writer |
 | `src/debug.rs` | PNG cuts and renders, VTK output |
 | `src/bvh.rs`, `src/geom.rs`, `src/inside.rs` | geometry helpers |
-| `examples/` | `mesh` (the whole pipeline) and `remesh_surface` |
+| `examples/` | `mesh` (the whole pipeline), `remesh_surface`, and the tunnel builders `wing_in_box`, `ahmed_in_box`, `drivaer_in_box` |
+| `validation/` | OpenFOAM cases with reference data |
 | `tools/snapshot.py` | ParaView screenshots of a mesh, from the command line |
 | `tests/` | integration tests and the reference geometries |
 | `docs/DESIGN.md` | how it works and why |

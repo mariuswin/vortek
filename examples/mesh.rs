@@ -1,6 +1,6 @@
 //! Mesh one closed surface, start to finish.
 //!
-//!     cargo run --release --example mesh -- <geometry> [first_layer_height] [--inside x,y,z] [--layers part,part] [--peel n] [--domain n] [--no-optimise]
+//!     cargo run --release --example mesh -- <geometry> [first_layer_height] [--inside x,y,z] [--layers part,part] [--peel n] [--domain n] [--bare-coarsening n] [--no-optimise]
 //!
 //! `<geometry>` is either a path to an STL file (ascii or binary, plain or
 //! gzipped) or the name of one of the reference geometries in
@@ -41,12 +41,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut peel: Option<u32> = None;
     let mut layer_parts: Option<Vec<String>> = None;
     let mut domain_factor: Option<f64> = None;
+    let mut bare_coarsening: Option<u32> = None;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         if a == "--layers" {
             layer_parts = Some(it.next().unwrap_or_default().split(',').map(|x| x.trim().to_string()).collect::<Vec<_>>());
         } else if a == "--peel" {
             peel = Some(it.next().unwrap_or_default().parse()?);
+        } else if a == "--bare-coarsening" {
+            bare_coarsening = Some(it.next().unwrap_or_default().parse()?);
         } else if a == "--domain" {
             domain_factor = Some(it.next().unwrap_or_default().parse()?);
         } else if a == "--no-optimise" {
@@ -60,7 +63,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let Some(geometry) = args.first() else {
-        eprintln!("usage: mesh <stl file or reference name> [first_layer_height] [--inside x,y,z] [--layers part,part] [--peel n] [--domain n] [--no-optimise]");
+        eprintln!("usage: mesh <stl file or reference name> [first_layer_height] [--inside x,y,z] [--layers part,part] [--peel n] [--domain n] [--bare-coarsening n] [--no-optimise]");
         std::process::exit(2);
     };
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -87,23 +90,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(p) = peel {
         settings.advanced.peel_layers = p;
     }
+    if let Some(b) = bare_coarsening {
+        settings.advanced.bare_coarsening = b;
+    }
     let sizing = Sizing::derive(&settings, domain.size())?;
     println!("{name}: {} triangles, first layer {first:.3e}\n{sizing}\n", input.num_tris());
 
-    // 1. Wall: heal and remesh to the wall cell size.
-    let t = Instant::now();
-    let (mut wall, parts, rs) = remesh::remesh_parts(&input, &loaded.parts, &remesh::RemeshSettings::new(sizing.surface_size));
-    // The remesher points the normals out of the enclosed volume. Layers
-    // grow along them, so for internal flow they have to point inwards.
-    if inside.is_some() {
-        for t in &mut wall.tris {
-            t.swap(1, 2);
-        }
-    }
-    step("wall", t, format!("{} triangles, {:.0}% of edges within 20% of target", rs.n_tris, 100.0 * rs.frac_in_band));
-
-    // 2. Prism layers, on the chosen parts (all of them by default).
-    let t = Instant::now();
+    // Parts with layers (all of them by default).
     let layered_parts: Vec<bool> = match &layer_parts {
         None => vec![true; loaded.part_names.len()],
         Some(names) => {
@@ -115,6 +108,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             loaded.part_names.iter().map(|n| names.contains(n)).collect()
         }
     };
+
+    // 1. Wall: heal and remesh, finer on parts with layers than without.
+    let t = Instant::now();
+    let mut remesh_settings = remesh::RemeshSettings::new(sizing.surface_size);
+    remesh_settings.part_target = layered_parts.iter().map(|&l| if l { sizing.surface_size } else { sizing.bare_surface_size }).collect();
+    // Columns sliding along an unlayered part push it back: keep it fine
+    // for a keep-out distance before it coarsens.
+    remesh_settings.fine_near = sizing.keep_out;
+    let (mut wall, parts, rs) = remesh::remesh_parts(&input, &loaded.parts, &remesh_settings);
+    // The remesher points the normals out of the enclosed volume. Layers
+    // grow along them, so for internal flow they have to point inwards.
+    if inside.is_some() {
+        for t in &mut wall.tris {
+            t.swap(1, 2);
+        }
+    }
+    step("wall", t, format!("{} triangles, {:.0}% of edges within 20% of target", rs.n_tris, 100.0 * rs.frac_in_band));
+
+    // 2. Prism layers, on the chosen parts.
+    let t = Instant::now();
     let layered: Vec<bool> = parts.iter().map(|&p| layered_parts[p as usize]).collect();
     let (lay, lrep) = layers::grow_on(&wall, &layers::LayerSpec::from_settings(&settings), &layered);
     let layer_mesh = layers::layer_mesh(&lay);
@@ -135,7 +148,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let t = Instant::now();
     let wall_bvh = TriangleBvh::build(&wall);
     let top_bvh = TriangleBvh::build(&lay.top_surface());
-    let mut tree = classify::refine_near_surface(&domain, &wall_bvh, &sizing);
+    let part_surface = |want: bool| stl::TriSurface {
+        points: wall.points.clone(),
+        tris: wall.tris.iter().zip(&layered).filter(|(_, &l)| l == want).map(|(t, _)| *t).collect(),
+    };
+    let layered_bvh = TriangleBvh::build(&part_surface(true));
+    let bare_bvh = TriangleBvh::build(&part_surface(false));
+    let mut tree = classify::refine_near_surfaces(&domain, &layered_bvh, Some(&bare_bvh), &sizing);
     let cut = classify::mark_cut(&tree, &wall_bvh);
     let corner = [domain.min[0] + 0.01 * size, domain.min[1] + 0.01 * size, domain.min[2] + 0.01 * size];
     let material_point = inside.unwrap_or(corner);
@@ -151,15 +170,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut class = classify::flood_fill(&tree, &Orthotree::build(&tree), &cut, material_point, &must_be_solid)?;
     // The core keeps the layer stack plus a cell away from walls with
     // layers, one cell from walls without, and one cell from the layer top.
-    let part_surface = |want: bool| stl::TriSurface {
-        points: wall.points.clone(),
-        tris: wall.tris.iter().zip(&layered).filter(|(_, &l)| l == want).map(|(t, _)| *t).collect(),
-    };
-    let layered_bvh = TriangleBvh::build(&part_surface(true));
-    let bare_bvh = TriangleBvh::build(&part_surface(false));
     classify::carve_gap_multi(
         &tree,
-        &[(&layered_bvh, sizing.keep_out), (&bare_bvh, sizing.top_clearance), (&top_bvh, sizing.top_clearance)],
+        &[(&layered_bvh, sizing.keep_out), (&bare_bvh, sizing.bare_clearance), (&top_bvh, sizing.top_clearance)],
         &mut class,
     );
     classify::coarsen_solid(&mut tree, &mut class, sizing.balance);

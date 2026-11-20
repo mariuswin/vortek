@@ -81,6 +81,12 @@ fn box_closer_than(bvh: &TriangleBvh, bbox: &Aabb, limit: f64) -> bool {
 /// it comes closer than `keep_out + b * (s - h_W)`. The distance used is a
 /// lower bound, so bands come out a little wider, never narrower.
 pub fn refine_near_surface(root: &Aabb, bvh: &TriangleBvh, sizing: &crate::settings::Sizing) -> Octree {
+    refine_near_surfaces(root, bvh, None, sizing)
+}
+
+/// `refine_near_surface`, with walls that carry no layers (`bare`) only
+/// refined down to the coarser `bare_level`.
+pub fn refine_near_surfaces(root: &Aabb, layered: &TriangleBvh, bare: Option<&TriangleBvh>, sizing: &crate::settings::Sizing) -> Octree {
     let b = sizing.buffer_layers as f64;
     let mut tree = crate::octree::build(root, sizing.wall_level, |t, c| {
         if c.level() < sizing.coarse_level {
@@ -88,7 +94,15 @@ pub fn refine_near_surface(root: &Aabb, bvh: &TriangleBvh, sizing: &crate::setti
         }
         let s = t.cell_size(c);
         let bb = t.cell_bbox(c);
-        box_closer_than(bvh, &bb, sizing.keep_out + b * (s - sizing.wall_cell))
+        if box_closer_than(layered, &bb, sizing.keep_out + b * (s - sizing.wall_cell)) {
+            return true;
+        }
+        match bare {
+            Some(bare) if c.level() < sizing.bare_level => {
+                box_closer_than(bare, &bb, sizing.keep_out + b * (s - sizing.bare_cell))
+            }
+            _ => false,
+        }
     });
     crate::orthotree::balance(&mut tree, sizing.balance);
     tree
@@ -309,6 +323,10 @@ mod tests {
             buffer_layers: 1,
             balance: BalanceKind::Full,
             surface_size: 0.125,
+            bare_level: 5,
+            bare_cell: 0.125,
+            bare_surface_size: 0.125,
+            bare_clearance: 0.0,
         };
         let tree = refine_near_surface(&root, &bvh, &sizing);
         let ortho = Orthotree::build(&tree);

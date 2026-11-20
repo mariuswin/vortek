@@ -52,6 +52,12 @@ pub struct Advanced {
     /// Wall triangle edge length over the wall cell size. Default 1: the
     /// layer columns and the first core cells come out about equally wide.
     pub surface_ratio: f64,
+    /// Octree levels by which walls without layers (a tunnel floor, the far
+    /// field) are coarser than walls with layers. Default 0. Three makes
+    /// their cells eight times bigger, which a wind tunnel round a car
+    /// needs; in a tight box (the ONERA wing) it costs quality next to the
+    /// body.
+    pub bare_coarsening: u32,
 }
 
 impl Default for Advanced {
@@ -62,6 +68,7 @@ impl Default for Advanced {
             peel_layers: 2,
             balance: BalanceKind::Full,
             surface_ratio: 1.0,
+            bare_coarsening: 0,
         }
     }
 }
@@ -123,7 +130,15 @@ pub struct Sizing {
     pub balance: BalanceKind,
     /// Target edge length of the remeshed wall.
     pub surface_size: f64,
+    /// Walls without layers (a tunnel floor, the far field, a symmetry
+    /// plane) can get cells `advanced.bare_coarsening` levels coarser:
+    /// their level, cell size, edge length and distance to the core.
+    pub bare_level: u32,
+    pub bare_cell: f64,
+    pub bare_surface_size: f64,
+    pub bare_clearance: f64,
 }
+
 
 impl Sizing {
     /// Derive for a root cube of side `domain`.
@@ -175,6 +190,8 @@ impl Sizing {
         let coarse_level = coarse_level.min(wall_level);
         let cell_at = |l: u32| domain / (1u64 << l) as f64;
         let wall_cell = cell_at(wall_level);
+        let bare_level = wall_level.saturating_sub(a.bare_coarsening).max(coarse_level);
+        let bare_cell = cell_at(bare_level);
 
         Ok(Sizing {
             top_layer_height: top,
@@ -188,6 +205,10 @@ impl Sizing {
             buffer_layers: a.buffer_layers,
             balance: a.balance,
             surface_size: a.surface_ratio * wall_cell,
+            bare_level,
+            bare_cell,
+            bare_surface_size: a.surface_ratio * bare_cell,
+            bare_clearance: a.peel_layers as f64 * bare_cell,
         })
     }
 }
@@ -197,6 +218,7 @@ impl std::fmt::Display for Sizing {
         writeln!(f, "layer stack   {:.4e} (top layer {:.4e})", self.stack_height, self.top_layer_height)?;
         writeln!(f, "wall cell     {:.4e} (level {})", self.wall_cell, self.wall_level)?;
         writeln!(f, "coarse cell   {:.4e} (level {})", self.coarse_cell, self.coarse_level)?;
+        writeln!(f, "bare wall     {:.4e} (level {}), walls without layers", self.bare_cell, self.bare_level)?;
         writeln!(f, "keep-out      {:.4e}, {} buffer layers", self.keep_out, self.buffer_layers)?;
         write!(f, "surface edge  {:.4e}", self.surface_size)
     }

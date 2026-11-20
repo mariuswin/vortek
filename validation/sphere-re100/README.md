@@ -9,6 +9,12 @@ cargo run --release --example mesh -- sphere --domain 20
 validation/sphere-re100/Allrun
 ```
 
+What to open in ParaView:
+
+- the mesh: `tests/output/sphere_domain20/mesh/case.foam`
+- the solution: `tests/output/sphere-re100/case.foam` (log in
+  `log.simpleFoam` next to it; the run takes about ten minutes on one core)
+
 The mesh is the reference sphere (the faceted 720-triangle STL from the
 OpenFOAM tutorials) in a cube of 20 diameters, default settings otherwise:
 141k cells. `Allrun` runs in `tests/output/sphere-re100`. Inflow 1, nu =

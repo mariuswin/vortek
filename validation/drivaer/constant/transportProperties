@@ -1,0 +1,11 @@
+FoamFile
+{
+    version     2.0;
+    format      ascii;
+    class       dictionary;
+    object      transportProperties;
+}
+
+transportModel  Newtonian;
+// Air at 40 m/s: Re = 7.4e6 on the wheelbase (2.786 m).
+nu              1.5e-05;

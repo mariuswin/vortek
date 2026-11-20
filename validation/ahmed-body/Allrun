@@ -1,0 +1,43 @@
+#!/bin/sh
+# The Ahmed body (25 or 35 degree slant) in its tunnel at 40 m/s, k-omega
+# SST with wall functions, on a mesh from
+#     cargo run --release --example ahmed_in_box
+#     cargo run --release --example mesh -- ahmed25_box 0.002 --inside 3,0,0.7 --layers body,stilts --bare-coarsening 3
+# Usage: Allrun [25|35]. Runs in tests/output/ahmed<angle>-run. Uses
+# simpleFoam from the path, or OpenFOAM's `openfoam` launcher.
+set -e
+angle="${1:-25}"
+here="$(cd "$(dirname "$0")" && pwd)"
+root="$(cd "$here/../.." && pwd)"
+mesh="$root/tests/output/ahmed${angle}_box/mesh/constant/polyMesh"
+run="$root/tests/output/ahmed${angle}-run"
+if command -v simpleFoam >/dev/null 2>&1; then
+    foam=""
+elif command -v openfoam >/dev/null 2>&1; then
+    foam="openfoam"
+else
+    echo "no OpenFOAM found: neither simpleFoam nor openfoam is in the path" >&2
+    exit 1
+fi
+if [ ! -d "$mesh" ]; then
+    echo "no mesh yet, run first:" >&2
+    echo "  cargo run --release --example ahmed_in_box" >&2
+    echo "  cargo run --release --example mesh -- ahmed${angle}_box 0.002 --inside 3,0,0.7 --layers body,stilts --bare-coarsening 3" >&2
+    exit 1
+fi
+rm -rf "$run" && mkdir -p "$run"
+cp -r "$here/0" "$here/constant" "$here/system" "$run/"
+cp -r "$mesh" "$run/constant/polyMesh"
+touch "$run/case.foam"
+cd "$run"
+# The mesher makes walls without layers plain patches; wall functions on
+# the floor want a wall.
+$foam foamDictionary constant/polyMesh/boundary -entry entry0/floor/type -set wall > /dev/null
+echo "running simpleFoam in $run (log: $run/log.simpleFoam)"
+if ! $foam simpleFoam > log.simpleFoam 2>&1; then
+    echo "simpleFoam failed, see $run/log.simpleFoam:" >&2
+    tail -20 log.simpleFoam >&2
+    exit 1
+fi
+echo "drag coefficient: $(awk '!/^#/ {cd = $2} END {print cd}' postProcessing/forceCoeffs/0/coefficient.dat)"
+echo "open $run/case.foam in ParaView"
