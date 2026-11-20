@@ -1,0 +1,17 @@
+#!/bin/sh
+# Laminar flow round the unit sphere at Re = 100, on a mesh from
+#     cargo run --release --example mesh -- sphere --domain 20
+# Needs OpenFOAM in the path. Runs in tests/output/sphere-re100, so the
+# repository stays clean.
+set -e
+here="$(cd "$(dirname "$0")" && pwd)"
+root="$here/../.."
+mesh="$root/tests/output/sphere_domain20/mesh/constant/polyMesh"
+run="$root/tests/output/sphere-re100"
+[ -d "$mesh" ] || { echo "mesh the sphere first: cargo run --release --example mesh -- sphere --domain 20"; exit 1; }
+rm -rf "$run" && mkdir -p "$run"
+cp -r "$here/0" "$here/constant" "$here/system" "$run/"
+cp -r "$mesh" "$run/constant/polyMesh"
+cd "$run"
+simpleFoam > log.simpleFoam 2>&1
+tail -1 postProcessing/forceCoeffs/0/coefficient.dat

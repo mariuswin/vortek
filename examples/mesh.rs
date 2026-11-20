@@ -1,6 +1,6 @@
 //! Mesh one closed surface, start to finish.
 //!
-//!     cargo run --release --example mesh -- <geometry> [first_layer_height] [--inside x,y,z] [--layers part,part] [--peel n] [--no-optimise]
+//!     cargo run --release --example mesh -- <geometry> [first_layer_height] [--inside x,y,z] [--layers part,part] [--peel n] [--domain n] [--no-optimise]
 //!
 //! `<geometry>` is either a path to an STL file (ascii or binary, plain or
 //! gzipped) or the name of one of the reference geometries in
@@ -40,12 +40,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut skip_optimise = false;
     let mut peel: Option<u32> = None;
     let mut layer_parts: Option<Vec<String>> = None;
+    let mut domain_factor: Option<f64> = None;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         if a == "--layers" {
             layer_parts = Some(it.next().unwrap_or_default().split(',').map(|x| x.trim().to_string()).collect::<Vec<_>>());
         } else if a == "--peel" {
             peel = Some(it.next().unwrap_or_default().parse()?);
+        } else if a == "--domain" {
+            domain_factor = Some(it.next().unwrap_or_default().parse()?);
         } else if a == "--no-optimise" {
             skip_optimise = true;
         } else if a == "--inside" {
@@ -57,11 +60,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let Some(geometry) = args.first() else {
-        eprintln!("usage: mesh <stl file or reference name> [first_layer_height] [--inside x,y,z] [--layers part,part] [--peel n] [--no-optimise]");
+        eprintln!("usage: mesh <stl file or reference name> [first_layer_height] [--inside x,y,z] [--layers part,part] [--peel n] [--domain n] [--no-optimise]");
         std::process::exit(2);
     };
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let (path, name) = resolve(root, geometry)?;
+    let name = match domain_factor {
+        Some(d) => format!("{name}_domain{d}"),
+        None => name,
+    };
     let out = root.join("tests/output").join(&name);
     std::fs::create_dir_all(&out)?;
     let started = Instant::now();
@@ -70,9 +77,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (input, loaded) = stl::read_stl_file(&path)?;
     let bb = input.bbox().ok_or("the STL file has no triangles")?;
     let (size, centre) = (bb.size(), bb.center());
-    // External flow: a cube four times the body. Internal flow: a cube just
-    // around the surface, everything outside it is solid anyway.
-    let domain = Aabb::from_center_size(centre, [if inside.is_some() { 1.02 } else { 4.0 } * size; 3]);
+    // External flow: a cube four times the body (or `--domain` times).
+    // Internal flow: a cube just around the surface, everything outside it
+    // is solid anyway.
+    let factor = if inside.is_some() { 1.02 } else { domain_factor.unwrap_or(4.0) };
+    let domain = Aabb::from_center_size(centre, [factor * size; 3]);
     let first: f64 = args.get(1).map(|s| s.parse()).transpose()?.unwrap_or(size / 250.0);
     let mut settings = MeshSettings::new(first);
     if let Some(p) = peel {

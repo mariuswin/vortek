@@ -199,6 +199,12 @@ where polyhedra wrap round an edge of the hex core or where the layers fan
 round a corner, and it calls most polyhedra "concave". The latter is normal for polyhedral meshes: their
 faces are not quite flat.
 
+## Validation
+
+`validation/sphere-re100` runs laminar flow round the sphere at Re = 100
+with `simpleFoam`: drag within 1.5% of the literature, recirculation bubble
+25% short because the wake is not refined. See its README.
+
 ## Limitations
 
 - Closed surfaces only, with the flow either outside or inside them. An
