@@ -1,6 +1,6 @@
 //! Mesh one closed surface, start to finish.
 //!
-//!     cargo run --release --example mesh -- <geometry> [first_layer_height] [--inside x,y,z] [--layers part,part] [--peel n] [--domain n] [--bare-coarsening n] [--out name] [--no-optimise]
+//!     cargo run --release --example mesh -- <geometry> [first_layer_height] [--inside x,y,z] [--layers part,part] [--peel n] [--domain n] [--bare-coarsening n] [--tilt x] [--out name] [--no-optimise]
 //!
 //! `<geometry>` is either a path to an STL file (ascii or binary, plain or
 //! gzipped) or the name of one of the reference geometries in
@@ -43,12 +43,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut domain_factor: Option<f64> = None;
     let mut bare_coarsening: Option<u32> = None;
     let mut out_name: Option<String> = None;
+    let mut tilt: Option<f64> = None;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         if a == "--layers" {
             layer_parts = Some(it.next().unwrap_or_default().split(',').map(|x| x.trim().to_string()).collect::<Vec<_>>());
         } else if a == "--peel" {
             peel = Some(it.next().unwrap_or_default().parse()?);
+        } else if a == "--tilt" {
+            tilt = Some(it.next().unwrap_or_default().parse()?);
         } else if a == "--out" {
             out_name = it.next();
         } else if a == "--bare-coarsening" {
@@ -66,7 +69,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let Some(geometry) = args.first() else {
-        eprintln!("usage: mesh <stl file or reference name> [first_layer_height] [--inside x,y,z] [--layers part,part] [--peel n] [--domain n] [--bare-coarsening n] [--out name] [--no-optimise]");
+        eprintln!("usage: mesh <stl file or reference name> [first_layer_height] [--inside x,y,z] [--layers part,part] [--peel n] [--domain n] [--bare-coarsening n] [--tilt x] [--out name] [--no-optimise]");
         std::process::exit(2);
     };
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -96,6 +99,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(b) = bare_coarsening {
         settings.advanced.bare_coarsening = b;
+    }
+    if let Some(x) = tilt {
+        settings.advanced.level_step_tilt = x;
     }
     let sizing = Sizing::derive(&settings, domain.size())?;
     println!("{name}: {} triangles, first layer {first:.3e}\n{sizing}\n", input.num_tris());
@@ -217,6 +223,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         t,
         format!("{} cells ({} hex, {} layer, {} transition)", mesh.n_cells, drep.core_cells, drep.layer_cells, drep.transition_cells),
     );
+
+    // 6a. Tilt the faces between hexes of different size.
+    if settings.advanced.level_step_tilt > 0.0 {
+        let t = Instant::now();
+        let step_faces = |mesh: &polymesh::PolyMesh| {
+            let g = check::geometry(mesh);
+            let (mut n, mut sum) = (0usize, 0.0);
+            for f in 0..mesh.neighbour.len() {
+                let (o, nb) = (mesh.owner[f] as usize, mesh.neighbour[f] as usize);
+                let (vo, vn) = (g.cell_volumes[o], g.cell_volumes[nb]);
+                if o >= drep.core_cells || nb >= drep.core_cells || vo.max(vn) < 4.0 * vo.min(vn) {
+                    continue;
+                }
+                let d = hexcoremesher::geom::sub(g.cell_centres[nb], g.cell_centres[o]);
+                let a = g.face_areas[f];
+                n += 1;
+                sum += (hexcoremesher::geom::dot(d, a) / (hexcoremesher::geom::norm(d) * hexcoremesher::geom::norm(a))).clamp(-1.0, 1.0).acos().to_degrees();
+            }
+            (n, sum / n.max(1) as f64)
+        };
+        let before = step_faces(&mesh);
+        let treated = optimize::tilt_level_steps(&mut mesh, drep.core_cells, settings.advanced.level_step_tilt);
+        let after = step_faces(&mesh);
+        step(
+            "hex steps",
+            t,
+            format!("{treated} coarse faces tilted; {} faces between hexes of different size, mean {:.1} -> {:.1} deg", before.0, before.1, after.1),
+        );
+    }
 
     // 6. Quality pass on the transition cells.
     let t = Instant::now();

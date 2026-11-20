@@ -27,7 +27,8 @@ Starting from an STL file, the mesher
    covered in polygons and nothing but polyhedra sits between layers and
    hexes;
 6. moves the free points of those polyhedra to bring non-orthogonality and
-   skewness down;
+   skewness down, and tilts the faces between hexes of different size
+   towards the line between their cell centres (25° down to about 15°);
 7. writes everything as one OpenFOAM mesh.
 
 You set one number, the height of the first layer. The size of the hexes
@@ -191,8 +192,9 @@ On the reference geometries, with default settings:
 | cone | 182k | 51° | 2.5 | OK |
 | ONERA M6 in a box | 371k | 79° | 2.8 | OK |
 
-The mean non-orthogonality is around 10–12° in all of them; a 2:1 step
-between hexes always has about 25°, as it does in snappyHexMesh. That is
+The mean non-orthogonality is around 10–12° in all of them. A 2:1 step
+between hexes has about 15° (25° in a plain octree, as in snappyHexMesh;
+`--tilt` sets how far the faces there are tilted). That is
 `checkMesh` with its standard checks. With `-allGeometry` it also flags a few
 hundred faces (well under 0.1%) that OpenFOAM cannot cut into tets, mostly
 where polyhedra wrap round an edge of the hex core or where the layers fan

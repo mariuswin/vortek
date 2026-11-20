@@ -58,6 +58,12 @@ pub struct Advanced {
     /// needs; in a tight box (the ONERA wing) it costs quality next to the
     /// body.
     pub bare_coarsening: u32,
+    /// How far the hanging point in the middle of a coarse hex face moves
+    /// towards the four fine hexes on it, in fine cell sizes
+    /// (`optimize::tilt_level_steps`). The faces between hexes of
+    /// different size lean 25 degrees against the line between the cell
+    /// centres at 0, about 15 at the default of 0.25, 7 at 0.5.
+    pub level_step_tilt: f64,
 }
 
 impl Default for Advanced {
@@ -69,6 +75,7 @@ impl Default for Advanced {
             balance: BalanceKind::Full,
             surface_ratio: 1.0,
             bare_coarsening: 0,
+            level_step_tilt: 0.25,
         }
     }
 }

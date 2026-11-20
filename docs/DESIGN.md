@@ -139,6 +139,23 @@ weighs bad faces heavily, then works directly on the worst faces that are
 left. If a face still fails the face-pyramid test after that, the two
 transition cells on either side of it are merged.
 
+Hexes of different size get a move of their own before that
+(`optimize::tilt_level_steps`). Where the octree changes level, a coarse hex
+meets four fine ones across one face, and the line from its centre to each
+fine centre leans 25 degrees against the quarter face between them: every
+such face, in every mesh, a floor under the mean non-orthogonality. So the
+hanging point in the middle of the coarse face moves a quarter of a fine
+cell towards the fine side, and the four hanging points on its edges half
+as far. The quarter faces stay flat and lean towards that line (15.5
+degrees instead of 25.2), the faces next to them stay flat too, and the
+coarse hex gets a shallow pyramid on that side. `level_step_tilt` sets how
+far: the angle falls almost linearly, to 7 degrees at half a cell, but by
+then the cells are visibly bent. Points that anything but hexes use, next
+to the gap or on the outer boundary, stay where they are. (Tried first:
+letting the pattern search of the quality pass loose on these points. It
+gets the angle down to 3 degrees, by moving every point its own way; the
+result is a jumble no two cells of which look alike.)
+
 **8. Write** (`foam`). An OpenFOAM polyMesh in ascii, with minimal
 `system/` files so that `checkMesh` and ParaView work straight away.
 

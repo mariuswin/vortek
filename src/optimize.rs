@@ -118,7 +118,119 @@ struct State<'a> {
     point_faces: Csr,
 }
 
-impl State<'_> {
+impl<'a> State<'a> {
+    fn new(mesh: &'a mut PolyMesh) -> Self {
+        let nf = mesh.faces.len();
+        let nc = mesh.n_cells;
+        let ni = mesh.neighbour.len();
+        let cell_faces = {
+            let owner = mesh.owner.clone();
+            let nb = mesh.neighbour.clone();
+            let pairs = (0..nf)
+                .map(move |f| (owner[f] as usize, f as u32))
+                .chain((0..ni).map(move |f| (nb[f] as usize, f as u32)));
+            Csr::build(nc, pairs)
+        };
+        let point_faces = {
+            let faces = mesh.faces.clone();
+            let np = mesh.points.len();
+            let pairs = faces
+                .iter()
+                .enumerate()
+                .flat_map(|(f, pts)| pts.iter().map(move |&p| (p as usize, f as u32)))
+                .collect::<Vec<_>>();
+            Csr::build(np, pairs.into_iter())
+        };
+        let g = crate::check::geometry(mesh);
+        let area0 = g.face_areas.iter().map(|a| norm(*a)).collect();
+        let origin = mesh.points.clone();
+        let mut reach = vec![f64::INFINITY; mesh.points.len()];
+        for face in &mesh.faces {
+            for k in 0..face.len() {
+                let (a, b) = (face[k] as usize, face[(k + 1) % face.len()] as usize);
+                let l = norm(sub(mesh.points[a], mesh.points[b]));
+                reach[a] = reach[a].min(MAX_SHIFT * l);
+                reach[b] = reach[b].min(MAX_SHIFT * l);
+            }
+        }
+        State { mesh, origin, reach, area0, fc: g.face_centres, fa: g.face_areas, cc: g.cell_centres, cell_faces, point_faces }
+    }
+
+    /// Pattern search for a better place for point `p`: steps along the
+    /// axes and towards the centroid of its neighbours, at shrinking
+    /// sizes, judged over all faces of the cells around it. Phase 0 lowers
+    /// the energy, phase 1 the worst face. Points whose faces are all fine
+    /// already are left alone unless `always`. Returns whether it moved.
+    fn search(&mut self, p: usize, phase: usize, always: bool) -> bool {
+        let st = self;
+        let (cells, faces) = st.neighbourhood(p);
+        let start = st.mesh.points[p];
+        let mut best = st.local(&faces);
+        if !always && best.0 == 0 && best.1 <= TARGET {
+            return false;
+        }
+        // Step scale: the shortest edge at this point.
+        let mut h = f64::INFINITY;
+        let mut nbr_sum = [0.0; 3];
+        let mut nbr_n = 0.0;
+        for &f in st.point_faces.of(p) {
+            let face = &st.mesh.faces[f as usize];
+            let k = face.iter().position(|&x| x as usize == p).unwrap();
+            for q in [face[(k + 1) % face.len()], face[(k + face.len() - 1) % face.len()]] {
+                let d = norm(sub(st.mesh.points[q as usize], start));
+                h = h.min(d);
+                nbr_sum = add(nbr_sum, st.mesh.points[q as usize]);
+                nbr_n += 1.0;
+            }
+        }
+        if !h.is_finite() || h <= 0.0 {
+            return false;
+        }
+        let towards = sub(scale(nbr_sum, 1.0 / nbr_n), start);
+        let mut dirs: Vec<[f64; 3]> = vec![
+            [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0],
+            [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0],
+        ];
+        if let Some(t) = crate::geom::normalize(towards) {
+            dirs.insert(0, t);
+        }
+        let mut pos = start;
+        for step in [0.3, 0.15, 0.07, 0.03] {
+            let mut again = true;
+            while again {
+                again = false;
+                for d in &dirs {
+                    let trial = add(pos, scale(*d, step * h));
+                    if norm(sub(trial, st.origin[p])) > st.reach[p] {
+                        continue;
+                    }
+                    st.place(p, trial, &cells);
+                    let w = st.local(&faces);
+                    // Fewer pyramid failures wins, as long as it does
+                    // not buy a bad angle; otherwise lower energy
+                    // (phase 0) or a lower worst metric, energy as
+                    // tie-break (phase 1).
+                    let fewer = w.0 < best.0 && w.1 <= best.1.max(METRIC_CAP);
+                    let better = fewer
+                        || (w.0 == best.0
+                            && if phase == 0 {
+                                w.2 < best.2 * (1.0 - 1e-12)
+                            } else {
+                                w.1 < best.1 - 1e-9 || (w.1 <= best.1 + 1e-9 && w.2 < best.2 * (1.0 - 1e-12))
+                            });
+                    if better {
+                        best = w;
+                        pos = trial;
+                        again = true;
+                        break;
+                    }
+                    st.place(p, pos, &cells);
+                }
+            }
+        }
+        pos != start
+    }
+
     fn update_face(&mut self, f: usize) {
         let (c, a) = face_centre_area(&self.mesh.points, &self.mesh.faces[f]);
         self.fc[f] = c;
@@ -241,6 +353,113 @@ impl State<'_> {
     }
 }
 
+/// Hex points where cells of different octree levels meet: used by core
+/// cells only (the first `n_core` cells), of clearly different sizes, and
+/// on no boundary face. Next to the gap and on the outer boundary the
+/// hexes stay as they are.
+pub fn level_step_points(mesh: &PolyMesh, n_core: usize) -> Vec<usize> {
+    let g = crate::check::geometry(mesh);
+    let np = mesh.points.len();
+    let ni = mesh.neighbour.len();
+    let mut smallest = vec![f64::INFINITY; np];
+    let mut largest = vec![0.0f64; np];
+    let mut ok = vec![true; np];
+    for (f, face) in mesh.faces.iter().enumerate() {
+        let cells = [Some(mesh.owner[f] as usize), (f < ni).then(|| mesh.neighbour[f] as usize)];
+        for &p in face {
+            let p = p as usize;
+            if f >= ni {
+                ok[p] = false;
+            }
+            for c in cells.into_iter().flatten() {
+                if c >= n_core {
+                    ok[p] = false;
+                }
+                smallest[p] = smallest[p].min(g.cell_volumes[c]);
+                largest[p] = largest[p].max(g.cell_volumes[c]);
+            }
+        }
+    }
+    // One level is a factor of eight in volume.
+    (0..np).filter(|&p| ok[p] && largest[p] > 4.0 * smallest[p]).collect()
+}
+
+/// Tilt the faces between hexes of different octree levels.
+///
+/// A coarse hex meets four fine ones across one of its faces. The line
+/// from its centre to a fine cell's centre leans 25 degrees against their
+/// common quarter face, every time. Here the hanging point in the middle
+/// of the coarse face moves `tilt` fine-cell edges towards the fine cells,
+/// and the four hanging points on its edges half as far. The quarter faces
+/// stay flat and lean towards that line; the coarse cell gets a shallow
+/// pyramid on that side. The same move at every level step, so the mesh
+/// stays regular. Returns the number of coarse faces treated.
+///
+/// Only points that hexes alone use are moved (`level_step_points`).
+pub fn tilt_level_steps(mesh: &mut PolyMesh, n_core: usize, tilt: f64) -> usize {
+    let g = crate::check::geometry(mesh);
+    let ni = mesh.neighbour.len();
+    let mut movable = vec![false; mesh.points.len()];
+    for p in level_step_points(mesh, n_core) {
+        movable[p] = true;
+    }
+    // Faces between a coarse and a fine hex, by coarse cell and side.
+    const AXES: [[f64; 3]; 6] = [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]];
+    let mut groups: std::collections::BTreeMap<(usize, usize), Vec<usize>> = Default::default();
+    for f in 0..ni {
+        let (o, n) = (mesh.owner[f] as usize, mesh.neighbour[f] as usize);
+        if o >= n_core || n >= n_core {
+            continue;
+        }
+        let (vo, vn) = (g.cell_volumes[o], g.cell_volumes[n]);
+        if vo.max(vn) < 4.0 * vo.min(vn) {
+            continue;
+        }
+        // From the coarse cell to the fine one.
+        let (coarse, out) = if vo > vn { (o, g.face_areas[f]) } else { (n, scale(g.face_areas[f], -1.0)) };
+        let side = (0..6).max_by(|&a, &b| dot(out, AXES[a]).partial_cmp(&dot(out, AXES[b])).unwrap()).unwrap();
+        groups.entry((coarse, side)).or_default().push(f);
+    }
+    // Per point and direction the largest shift asked for; a point on a
+    // corner of the interface is pushed both ways.
+    let mut shift: crate::HashMap<(u32, usize), f64> = crate::HashMap::default();
+    let mut treated = 0;
+    for (&(_, side), faces) in &groups {
+        if faces.len() != 4 {
+            continue;
+        }
+        let mut count: crate::HashMap<u32, u32> = crate::HashMap::default();
+        for &f in faces {
+            for &p in &mesh.faces[f] {
+                *count.entry(p).or_insert(0) += 1;
+            }
+        }
+        let h = norm(g.face_areas[faces[0]]).sqrt();
+        let Some((&centre, _)) = count.iter().find(|(_, &c)| c == 4) else { continue };
+        if !movable[centre as usize] {
+            continue;
+        }
+        treated += 1;
+        for (&p, &c) in &count {
+            let amount = match c {
+                4 => tilt * h,
+                2 => 0.5 * tilt * h,
+                _ => continue,
+            };
+            if movable[p as usize] {
+                let e = shift.entry((p, side)).or_insert(0.0);
+                *e = e.max(amount);
+            }
+        }
+    }
+    let mut moves: Vec<((u32, usize), f64)> = shift.into_iter().collect();
+    moves.sort_by(|a, b| a.0.cmp(&b.0));
+    for ((p, side), amount) in moves {
+        mesh.points[p as usize] = add(mesh.points[p as usize], scale(AXES[side], amount));
+    }
+    treated
+}
+
 /// Optimise, then merge the two cells on either side of every face whose
 /// pyramid test still fails, if both are `mergeable` (transition cells),
 /// and optimise again; up to three times. The union of two neighbouring
@@ -333,39 +552,8 @@ fn merge_cells(mesh: &mut PolyMesh, free: &mut Vec<bool>, mergeable: &mut Vec<bo
 /// pyramid test still fails.
 fn optimize_pass(mesh: &mut PolyMesh, free: &[bool], max_rounds: usize, rep: &mut OptReport, first: bool) -> Vec<(u32, u32)> {
     let nf = mesh.faces.len();
-    let nc = mesh.n_cells;
     let ni = mesh.neighbour.len();
-    let cell_faces = {
-        let owner = mesh.owner.clone();
-        let nb = mesh.neighbour.clone();
-        let pairs = (0..nf)
-            .map(move |f| (owner[f] as usize, f as u32))
-            .chain((0..ni).map(move |f| (nb[f] as usize, f as u32)));
-        Csr::build(nc, pairs)
-    };
-    let point_faces = {
-        let faces = mesh.faces.clone();
-        let np = mesh.points.len();
-        let pairs = faces
-            .iter()
-            .enumerate()
-            .flat_map(|(f, pts)| pts.iter().map(move |&p| (p as usize, f as u32)))
-            .collect::<Vec<_>>();
-        Csr::build(np, pairs.into_iter())
-    };
-    let g = crate::check::geometry(mesh);
-    let area0 = g.face_areas.iter().map(|a| norm(*a)).collect();
-    let origin = mesh.points.clone();
-    let mut reach = vec![f64::INFINITY; mesh.points.len()];
-    for face in &mesh.faces {
-        for k in 0..face.len() {
-            let (a, b) = (face[k] as usize, face[(k + 1) % face.len()] as usize);
-            let l = norm(sub(mesh.points[a], mesh.points[b]));
-            reach[a] = reach[a].min(MAX_SHIFT * l);
-            reach[b] = reach[b].min(MAX_SHIFT * l);
-        }
-    }
-    let mut st = State { mesh, origin, reach, area0, fc: g.face_centres, fa: g.face_areas, cc: g.cell_centres, cell_faces, point_faces };
+    let mut st = State::new(mesh);
 
     if first {
         let all_scores: Vec<f64> = (0..nf).map(|f| st.score(f)).collect();
@@ -409,74 +597,7 @@ fn optimize_pass(mesh: &mut PolyMesh, free: &[bool], max_rounds: usize, rep: &mu
                 continue;
             }
             seen[p] = true;
-            let (cells, faces) = st.neighbourhood(p);
-            let start = st.mesh.points[p];
-            let mut best = st.local(&faces);
-            if best.0 == 0 && best.1 <= TARGET {
-                continue;
-            }
-            // Step scale: the shortest edge at this point.
-            let mut h = f64::INFINITY;
-            let mut nbr_sum = [0.0; 3];
-            let mut nbr_n = 0.0;
-            for &f in st.point_faces.of(p) {
-                let face = &st.mesh.faces[f as usize];
-                let k = face.iter().position(|&x| x as usize == p).unwrap();
-                for q in [face[(k + 1) % face.len()], face[(k + face.len() - 1) % face.len()]] {
-                    let d = norm(sub(st.mesh.points[q as usize], start));
-                    h = h.min(d);
-                    nbr_sum = add(nbr_sum, st.mesh.points[q as usize]);
-                    nbr_n += 1.0;
-                }
-            }
-            if !h.is_finite() || h <= 0.0 {
-                continue;
-            }
-            let towards = sub(scale(nbr_sum, 1.0 / nbr_n), start);
-            let mut dirs: Vec<[f64; 3]> = vec![
-                [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0],
-                [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0],
-            ];
-            if let Some(t) = crate::geom::normalize(towards) {
-                dirs.insert(0, t);
-            }
-            let mut pos = start;
-            for step in [0.3, 0.15, 0.07, 0.03] {
-                let mut again = true;
-                while again {
-                    again = false;
-                    for d in &dirs {
-                        let trial = add(pos, scale(*d, step * h));
-                        if norm(sub(trial, st.origin[p])) > st.reach[p] {
-                            continue;
-                        }
-                        st.place(p, trial, &cells);
-                        // Lower worst wins; at an equal worst, a lower sum
-                        // of squares, so the rest does not drift upwards.
-                        let w = st.local(&faces);
-                        // Fewer pyramid failures wins, as long as it does
-                        // not buy a bad angle; otherwise lower energy
-                        // (phase 0) or a lower worst metric, energy as
-                        // tie-break (phase 1).
-                        let fewer = w.0 < best.0 && w.1 <= best.1.max(METRIC_CAP);
-                        let better = fewer
-                            || (w.0 == best.0
-                                && if phase == 0 {
-                                    w.2 < best.2 * (1.0 - 1e-12)
-                                } else {
-                                    w.1 < best.1 - 1e-9 || (w.1 <= best.1 + 1e-9 && w.2 < best.2 * (1.0 - 1e-12))
-                                });
-                        if better {
-                            best = w;
-                            pos = trial;
-                            again = true;
-                            break;
-                        }
-                        st.place(p, pos, &cells);
-                    }
-                }
-            }
-            if pos != start {
+            if st.search(p, phase, false) {
                 improved += 1;
                 moved[p] = true;
             }

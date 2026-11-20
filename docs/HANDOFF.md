@@ -23,50 +23,26 @@ short list of what to do next, most useful first.
 Outputs go to `tests/output/` (ignored by git), never into `target/`. Repo
 text is plain prose for outsiders.
 
-## 1. Volume jumps between neighbouring polyhedra
+## Done since this note was first written
 
-On the Ahmed body, neighbouring transition cells differ too much in size
-(checkMesh -allGeometry: about 1400 faces with a volume ratio below 0.01).
-Where to look:
+- **Volume jumps on the Ahmed body.** They sat under the body, where 7 mm
+  cells on its underside faced a floor coarsened to 56 mm, 3.5 cm away.
+  Walls without layers now stay fine wherever a layered wall is near.
+  Faces with a volume ratio below 0.01: 1164 before, 27 after. The example
+  prints the volume ratios across faces by kinds of cell.
+- **Needle-shaped input triangles** no longer break the wall remesher (see
+  DESIGN.md, step 2).
+- **Faces between hexes of different size** are tilted
+  (`optimize::tilt_level_steps`, `--tilt`, default a quarter cell: 25.2 to
+  15.5 degrees). See DESIGN.md, step 7.
 
-- Measure first: add the volume ratio per face to `check::quality` and
-  report it like the other measures (by cell kinds, and where).
-- The prism layers end with a top layer about half the wall cell high
-  (`transition_ratio`), the tets of the gap are as big as the wall cell, and
-  near walls without layers (`--bare-coarsening`) the gap reaches cells
-  eight times bigger. TetGen grades as it likes in between. Options: give
-  TetGen a size field (`-m` with a metric per point, or a volume bound per
-  region with `-a`) that grows smoothly from the layer top to the hexes;
-  or add a volume-ratio term to the quality pass (`optimize.rs`), whose
-  objective today is non-orthogonality and skewness only.
-- The dual itself: a node's cell is the sum of its corner regions, so a
-  node with few, flat tets around it gets a small cell next to a big one.
-  Merging tiny cells into a neighbour (there is a pair-merging step in the
-  quality pass already) is the blunt fix.
+Still open from these: many faces (6,000 on the car, 34,000 on the Ahmed
+mesh) have a volume ratio
+below 0.1, almost all between two transition polyhedra. A size field for
+TetGen (`-m`), growing smoothly from the layer top to the hexes, or a
+volume term in the quality pass, are the two ideas not tried yet.
 
-## 2. Non-orthogonality across 2:1 hex steps
-
-Where the octree changes level, a coarse hex faces four small ones; the
-line between their centres is tilted against the shared face (about 20 to
-25 degrees, the mean non-orthogonality floor of every mesh here). The
-user's idea: treat the hexes on both sides of a level change as polyhedra
-(they already are, topologically: the coarse face is split by hanging
-nodes) and move points, tilting their faces so that each face normal lines
-up with the line between the two cell centres. Concretely:
-
-- Mark the core points on level interfaces (hanging nodes and the corners
-  of the fine cells next to a coarse one) as free for the quality pass;
-  today every core point is fixed. Keep the octree's outer points (domain
-  boundary) and the gap faces fixed.
-- The optimiser already minimises non-orthogonality per face with a
-  Gauss-Seidel point update; letting it move these points, limited to a
-  fraction of the local cell size, should bring the 2:1 faces well below
-  20 degrees. Watch the hexes' own faces: a moved hanging node bends the
-  coarse face, which is fine for a polyhedron but must not fold it.
-- The same applies to the staircase faces next to the gap, if the dual's
-  faces on them are allowed to move along.
-
-## 3. The rest, roughly by payoff
+## Open, roughly by payoff
 
 - **Wake refinement / sizing per region.** The sphere's recirculation
   bubble comes out 25% short because the octree only refines towards
