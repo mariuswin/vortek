@@ -127,6 +127,19 @@ checkMesh
 
 It should end with `Mesh OK.`
 
+For screenshots without clicking through ParaView, `tools/snapshot.py`
+does a clip like the one above (cells cut, surface with edges) from the
+command line:
+
+```
+pvbatch tools/snapshot.py tests/output/sphere/mesh sphere.png --normal z
+```
+
+`--origin`, `--at` and `--width` choose the cut and the part you see;
+the top of the script lists all options. It draws polyhedra the way
+ParaView does on screen, so a cell OpenFOAM cannot cut into tets shows
+up with holes here as well.
+
 ### Your own geometry
 
 Give it a path instead of a name, and optionally the first layer height
@@ -220,6 +233,7 @@ faces are not quite flat.
 | `src/debug.rs` | PNG cuts and renders, VTK output |
 | `src/bvh.rs`, `src/geom.rs`, `src/inside.rs` | geometry helpers |
 | `examples/` | `mesh` (the whole pipeline) and `remesh_surface` |
+| `tools/snapshot.py` | ParaView screenshots of a mesh, from the command line |
 | `tests/` | integration tests and the reference geometries |
 | `docs/DESIGN.md` | how it works and why |
 

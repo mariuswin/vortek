@@ -222,6 +222,20 @@ choice at the time.
   degrees instead of 445. The flat terraces of the staircase, ugly as they
   look, mesh far better. Worth another look once we have our own tet
   mesher, which could put points on that surface.
+- *One polyhedron per hex face (branch `wip/conformal-hex-faces`).* The
+  look of a commercial poly-hexcore mesh: every hex face on the staircase
+  shared whole with exactly one polyhedron. Built with one extra fill
+  point half a cell in front of each hex face; its dual cell plus the
+  corner pieces of the face's four nodes make the cell on that face, and
+  faces between the same two cells are merged into one. The hex side
+  comes out perfectly clean, but the faces between neighbouring hex-face
+  cells are stitched from pieces of whatever tets TetGen put there and
+  end up warped: on the car 79 degrees and 6000 faces OpenFOAM cannot cut
+  into tets, against 60 degrees and 176, and thirteen minutes of quality
+  pass. Flattening those faces by moving their points towards their
+  planes pulls cells apart. It probably needs a regular layer of tets of
+  our own on the staircase, which is easier once we have our own tet
+  mesher.
 - *Pure minimax optimisation.* It does lower the worst face, but it lets
   everything else drift up towards it; the mean non-orthogonality got worse.
 
