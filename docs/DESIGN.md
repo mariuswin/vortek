@@ -49,6 +49,17 @@ corners: vertices where a feature line kinks, and tips like the apex of a
 cone, where no single edge is sharp but the angles around the vertex fall
 well short of 360°.
 
+Needle-shaped input triangles need care. Split to the target length, a
+needle turns into pieces that are one target long and, towards its tip,
+next to nothing wide: flat triangles with a corner on the opposite edge,
+and points on top of each other. Their normals mean nothing, so the
+"does anything flip?" tests of collapse and smoothing cannot be trusted
+next to them. Each round therefore first swaps flat triangles away (the
+long edge goes, the neighbour is split at the corner instead), and a
+triangle that is flat already can never veto a collapse or a move.
+Exactly flat triangles in the input are removed the same way before
+anything else (`heal::remove_caps`).
+
 Where the surface bends tightly, edges get shorter: about 20° of turn per
 edge, measured by how much the vertex normals of the input turn along each
 of its edges, down to an eighth of the wall cell size, and growing back by
@@ -333,12 +344,13 @@ leading edge at the tip.
   `-allGeometry` still flags.
 - **Sizing is per kind of wall, not per part.** Walls without layers can
   be made coarser by whole octree levels (`advanced.bare_coarsening`); the
-  wall remesher then grades from the body's size to theirs, holding the
-  fine size for a keep-out distance where the two meet so that sliding
-  layer columns have room. Off by default: in the tight ONERA box it costs
-  quality next to the wing (112 against 79 degrees), and a large fine
-  zone on a symmetry plane made of long sliver triangles made the remesher
-  churn without settling. Wind tunnels round a car need it.
+  wall remesher then grades from the body's size to theirs. A coarse wall
+  stays fine wherever a wall with layers is closer than the keep-out
+  distance, whether the two touch (sliding layer columns need the room) or
+  only face each other: under the Ahmed body, 3.5 cm above the floor, 7 mm
+  cells on the body otherwise meet floor cells hundreds of times their
+  volume. Off by default: in the tight ONERA box it costs quality next to
+  the wing (112 against 79 degrees). Wind tunnels round a car need it.
 - **TetGen is an external dependency.** It is AGPL, so it is called as a
   separate program and never linked. Our own constrained tet mesher is the
   biggest item on the list.

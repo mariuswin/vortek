@@ -50,9 +50,12 @@ pub struct RemeshSettings {
     /// Where parts of different targets meet, the edges grade from one to
     /// the other.
     pub part_target: Vec<f64>,
-    /// Where parts of different targets meet, the finer size holds this far
-    /// into the coarser part before it starts to grow (room for layer
-    /// columns sliding along an unlayered part).
+    /// A coarser part keeps the finest target wherever a part with that
+    /// target is closer than this, and grows from there: where the two
+    /// meet (room for layer columns sliding along an unlayered part) and
+    /// where they only face each other (a tunnel floor under a car, or the
+    /// cells on the two sides of the narrow space differ hundreds of times
+    /// in size).
     pub fine_near: f64,
 }
 
@@ -218,11 +221,10 @@ struct Work {
     /// takes the smallest size of its corners, which keeps a trailing edge
     /// on a symmetry plane well resolved.
     graded: bool,
-    /// Points where parts of different targets meet, with the finer
-    /// target, binned on a grid of cell `border_cell`: within `fine_near`
-    /// of them the size holds, then grows.
-    border: HashMap<[i64; 3], Vec<([f64; 3], f64)>>,
-    border_cell: f64,
+    /// The parts with the finest target, and that target: within
+    /// `fine_near` of them every other part keeps it, then grows.
+    fine_parts: Option<TriangleBvh>,
+    fine_target: f64,
     fine_near: f64,
 }
 
@@ -303,8 +305,9 @@ pub fn remesh(input: &TriSurface, settings: &RemeshSettings) -> (TriSurface, Rem
 pub fn remesh_parts(input: &TriSurface, parts: &[u32], settings: &RemeshSettings) -> (TriSurface, Vec<u32>, RemeshStats) {
     let bb = input.bbox().expect("empty surface");
     let (mut welded, kept) = weld_keep(input, 1e-9 * bb.size());
-    let welded_parts: Vec<u32> = kept.iter().map(|&i| parts[i]).collect();
+    let mut welded_parts: Vec<u32> = kept.iter().map(|&i| parts[i]).collect();
     let orient = crate::heal::orient_outward(&mut welded);
+    crate::heal::remove_caps(&mut welded, &mut welded_parts);
     let bvh = TriangleBvh::build(&welded);
     let l = settings.target;
 
@@ -356,36 +359,20 @@ pub fn remesh_parts(input: &TriSurface, parts: &[u32], settings: &RemeshSettings
         in_points: welded.points.clone(),
         in_tris: welded.tris.clone(),
         graded: settings.part_target.iter().any(|&t| t != settings.part_target.first().copied().unwrap_or(l)),
-        border: HashMap::default(),
-        border_cell: 1.0,
+        fine_parts: None,
+        fine_target: l,
         fine_near: settings.fine_near,
         in_tri_target: (0..welded.tris.len()).map(|t| settings.part_target.get(welded_parts[t] as usize).copied().unwrap_or(l)).collect(),
     };
-    if settings.fine_near > 0.0 {
-        let mut lo = vec![f64::INFINITY; welded.points.len()];
-        let mut hi = vec![0.0f64; welded.points.len()];
-        for (t, tri) in welded.tris.iter().enumerate() {
-            let target = settings.part_target.get(welded_parts[t] as usize).copied().unwrap_or(l);
-            for &v in tri {
-                lo[v as usize] = lo[v as usize].min(target);
-                hi[v as usize] = hi[v as usize].max(target);
-            }
-        }
-        let coarsest = settings.part_target.iter().copied().fold(l, f64::max);
-        // Beyond this a border point cannot matter any more.
-        w.border_cell = settings.fine_near + coarsest / SIZE_GRADING;
-        // One point per half target is plenty.
-        let mut seen: HashSet<[i64; 3]> = HashSet::default();
-        for v in 0..welded.points.len() {
-            if hi[v] > lo[v] {
-                let p = welded.points[v];
-                if seen.insert(cell_of(p, 0.5 * l)) {
-                    // The part's target, not a local curvature refinement:
-                    // a leading edge on the border must not make the
-                    // whole neighbourhood that fine.
-                    w.border.entry(cell_of(p, w.border_cell)).or_default().push((p, lo[v]));
-                }
-            }
+    if w.graded && settings.fine_near > 0.0 {
+        let finest = settings.part_target.iter().copied().fold(f64::INFINITY, f64::min);
+        let fine = TriSurface {
+            points: welded.points.clone(),
+            tris: (0..welded.tris.len()).filter(|&t| w.in_tri_target[t] <= finest).map(|t| welded.tris[t]).collect(),
+        };
+        if fine.num_tris() > 0 {
+            w.fine_parts = Some(TriangleBvh::build(&fine));
+            w.fine_target = finest;
         }
     }
     w.classify_vertices();
@@ -393,6 +380,7 @@ pub fn remesh_parts(input: &TriSurface, parts: &[u32], settings: &RemeshSettings
 
     for _ in 0..settings.iterations {
         w.split_long(&bvh);
+        w.swap_caps();
         w.collapse_short();
         w.flip_for_valence();
         w.smooth_and_project(&bvh, &segments);
@@ -535,31 +523,23 @@ impl Work {
                 .iter()
                 .map(|&v| self.in_size[v as usize] + SIZE_GRADING * norm(sub(h.point, self.in_points[v as usize])))
                 .fold(self.in_tri_target[h.tri], f64::min)
-                .min(self.border_size(h.point))
+                .min(self.near_fine_size(h.point, self.in_tri_target[h.tri]))
         })
     }
 
-    /// Size from the nearest border points between parts of different
-    /// targets: their own size within `fine_near`, then growing.
-    fn border_size(&self, p: [f64; 3]) -> f64 {
-        if self.border.is_empty() {
+    /// Size at `p` on a part of target `own` from how close the finest
+    /// parts are: their target within `fine_near`, then growing.
+    fn near_fine_size(&self, p: [f64; 3], own: f64) -> f64 {
+        let Some(fine) = &self.fine_parts else { return f64::INFINITY };
+        if own <= self.fine_target {
             return f64::INFINITY;
         }
-        let c = cell_of(p, self.border_cell);
-        let mut best = f64::INFINITY;
-        for dx in -1..=1 {
-            for dy in -1..=1 {
-                for dz in -1..=1 {
-                    if let Some(list) = self.border.get(&[c[0] + dx, c[1] + dy, c[2] + dz]) {
-                        for &(q, s) in list {
-                            let d = (norm(sub(p, q)) - self.fine_near).max(0.0);
-                            best = best.min(s + SIZE_GRADING * d);
-                        }
-                    }
-                }
-            }
+        // Further away than this the part's own target is smaller anyway.
+        let reach = self.fine_near + (own - self.fine_target) / SIZE_GRADING;
+        match fine.closest_point_within(p, reach) {
+            Some(h) => self.fine_target + SIZE_GRADING * (h.dist2.sqrt() - self.fine_near).max(0.0),
+            None => f64::INFINITY,
         }
-        best
     }
 
     fn refresh_sizes(&mut self, bvh: &TriangleBvh) {
@@ -615,6 +595,65 @@ impl Work {
         }
     }
 
+    /// Swap away flat triangles: one corner (nearly) on the opposite edge.
+    /// Splitting makes them out of needle-shaped input triangles, whose
+    /// width shrinks to nothing towards the tip while the pieces stay one
+    /// target length long. Their normals mean nothing, so the checks of
+    /// collapse, flip and smoothing cannot be trusted next to them. The
+    /// long edge goes, and the neighbour across it is split at the corner
+    /// instead.
+    fn swap_caps(&mut self) {
+        for _pass in 0..8 {
+            let adj = Adj::build(self.pos.len(), &self.tris);
+            let mut touched = vec![false; self.tris.len()];
+            let mut any = false;
+            for t in 0..self.tris.len() {
+                if touched[t] {
+                    continue;
+                }
+                let tri = self.tris[t];
+                let len = [self.len(tri[0], tri[1]), self.len(tri[1], tri[2]), self.len(tri[2], tri[0])];
+                let k = (0..3).max_by(|&a, &b| len[a].partial_cmp(&len[b]).unwrap()).unwrap();
+                let shortest = len.iter().copied().fold(f64::INFINITY, f64::min);
+                if norm(tri_normal(&self.pos, tri)) > 1e-4 * len[k] * len[k] || shortest < 0.1 * len[k] {
+                    continue;
+                }
+                let (a, b, r) = (tri[k], tri[(k + 1) % 3], tri[(k + 2) % 3]);
+                if self.feat.contains(&ek(a, b)) {
+                    continue;
+                }
+                let e = adj.edges[&ek(a, b)];
+                if e.n != 2 {
+                    continue;
+                }
+                let n = if e.t[0] as usize == t { e.t[1] } else { e.t[0] } as usize;
+                if touched[n] {
+                    continue;
+                }
+                let d = third(self.tris[n], a, b);
+                if d == r || adj.edges.contains_key(&ek(r, d)) {
+                    continue;
+                }
+                // The neighbour (b, a, d), split at r: both halves must
+                // face the way it did.
+                let Some(old) = normalize(tri_normal(&self.pos, self.tris[n])) else { continue };
+                let (t1, t2) = ([b, r, d], [r, a, d]);
+                let ok = [t1, t2].iter().all(|&x| normalize(tri_normal(&self.pos, x)).is_some_and(|m| dot(m, old) > 0.9));
+                if !ok {
+                    continue;
+                }
+                self.tris[n] = t1;
+                self.tris[t] = t2;
+                touched[t] = true;
+                touched[n] = true;
+                any = true;
+            }
+            if !any {
+                return;
+            }
+        }
+    }
+
     /// Can `u` be collapsed into `v`, and where does the merged vertex go?
     fn collapse_target(&self, adj: &Adj, u: u32, v: u32, ring_u: &[u32], ring_v: &[u32]) -> Option<[f64; 3]> {
         let (ku, kv) = (self.kind[u as usize], self.kind[v as usize]);
@@ -664,9 +703,10 @@ impl Work {
             let old = tri_normal(&self.pos, tri);
             let p = |k: u32| if k == u || k == v { target } else { self.pos[k as usize] };
             let new = cross(sub(p(tri[1]), p(tri[0])), sub(p(tri[2]), p(tri[0])));
-            let (Some(o), Some(n)) = (normalize(old), normalize(new)) else {
-                return None;
-            };
+            // A triangle that is flat already has no say: refusing on its
+            // account would keep every defect next to it for good.
+            let Some(o) = normalize(old) else { continue };
+            let Some(n) = normalize(new) else { return None };
             if dot(o, n) < 0.5 {
                 return None;
             }
@@ -853,6 +893,8 @@ impl Work {
             let ok = adj.tris_of(v).iter().zip(&before).all(|(&t, b)| {
                 match (normalize(tri_normal(&self.pos, self.tris[t as usize])), b) {
                     (Some(a), Some(b)) => dot(a, *b) > 0.5,
+                    // Flat before: any move is allowed.
+                    (_, None) => true,
                     _ => false,
                 }
             });
@@ -957,10 +999,6 @@ impl Work {
             orient: crate::heal::OrientStats::default(),
         }
     }
-}
-
-fn cell_of(p: [f64; 3], h: f64) -> [i64; 3] {
-    [(p[0] / h).floor() as i64, (p[1] / h).floor() as i64, (p[2] / h).floor() as i64]
 }
 
 /// Target edge length per input vertex: `CURVATURE_ANGLE` over the

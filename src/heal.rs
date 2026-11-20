@@ -1,5 +1,10 @@
 //! Surface healing, the part of pipeline step 1 that exists so far.
 //!
+//! `remove_caps`: get rid of flat triangles, three points on one line.
+//! Triangulators leave them behind (ear clipping, CAD export), and they
+//! cover no area, but remeshing them puts points exactly on top of each
+//! other.
+//!
 //! `orient_outward`: make the triangle winding consistent within every
 //! connected piece of the surface and point it out of the enclosed volume.
 //! Layers grow along the normals, so they have to point into the fluid;
@@ -83,6 +88,78 @@ pub fn orient_outward(s: &mut TriSurface) -> OrientStats {
     stats
 }
 
+/// Remove flat triangles (a point on the line between the other two) by
+/// swapping their long edge with the neighbour across it: the neighbour is
+/// split at the point instead. `parts` runs parallel to the triangles; the
+/// two new triangles take the neighbour's part. Needs a welded, consistently
+/// wound surface. Returns how many were removed.
+pub fn remove_caps(s: &mut TriSurface, parts: &mut Vec<u32>) -> usize {
+    use crate::geom::{norm, sub};
+    let mut removed = 0;
+    for _pass in 0..20 {
+        let mut directed: HashMap<(u32, u32), u32> = HashMap::default();
+        for (t, tri) in s.tris.iter().enumerate() {
+            for k in 0..3 {
+                directed.insert((tri[k], tri[(k + 1) % 3]), t as u32);
+            }
+        }
+        let mut touched = vec![false; s.tris.len()];
+        let mut dead = vec![false; s.tris.len()];
+        let mut any = false;
+        for t in 0..s.tris.len() {
+            if touched[t] {
+                continue;
+            }
+            let tri = s.tris[t];
+            let p = tri.map(|v| s.points[v as usize]);
+            let len = [norm(sub(p[1], p[0])), norm(sub(p[2], p[1])), norm(sub(p[0], p[2]))];
+            let k = (0..3).max_by(|&a, &b| len[a].partial_cmp(&len[b]).unwrap()).unwrap();
+            let area2 = norm(cross(sub(p[1], p[0]), sub(p[2], p[0])));
+            if area2 > 1e-8 * len[k] * len[k] {
+                continue;
+            }
+            let (a, b, r) = (tri[k], tri[(k + 1) % 3], tri[(k + 2) % 3]);
+            let Some(&n) = directed.get(&(b, a)) else { continue };
+            let n = n as usize;
+            if n == t || touched[n] {
+                continue;
+            }
+            let nt = s.tris[n];
+            let d = *nt.iter().find(|&&x| x != a && x != b).unwrap();
+            touched[t] = true;
+            touched[n] = true;
+            any = true;
+            removed += 1;
+            if d == r {
+                // Two triangles lying on each other.
+                dead[t] = true;
+                dead[n] = true;
+                continue;
+            }
+            // The neighbour (b, a, d), split at r.
+            s.tris[n] = [b, r, d];
+            s.tris[t] = [r, a, d];
+            parts[t] = parts[n];
+        }
+        if dead.iter().any(|&x| x) {
+            let mut i = 0;
+            s.tris.retain(|_| {
+                i += 1;
+                !dead[i - 1]
+            });
+            let mut i = 0;
+            parts.retain(|_| {
+                i += 1;
+                !dead[i - 1]
+            });
+        }
+        if !any {
+            break;
+        }
+    }
+    removed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,5 +216,21 @@ mod tests {
         assert_eq!(st.flipped_inconsistent, 1, "{st:?}");
         assert_eq!(st.flipped_components, 1, "{st:?}");
         assert!((volume(&s) - 2.0).abs() < 1e-12, "volume {}", volume(&s));
+    }
+
+    #[test]
+    fn cap_is_swapped_away() {
+        // A(0,0) B(1,0) C(2,0) on a line, D above, E below; the flat
+        // triangle (A, B, C) sits between top (A, C, D) and the two below.
+        let points = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [1.0, 1.0, 0.0], [1.0, -1.0, 0.0]];
+        let mut s = TriSurface { points, tris: vec![[0, 2, 3], [0, 1, 2], [1, 0, 4], [2, 1, 4]] };
+        let mut parts = vec![7, 3, 5, 5];
+        assert_eq!(remove_caps(&mut s, &mut parts), 1);
+        assert_eq!(s.tris.len(), 4);
+        assert_eq!(parts, vec![7, 7, 5, 5]);
+        for t in 0..4 {
+            let n = s.normal(t).expect("no flat triangle left");
+            assert!(n[2] > 0.99, "{n:?}");
+        }
     }
 }
