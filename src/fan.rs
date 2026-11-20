@@ -30,6 +30,10 @@ use crate::HashMap;
 
 /// Largest turn between two neighbouring columns of a fan.
 const FAN_STEP_DEG: f64 = 40.0;
+/// How far a fan may open per vertex away from the end of its edge: a
+/// trailing edge that runs into a rounded tip narrows gradually instead of
+/// collapsing to one column at the last vertex.
+const TAPER_DEG: f64 = 40.0;
 /// Edges sharper than this get fans (same threshold as the wall features
 /// of the remesher and the dual).
 const FAN_EDGE_ANGLE_DEG: f64 = 45.0;
@@ -64,6 +68,10 @@ pub struct Split {
     /// the diagonal of such a long thin quad would be badly skewed.
     pub partner: Vec<u32>,
     pub copy: Vec<Copy>,
+    /// Fans near the end of their edge: (side copy, side copy, widest
+    /// turn allowed between them). The two sides lean in towards each
+    /// other as far as needed.
+    pub taper: Vec<(u32, u32, f64)>,
 }
 
 impl Split {
@@ -77,6 +85,7 @@ impl Split {
             fan_tri: vec![false; wall.num_tris()],
             partner: vec![u32::MAX; wall.num_tris()],
             copy: vec![Copy::Wall; wall.points.len()],
+            taper: Vec::new(),
         }
     }
 }
@@ -206,6 +215,37 @@ pub fn split(wall: &TriSurface, layered: &[bool]) -> Split {
     // Rough growth direction of every copy, before smoothing.
     let mut dir: HashMap<u32, [f64; 3]> = HashMap::default();
 
+    // Hops along sharp edges to the nearest end of one on a smooth
+    // surface (a closed fan with a single sharp edge).
+    let mut fan_nb: HashMap<u32, Vec<u32>> = HashMap::default();
+    for &(a, b) in &fan_edge {
+        fan_nb.entry(a).or_default().push(b);
+        fan_nb.entry(b).or_default().push(a);
+    }
+    let mut hops: HashMap<u32, usize> = HashMap::default();
+    let mut front: Vec<u32> = Vec::new();
+    for (&v, nb) in &fan_nb {
+        if nb.len() == 1 && order(&around[v as usize]).is_some_and(|(_, closed)| closed) {
+            hops.insert(v, 0);
+            front.push(v);
+        }
+    }
+    front.sort_unstable();
+    while !front.is_empty() {
+        let mut next = Vec::new();
+        for v in front {
+            let d = hops[&v] + 1;
+            for &w in &fan_nb[&v] {
+                if !hops.contains_key(&w) {
+                    hops.insert(w, d);
+                    next.push(w);
+                }
+            }
+        }
+        next.sort_unstable();
+        front = next;
+    }
+
     for v in 0..nv as u32 {
         let tris = &around[v as usize];
         let n_fan = tris.iter().filter(|&&(x, _, _)| fan_edge.contains(&sorted2(v, x))).count();
@@ -262,9 +302,16 @@ pub fn split(wall: &TriSurface, layered: &[bool]) -> Split {
                 c.reverse();
                 c
             } else {
-                let turn = slerp_angle(sector_n[before], sector_n[s]);
-                let m = ((turn / FAN_STEP_DEG.to_radians()).ceil() as usize).max(1);
+                let mut turn = slerp_angle(sector_n[before], sector_n[s]);
                 let (from, to) = (sector_copy[before], sector_copy[s]);
+                if let Some(&d) = hops.get(&v) {
+                    let widest = d as f64 * TAPER_DEG.to_radians();
+                    if widest < turn {
+                        out.taper.push((from, to, widest));
+                        turn = widest;
+                    }
+                }
+                let m = ((turn / FAN_STEP_DEG.to_radians()).ceil() as usize).max(1);
                 let mut c = vec![from];
                 for j in 1..m {
                     let t = j as f64 / m as f64;

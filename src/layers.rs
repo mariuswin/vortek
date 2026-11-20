@@ -650,6 +650,18 @@ pub fn grow_on(input: &TriSurface, spec: &LayerSpec, input_layered: &[bool]) -> 
         }
     }
 
+    // Near the end of a sharp edge the two sides of a fan lean in towards
+    // each other, so the fan narrows gradually to the single column at the
+    // end.
+    for &(a, b, widest) in &split.taper {
+        let (na, nb) = (normals[a as usize], normals[b as usize]);
+        let ang = dot(na, nb).clamp(-1.0, 1.0).acos();
+        if ang > widest {
+            let cut = 0.5 * (1.0 - widest / ang);
+            normals[a as usize] = in_plane(a as usize, slerp(na, nb, cut));
+            normals[b as usize] = in_plane(b as usize, slerp(na, nb, 1.0 - cut));
+        }
+    }
     // Fan columns turn evenly from one side of their edge to the other.
     for v in 0..nv {
         match &split.copy[v] {

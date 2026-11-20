@@ -51,7 +51,7 @@ well short of 360°.
 
 Where the surface bends tightly, edges get shorter: about 20° of turn per
 edge, measured by how much the vertex normals of the input turn along each
-of its edges, down to a quarter of the wall cell size, and growing back by
+of its edges, down to an eighth of the wall cell size, and growing back by
 at most 0.3 per unit distance. Without this a bend whose radius is close
 to the cell size, like the rounded tip of the ONERA M6 wing, is cut across
 by single triangles in a zig-zag, and the layers grown from it fold. It
@@ -84,7 +84,8 @@ coincide, do faces run together into edges and points, and those are dropped.
 The two triangles of every strip quad share one centre in the dual, so there
 is no face across the quad's long diagonal. Where three such edges meet (a
 box corner) a cap of triangles to one more copy closes the fans. Where an
-edge ends on a smooth surface the fan narrows down to the last vertex, and
+edge ends on a smooth surface the fan narrows down to the last vertex,
+over a few vertices (at most 40° of turn per vertex away from the end), and
 where it ends on a part without layers (a wing on a symmetry plane) the
 columns slide along that part and zero-area triangles close the gap there.
 
@@ -290,8 +291,8 @@ All reference geometries pass `checkMesh` with its standard checks:
 | sphere | 210k | 50° | 3.0 | OK |
 | blob | 234k | 51° | 2.7 | OK |
 | simpleCar | 168k | 52° | 1.9 | OK |
-| cone | 182k | 60° | 2.8 | OK |
-| ONERA M6 in a box | 369k | 86° | 3.1 | OK |
+| cone | 182k | 51° | 2.5 | OK |
+| ONERA M6 in a box | 371k | 79° | 2.8 | OK |
 
 With `-allGeometry`, `checkMesh` also reports a few hundred faces it cannot
 cut into tets (under 0.1% of all faces), mostly pieces of hex faces where a
@@ -309,9 +310,12 @@ steps. Its rounded tip has a radius close to the wall cell size; the
 remesher cut across it in a zig-zag and the layers folded, until edges got
 shorter in tight bends. Its trailing edge is a 12° wedge; with one column
 per vertex the layer cells there were sheared flat (102° non-orthogonality,
-17 inverted face pyramids), until the columns fanned round it. What is left
-are faces up to 86° where the trailing edge runs into the rounded tip and
-the fan has to narrow down to a single column.
+17 inverted face pyramids), until the columns fanned round it. The last
+step was the tip itself: with edges no shorter than a quarter cell its
+rounded cap, about 0.005 across, was still cut into triangles bent by more
+than 45°, and the fans treated it as a tangle of sharp edges. An eighth of
+a cell keeps it round. The worst faces left (79°) are polyhedra near the
+leading edge at the tip.
 
 ## Known limitations
 
@@ -324,10 +328,9 @@ the fan has to narrow down to a single column.
   cells at a pinch, the merged cell touches both faces at a hex edge, and
   its face there cannot be cut into tets. Most of the faces checkMesh still
   flags are of this kind.
-- **Fans narrow down abruptly** where a sharp edge ends on a smooth
-  surface (the wing's trailing edge at its tip), and the cells at corners
-  where three fans meet are bent. Both are where the worst layer cells are
-  now.
+- **Cells at corners where three fans meet are bent** (the boxy corners of
+  the car); their faces are most of the layer faces checkMesh
+  `-allGeometry` still flags.
 - **Every wall is refined to the same size**, so a large box costs many
   cells along its walls.
 - **TetGen is an external dependency.** It is AGPL, so it is called as a

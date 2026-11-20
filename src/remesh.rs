@@ -44,7 +44,7 @@ pub struct RemeshSettings {
     /// Dihedral angle above which an edge counts as sharp. Default 45.
     pub feature_angle_deg: f64,
     /// Smallest edge length in tight bends, as a fraction of the target.
-    /// Default 1/4; 1 gives a uniform mesh.
+    /// Default 1/8; 1 gives a uniform mesh.
     pub min_size_ratio: f64,
 }
 
@@ -54,7 +54,7 @@ impl RemeshSettings {
             target,
             iterations: 10,
             feature_angle_deg: 45.0,
-            min_size_ratio: 0.25,
+            min_size_ratio: 0.125,
         }
     }
 }

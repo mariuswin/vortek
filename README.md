@@ -188,8 +188,8 @@ On the reference geometries, with default settings:
 | sphere | 210k | 50° | 3.0 | OK |
 | blob | 234k | 51° | 2.7 | OK |
 | simpleCar | 168k | 52° | 1.9 | OK |
-| cone | 182k | 60° | 2.8 | OK |
-| ONERA M6 in a box | 369k | 86° | 3.1 | OK |
+| cone | 182k | 51° | 2.5 | OK |
+| ONERA M6 in a box | 371k | 79° | 2.8 | OK |
 
 The mean non-orthogonality is around 10–12° in all of them; a 2:1 step
 between hexes always has about 25°, as it does in snappyHexMesh. That is
