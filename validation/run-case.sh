@@ -39,7 +39,7 @@ cd "$run"
 # The mesher makes walls without layers plain patches; wall functions on
 # a floor want a wall.
 if grep -q "^    floor$" constant/polyMesh/boundary; then
-    $foam foamDictionary constant/polyMesh/boundary -entry entry0/floor/type -set wall > /dev/null
+    $foam foamDictionary constant/polyMesh/boundary -entry entry0/floor/type -set wall > /dev/null 2>&1
 fi
 
 log="$run/log.simpleFoam"

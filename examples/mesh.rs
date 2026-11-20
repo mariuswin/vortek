@@ -179,7 +179,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bare_bvh = TriangleBvh::build(&part_surface(false));
     let field = match &refine_from {
         Some(run) => {
-            let f = hexcoremesher::refine::SizeField::from_run(run, domain.min, domain.size(), sizing.wall_level, sizing.wall_cell, refine_factor)?;
+            // The core next to the walls is carved away; a cell there gains
+            // nothing from a finer octree.
+            let refinable = |p: [f64; 3], h: f64| {
+                let near = |bvh: &TriangleBvh, d: f64| bvh.closest_point_within(p, d).is_some();
+                !near(&layered_bvh, sizing.keep_out + 2.0 * sizing.wall_cell + h) && !near(&bare_bvh, sizing.bare_clearance + 2.0 * sizing.bare_cell + h)
+            };
+            let f = hexcoremesher::refine::SizeField::from_run(run, domain.min, domain.size(), sizing.wall_level, sizing.wall_cell, refine_factor, refinable)?;
             println!("refinement from {}: {}", run.display(), f.report);
             Some(f)
         }

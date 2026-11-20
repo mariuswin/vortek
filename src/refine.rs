@@ -121,7 +121,19 @@ impl SizeField {
     /// From the exported fields of `run` (latest time that has them), for
     /// an octree with this root cube and finest level. Cells grow in
     /// number by about `factor`; no target goes below `min_size`.
-    pub fn from_run(run: &Path, origin: [f64; 3], root_size: f64, max_level: u32, min_size: f64, factor: f64) -> Result<SizeField, FieldError> {
+    ///
+    /// `refinable(point, size)` says whether the hex core can be refined at
+    /// a cell of the old mesh: not where it is carved away next to the walls
+    /// for layers and transition. Cells for which it is false take no part.
+    pub fn from_run(
+        run: &Path,
+        origin: [f64; 3],
+        root_size: f64,
+        max_level: u32,
+        min_size: f64,
+        factor: f64,
+        refinable: impl Fn([f64; 3], f64) -> bool,
+    ) -> Result<SizeField, FieldError> {
         let time = latest_time_with_fields(run).ok_or_else(|| {
             FieldError::Format(format!("{}: no time directory with C, V and grad(U); run validation/export-fields.sh on it first", run.display()))
         })?;
@@ -134,9 +146,20 @@ impl SizeField {
         }
         let grad: Vec<f64> = (0..n).map(|i| g[9 * i..9 * i + 9].iter().map(|x| x * x).sum::<f64>().sqrt()).collect();
         let h: Vec<f64> = v.iter().map(|&x| x.max(0.0).cbrt()).collect();
+        let usable: Vec<bool> = (0..n).map(|i| h[i] > 2.0 * min_size && refinable([c[3 * i], c[3 * i + 1], c[3 * i + 2]], h[i])).collect();
         // Cells for a given eps: each cell becomes (h / target)^3 cells,
-        // at least the one it is.
-        let target = |eps: f64, i: usize| if grad[i] > 0.0 { (eps / grad[i]).max(min_size) } else { f64::INFINITY };
+        // at least the one it is. Cells hardly bigger than the finest hex,
+        // and cells next to the walls, where the core is carved away for
+        // layers and transition, cannot get finer this way; they take no
+        // part. Counted, they used up the budget on paper (the Ahmed body,
+        // with the boundary layer of its floor: 2x asked for, 1.07x got).
+        let target = |eps: f64, i: usize| {
+            if grad[i] > 0.0 && usable[i] {
+                (eps / grad[i]).max(min_size)
+            } else {
+                f64::INFINITY
+            }
+        };
         let count = |eps: f64| (0..n).map(|i| (h[i] / target(eps, i)).powi(3).max(1.0)).sum::<f64>();
         let want = factor.max(1.0) * n as f64;
         // Bisection in log space: count falls as eps grows.
