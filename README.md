@@ -202,7 +202,10 @@ faces are not quite flat.
 ## Validation
 
 Each folder in `validation/` has an OpenFOAM case, an `Allrun` script and a
-README with the commands and the reference data.
+README with the commands and the reference data. The runs are parallel
+(`NP=` sets the number of processes, half the logical cores by default),
+and `validation/run-all.sh` meshes and runs all of them in a row, with a
+summary in `tests/output/run-all.log`.
 
 - `sphere-re100`: laminar flow round the sphere at Re = 100. Drag within
   1.5% of the literature, recirculation bubble 25% short because the wake

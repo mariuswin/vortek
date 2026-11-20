@@ -4,38 +4,7 @@
 #     tests/reference/geometries/fetch_drivaer.sh
 #     cargo run --release --example drivaer_in_box
 #     cargo run --release --example mesh -- drivaer_box 0.004 --inside 15,0,3 --layers car --bare-coarsening 3
-# Runs in tests/output/drivaer-run. Uses simpleFoam from the path, or
-# OpenFOAM's `openfoam` launcher.
-set -e
+# Runs in parallel in tests/output/drivaer-run (NP=... to choose).
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
-mesh="$root/tests/output/drivaer_box/mesh/constant/polyMesh"
-run="$root/tests/output/drivaer-run"
-if command -v simpleFoam >/dev/null 2>&1; then
-    foam=""
-elif command -v openfoam >/dev/null 2>&1; then
-    foam="openfoam"
-else
-    echo "no OpenFOAM found: neither simpleFoam nor openfoam is in the path" >&2
-    exit 1
-fi
-if [ ! -d "$mesh" ]; then
-    echo "no mesh yet, see the top of this script" >&2
-    exit 1
-fi
-rm -rf "$run" && mkdir -p "$run"
-cp -r "$here/0" "$here/constant" "$here/system" "$run/"
-cp -r "$mesh" "$run/constant/polyMesh"
-touch "$run/case.foam"
-cd "$run"
-# The mesher makes walls without layers plain patches; wall functions on
-# the floor want a wall.
-$foam foamDictionary constant/polyMesh/boundary -entry entry0/floor/type -set wall > /dev/null
-echo "running simpleFoam in $run (log: $run/log.simpleFoam)"
-if ! $foam simpleFoam > log.simpleFoam 2>&1; then
-    echo "simpleFoam failed, see $run/log.simpleFoam:" >&2
-    tail -20 log.simpleFoam >&2
-    exit 1
-fi
-echo "drag coefficient: $(awk '!/^#/ {cd = $2} END {print cd}' postProcessing/forceCoeffs/0/coefficient.dat)"
-echo "open $run/case.foam in ParaView"
+exec "$here/../run-case.sh" "$here" "$root/tests/output/drivaer_box/mesh" "$root/tests/output/drivaer-run"
