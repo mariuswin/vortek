@@ -18,7 +18,8 @@ Starting from an STL file, the mesher
 
 1. heals the surface and remeshes it into evenly sized triangles (smaller
    in tight bends), keeping sharp edges and corners;
-2. grows prism layers from the wall, thinning them where they would not fit;
+2. grows prism layers from the wall, fanning them round sharp convex edges
+   and thinning them where they would not fit;
 3. builds an octree of hexahedra around the body and carves out a gap next
    to the wall;
 4. fills that gap with tetrahedra;
@@ -180,21 +181,22 @@ cargo run --release --example remesh_surface -- path/to/body.stl
 
 ## How good are the meshes?
 
-On the closed reference geometries, with default settings:
+On the reference geometries, with default settings:
 
 | geometry | cells | max non-orthogonality | max skewness | `checkMesh` |
 |---|---|---|---|---|
 | sphere | 210k | 50° | 3.0 | OK |
-| blob | 234k | 51° | 2.6 | OK |
-| simpleCar | 157k | 60° | 2.8 | OK |
-| cone | 178k | 64° | 4.9 | three skewed faces at the tip |
+| blob | 234k | 51° | 2.7 | OK |
+| simpleCar | 168k | 52° | 1.9 | OK |
+| cone | 182k | 60° | 2.8 | OK |
+| ONERA M6 in a box | 369k | 86° | 3.1 | OK |
 
 The mean non-orthogonality is around 10–12° in all of them; a 2:1 step
 between hexes always has about 25°, as it does in snappyHexMesh. That is
 `checkMesh` with its standard checks. With `-allGeometry` it also flags a few
 hundred faces (well under 0.1%) that OpenFOAM cannot cut into tets, mostly
-where polyhedra wrap round an edge of the hex core, and it calls most
-polyhedra "concave". The latter is normal for polyhedral meshes: their
+where polyhedra wrap round an edge of the hex core or where the layers fan
+round a corner, and it calls most polyhedra "concave". The latter is normal for polyhedral meshes: their
 faces are not quite flat.
 
 ## Limitations

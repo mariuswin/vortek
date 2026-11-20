@@ -239,7 +239,8 @@ pub fn core_mesh(tree: &Octree, ortho: &Orthotree, class: &[CellClass]) -> PolyM
 /// dual these are the centroids of interior tet faces, and without them
 /// the dual faces run straight from tet centroid to tet centroid, much
 /// flatter. Only points with `removable[p]` go, and only where every face
-/// keeps at least three points. Points are renumbered; `keep` maps old
+/// keeps at least three points. Points no face uses are dropped as well.
+/// Points are renumbered; `keep` maps old
 /// point indices to new ones (`u32::MAX` for removed).
 pub fn drop_edge_kinks(mesh: &mut PolyMesh, removable: &[bool]) -> Vec<u32> {
     let np = mesh.points.len();
@@ -262,7 +263,8 @@ pub fn drop_edge_kinks(mesh: &mut PolyMesh, removable: &[bool]) -> Vec<u32> {
             note(b, a, &mut nbrs, &mut degree);
         }
     }
-    let mut drop: Vec<bool> = (0..np).map(|p| removable[p] && degree[p] == 2).collect();
+    // Points no face uses any more go too.
+    let mut drop: Vec<bool> = (0..np).map(|p| degree[p] == 0 || (removable[p] && degree[p] == 2)).collect();
     // A face must keep three points; give a point back if it would not.
     for f in &mesh.faces {
         let left = f.iter().filter(|&&p| !drop[p as usize]).count();
@@ -299,6 +301,33 @@ pub struct Builder {
     current_tag: u8,
 }
 
+/// A face without repeated neighbouring points and without spikes (a point
+/// visited and left the same way, `x y x`), or `None` if fewer than three
+/// points are left. Where layer columns fan round a sharp edge, faces at
+/// the wall run together into edges and points, and the two halves of a
+/// strip quad share their centre, which turns the face across its diagonal
+/// into a spike.
+fn squeeze(mut pts: Vec<u32>) -> Option<Vec<u32>> {
+    loop {
+        pts.dedup();
+        while pts.len() > 1 && pts.first() == pts.last() {
+            pts.pop();
+        }
+        let n = pts.len();
+        if n < 3 {
+            return None;
+        }
+        let Some(i) = (0..n).find(|&i| pts[(i + n - 1) % n] == pts[(i + 1) % n]) else {
+            return Some(pts);
+        };
+        // Drop the tip and one copy of the point it hangs off.
+        let (a, b) = (i, (i + 1) % n);
+        let (hi, lo) = (a.max(b), a.min(b));
+        pts.remove(hi);
+        pts.remove(lo);
+    }
+}
+
 impl Builder {
     pub fn new(patches: &[(&str, PatchKind)]) -> Self {
         Builder {
@@ -316,8 +345,9 @@ impl Builder {
 
     /// Face between cells `from` and `to`, points ordered so the normal
     /// points out of `from`. Flipped here if `from` is not the owner.
-    pub fn internal(&mut self, mut pts: Vec<u32>, from: u32, to: u32) {
+    pub fn internal(&mut self, pts: Vec<u32>, from: u32, to: u32) {
         debug_assert_ne!(from, to);
+        let Some(mut pts) = squeeze(pts) else { return };
         if to < from {
             pts.reverse();
             self.faces.push((pts, to, Some(from), usize::MAX));
@@ -330,6 +360,7 @@ impl Builder {
     /// Boundary face of `owner`, normal pointing out of it.
     pub fn boundary(&mut self, pts: Vec<u32>, owner: u32, patch: usize) {
         debug_assert!(patch < self.patches.len());
+        let Some(pts) = squeeze(pts) else { return };
         self.faces.push((pts, owner, None, patch));
         self.tags.push(self.current_tag);
     }

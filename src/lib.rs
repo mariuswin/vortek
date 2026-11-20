@@ -20,6 +20,7 @@ pub mod check;
 pub mod foam;
 pub mod remesh;
 pub mod heal;
+pub mod fan;
 pub mod layers;
 pub mod tetfill;
 pub mod dual;

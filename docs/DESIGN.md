@@ -70,6 +70,24 @@ way SALOME does it, rather than dropped. Every prism has to pass a check of
 its six corner tetrahedra, which catches twisted cells as well as inverted
 ones.
 
+At a sharp convex edge (sharper than 45°, like a trailing edge or the rim of
+the cone's base) one column per vertex cannot work: the only direction both
+sides see is the bisector, almost in line with the faces, and the cells next
+to the edge come out sheared flat. So before the layers grow, each vertex on
+such an edge is split into copies at the same place (`fan`): one per side,
+growing straight off its own faces, and one more for every 40° of turn in
+between. Strips of triangles join the copies along the edge. They have no
+area on the wall, but their prisms are the wedges of a fan of cells round the
+edge, the O-grid look a structured mesher would give. Everything after that
+sees an ordinary surface; only on the wall itself, where the copies
+coincide, do faces run together into edges and points, and those are dropped.
+The two triangles of every strip quad share one centre in the dual, so there
+is no face across the quad's long diagonal. Where three such edges meet (a
+box corner) a cap of triangles to one more copy closes the fans. Where an
+edge ends on a smooth surface the fan narrows down to the last vertex, and
+where it ends on a part without layers (a wing on a symmetry plane) the
+columns slide along that part and zero-area triangles close the gap there.
+
 **4. Build the hex core** (`octree`, `orthotree`, `classify`). A linear
 octree, keyed by the Morton code of each cell's corner plus its level.
 Cells are refined towards the wall with a band that scales with their own
@@ -250,19 +268,20 @@ choice at the time.
 
 ## Where things stand
 
-On the closed reference geometries, apart from the cone's tip, the
-result passes `checkMesh` with its standard checks:
+All reference geometries pass `checkMesh` with its standard checks:
 
 | geometry | cells | max non-orthogonality | max skewness | checkMesh |
 |---|---|---|---|---|
 | sphere | 210k | 50° | 3.0 | OK |
-| blob | 234k | 51° | 2.6 | OK |
-| simpleCar | 157k | 60° | 2.8 | OK |
-| cone | 178k | 64° | 4.9 | three skewed faces at the apex |
+| blob | 234k | 51° | 2.7 | OK |
+| simpleCar | 168k | 52° | 1.9 | OK |
+| cone | 182k | 60° | 2.8 | OK |
+| ONERA M6 in a box | 369k | 86° | 3.1 | OK |
 
 With `-allGeometry`, `checkMesh` also reports a few hundred faces it cannot
 cut into tets (under 0.1% of all faces), mostly pieces of hex faces where a
-polyhedron wraps round a hex edge, and concave cells, which every
+polyhedron wraps round a hex edge and layer cells at the corners of fans,
+and concave cells, which every
 polyhedral mesh has since its faces are not quite flat. The whole run takes
 20 seconds to two minutes.
 
@@ -270,10 +289,14 @@ Until the dual dropped its kink points (the centroids of interior tet
 faces), over 10% of the faces could not be cut into tets, and ParaView,
 which cuts cells up the same way, drew those cells with holes in them.
 
-The ONERA M6 wing in a box (layers on the wing only, 358k cells) is not
-there yet: 14 faces fail the face-pyramid test and 19 are more than 70°
-non-orthogonal, at the trailing edge where it meets the symmetry plane and
-at the wing tip.
+The ONERA M6 wing in a box (layers on the wing only) got there in two
+steps. Its rounded tip has a radius close to the wall cell size; the
+remesher cut across it in a zig-zag and the layers folded, until edges got
+shorter in tight bends. Its trailing edge is a 12° wedge; with one column
+per vertex the layer cells there were sheared flat (102° non-orthogonality,
+17 inverted face pyramids), until the columns fanned round it. What is left
+are faces up to 86° where the trailing edge runs into the rounded tip and
+the fan has to narrow down to a single column.
 
 ## Known limitations
 
@@ -286,6 +309,10 @@ at the wing tip.
   cells at a pinch, the merged cell touches both faces at a hex edge, and
   its face there cannot be cut into tets. Most of the faces checkMesh still
   flags are of this kind.
+- **Fans narrow down abruptly** where a sharp edge ends on a smooth
+  surface (the wing's trailing edge at its tip), and the cells at corners
+  where three fans meet are bent. Both are where the worst layer cells are
+  now.
 - **Every wall is refined to the same size**, so a large box costs many
   cells along its walls.
 - **TetGen is an external dependency.** It is AGPL, so it is called as a

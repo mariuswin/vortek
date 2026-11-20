@@ -64,6 +64,7 @@ const SHRINK_FADE: f64 = 3.0;
 fn prism_check(
     wall: &TriSurface,
     layered: &[bool],
+    fan_tri: &[bool],
     points: &[[f64; 3]],
     heights: &[f64],
     sigma: &[f64],
@@ -87,7 +88,10 @@ fn prism_check(
                 tet6(hi(1), hi(0), hi(2), lo(1)),
                 tet6(hi(2), hi(1), hi(0), lo(2)),
             ];
-            let worst = corners.iter().copied().fold(f64::INFINITY, f64::min);
+            // A fan prism stands on an edge of the wall, not a triangle:
+            // in its first layer only the corners at the top count.
+            let first = if k == 0 && fan_tri[t] { 3 } else { 0 };
+            let worst = corners[first..].iter().copied().fold(f64::INFINITY, f64::min);
             if worst <= 0.0 {
                 bad.push((k, t));
             }
@@ -144,6 +148,17 @@ pub struct Layers {
     /// between layered and unlayered parts do, and slide along the latter.
     pub column: Vec<bool>,
     pub n_layers: usize,
+    /// Where vertices and triangles came from: convex sharp edges are
+    /// opened into fans (see `fan`), with copies of their vertices and
+    /// zero-area triangles between them.
+    pub origin_vertex: Vec<u32>,
+    pub origin_tri: Vec<u32>,
+    pub fan_tri: Vec<bool>,
+    /// Other half of a strip quad, or `u32::MAX` (see `fan::Split`).
+    pub partner: Vec<u32>,
+    /// Unit normal per triangle; for the zero-area ones that of the
+    /// triangle they stand in for.
+    pub tri_normal: Vec<[f64; 3]>,
     pub normals: Vec<[f64; 3]>,
     /// Step multiplier from the thickness correction, per wall vertex
     /// (compression included).
@@ -164,6 +179,8 @@ pub struct LayerReport {
     pub n_concave_zone: usize,
     /// Columns on the border to an unlayered part, sliding along it.
     pub n_sliding: usize,
+    /// Extra columns fanning round convex sharp edges.
+    pub n_fan_columns: usize,
     /// Unlayered triangles still folded after making room for the layers.
     /// Must be zero.
     pub shrink_folds: usize,
@@ -190,6 +207,9 @@ impl std::fmt::Display for LayerReport {
             "normals: min visibility {:.3}, {} invisible, max stretch {:.3}, {} smoothing steps rejected, {} vertices near concave edges",
             self.min_visibility, self.n_invisible, self.max_stretch, self.smoothing_rejected, self.n_concave_zone
         )?;
+        if self.n_fan_columns > 0 {
+            writeln!(f, "fan columns round convex sharp edges: {}", self.n_fan_columns)?;
+        }
         if self.n_sliding > 0 {
             writeln!(f, "sliding columns: {}, unlayered triangles still folded: {}", self.n_sliding, self.shrink_folds)?;
         }
@@ -244,14 +264,14 @@ fn visibility(n: [f64; 3], faces: &[[f64; 3]]) -> f64 {
 /// what SALOME calls shrinking the neighbouring mesh. Vertices on sharp
 /// edges of the unlayered parts (a box edge) stay put. Returns the number
 /// of unlayered triangles still folded.
-fn shrink(wall: &mut TriSurface, layered: &[bool], column: &[bool], points: &mut [[f64; 3]], n: usize) -> usize {
+fn shrink(wall: &mut TriSurface, layered: &[bool], tri_normal: &[[f64; 3]], column: &[bool], points: &mut [[f64; 3]], n: usize) -> usize {
     let nv = wall.points.len();
     let top = |points: &[[f64; 3]], v: usize| points[n * nv + v];
     let unl: Vec<usize> = (0..wall.num_tris()).filter(|&t| !layered[t]).collect();
     if unl.is_empty() {
         return 0;
     }
-    let ref_n: Vec<[f64; 3]> = unl.iter().map(|&t| wall.normal(t).unwrap_or([0.0; 3])).collect();
+    let ref_n: Vec<[f64; 3]> = unl.iter().map(|&t| tri_normal[t]).collect();
     let surf = TriSurface { points: wall.points.clone(), tris: unl.iter().map(|&t| wall.tris[t]).collect() };
     let bvh = crate::bvh::TriangleBvh::build(&surf);
 
@@ -342,10 +362,20 @@ fn shrink(wall: &mut TriSurface, layered: &[bool], column: &[bool], points: &mut
         .collect();
     for &v in &movable {
         let p = wall.points[v];
-        let Some(&(j, d)) = slides
-            .iter()
-            .min_by(|a, b| norm(sub(wall.points[a.0], p)).partial_cmp(&norm(sub(wall.points[b.0], p))).unwrap())
-        else {
+        // Nearest column; where several stand on one point (a fan round a
+        // sharp edge), the one leaning most towards v.
+        let key = |&(j, d): &(usize, [f64; 3])| {
+            let r = sub(p, wall.points[j]);
+            (norm(r), -dot(r, d) / norm(d).max(1e-300))
+        };
+        let Some(&(j, d)) = slides.iter().min_by(|a, b| {
+            let (ka, kb) = (key(a), key(b));
+            if (ka.0 - kb.0).abs() <= 1e-12 * (ka.0 + kb.0) {
+                ka.1.partial_cmp(&kb.1).unwrap()
+            } else {
+                ka.0.partial_cmp(&kb.0).unwrap()
+            }
+        }) else {
             continue;
         };
         // Full push within one column length, so a vertex right behind a
@@ -498,6 +528,16 @@ fn concave_zone(wall: &TriSurface, fnorm: &[[f64; 3]], radius: f64) -> Vec<bool>
     dist.iter().map(|d| d.is_finite()).collect()
 }
 
+/// Spherical interpolation between unit vectors `a` and `b`.
+fn slerp(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
+    let ang = dot(a, b).clamp(-1.0, 1.0).acos();
+    if ang < 1e-9 {
+        return a;
+    }
+    let (wa, wb) = (((1.0 - t) * ang).sin() / ang.sin(), (t * ang).sin() / ang.sin());
+    normalize(add(scale(a, wa), scale(b, wb))).unwrap_or(a)
+}
+
 /// Signed volume of a tetrahedron, times six.
 fn tet6(a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3]) -> f64 {
     dot(cross(sub(b, a), sub(c, a)), sub(d, a))
@@ -512,21 +552,38 @@ pub fn grow(wall: &TriSurface, spec: &LayerSpec) -> (Layers, LayerReport) {
 /// floor of a box), the columns slide along the unlayered surface, and the
 /// unlayered triangles next to them are pulled back to start at the top
 /// of the columns (see `shrink`).
-pub fn grow_on(wall: &TriSurface, spec: &LayerSpec, layered: &[bool]) -> (Layers, LayerReport) {
-    let nv = wall.points.len();
+pub fn grow_on(input: &TriSurface, spec: &LayerSpec, input_layered: &[bool]) -> (Layers, LayerReport) {
     let mut report = LayerReport::default();
+    let split = crate::fan::split(input, input_layered);
+    let wall = &split.wall;
+    let layered = &split.layered[..];
+    let fan_tri = &split.fan_tri[..];
+    let origin = &split.origin_vertex[..];
+    let nv = wall.points.len();
+    report.n_fan_columns = split.copy.iter().filter(|c| **c != crate::fan::Copy::Wall).count();
 
-    // Unit face normals and the faces around each vertex.
-    let fnorm: Vec<[f64; 3]> = (0..wall.num_tris())
-        .map(|t| wall.normal(t).unwrap_or([0.0; 3]))
-        .collect();
+    // Unit face normals and the faces around each vertex. Fan triangles
+    // have no area on the wall and take part only where noted.
+    let tri_normal: Vec<[f64; 3]> =
+        (0..wall.num_tris()).map(|t| input.normal(split.origin_tri[t] as usize).unwrap_or([0.0; 3])).collect();
+    let fnorm: Vec<[f64; 3]> = (0..wall.num_tris()).map(|t| if fan_tri[t] { [0.0; 3] } else { tri_normal[t] }).collect();
     let mut vfaces: Vec<Vec<[f64; 3]>> = vec![Vec::new(); nv];
+    // Neighbours across real triangles (for smoothing), and across fan
+    // triangles too (for keeping the thickness gradual).
     let mut vnb: Vec<Vec<u32>> = vec![Vec::new(); nv];
+    let mut vnb_all: Vec<Vec<u32>> = vec![Vec::new(); nv];
     let mut unlayered_n = vec![[0.0; 3]; nv];
     for (t, tri) in wall.tris.iter().enumerate() {
         for k in 0..3 {
             if !layered[t] {
-                unlayered_n[tri[k] as usize] = add(unlayered_n[tri[k] as usize], fnorm[t]);
+                let o = origin[tri[k] as usize] as usize;
+                unlayered_n[o] = add(unlayered_n[o], tri_normal[t]);
+                continue;
+            }
+            for j in 1..3 {
+                vnb_all[tri[k] as usize].push(tri[(k + j) % 3]);
+            }
+            if fan_tri[t] {
                 continue;
             }
             vfaces[tri[k] as usize].push(fnorm[t]);
@@ -535,14 +592,14 @@ pub fn grow_on(wall: &TriSurface, spec: &LayerSpec, layered: &[bool]) -> (Layers
             }
         }
     }
-    for nb in &mut vnb {
+    for nb in vnb.iter_mut().chain(vnb_all.iter_mut()) {
         nb.sort_unstable();
         nb.dedup();
     }
-    let column: Vec<bool> = vfaces.iter().map(|f| !f.is_empty()).collect();
+    let column: Vec<bool> = (0..nv).map(|v| !vfaces[v].is_empty() || split.copy[v] != crate::fan::Copy::Wall).collect();
     // Columns on the border to an unlayered part stay in its plane.
     let slide: Vec<Option<[f64; 3]>> = (0..nv)
-        .map(|v| if column[v] { normalize(unlayered_n[v]) } else { None })
+        .map(|v| if column[v] { normalize(unlayered_n[origin[v] as usize]) } else { None })
         .collect();
     let in_plane = |v: usize, n: [f64; 3]| -> [f64; 3] {
         match slide[v] {
@@ -593,6 +650,21 @@ pub fn grow_on(wall: &TriSurface, spec: &LayerSpec, layered: &[bool]) -> (Layers
         }
     }
 
+    // Fan columns turn evenly from one side of their edge to the other.
+    for v in 0..nv {
+        match &split.copy[v] {
+            crate::fan::Copy::Wall => {}
+            crate::fan::Copy::Fan { from, to, t } => {
+                let (a, b) = (normals[*from as usize], normals[*to as usize]);
+                normals[v] = in_plane(v, slerp(a, b, *t));
+            }
+            crate::fan::Copy::Cap(sides) => {
+                let s = sides.iter().fold([0.0; 3], |s, &c| add(s, normals[c as usize]));
+                normals[v] = in_plane(v, normalize(s).unwrap_or(normals[sides[0] as usize]));
+            }
+        }
+    }
+
     // 3. Thickness correction.
     let mut stretch: Vec<f64> = column.iter().map(|&c| if c { 1.0 } else { 0.0 }).collect();
     report.min_visibility = f64::INFINITY;
@@ -621,7 +693,7 @@ pub fn grow_on(wall: &TriSurface, spec: &LayerSpec, layered: &[bool]) -> (Layers
     let bvh = crate::bvh::TriangleBvh::build(wall);
     let mut sigma = vec![1.0f64; nv];
     for v in 0..nv {
-        if vfaces[v].is_empty() {
+        if !column[v] {
             continue;
         }
         let n = normals[v];
@@ -638,7 +710,7 @@ pub fn grow_on(wall: &TriSurface, spec: &LayerSpec, layered: &[bool]) -> (Layers
         for _ in 0..100 {
             let mut changed = false;
             for v in 0..nv {
-                for &w in &vnb[v] {
+                for &w in &vnb_all[v] {
                     let cap = sigma[w as usize] + MAX_SIGMA_STEP;
                     if sigma[v] > cap {
                         sigma[v] = cap;
@@ -663,7 +735,7 @@ pub fn grow_on(wall: &TriSurface, spec: &LayerSpec, layered: &[bool]) -> (Layers
     };
     let mut points = build(&sigma);
     for round in 0..COMPRESSION_ROUNDS {
-        let bad = prism_check(wall, layered, &points, &heights, &sigma, None);
+        let bad = prism_check(wall, layered, fan_tri, &points, &heights, &sigma, None);
         if bad.is_empty() {
             break;
         }
@@ -687,7 +759,7 @@ pub fn grow_on(wall: &TriSurface, spec: &LayerSpec, layered: &[bool]) -> (Layers
 
     // Final prism validity, reported.
     report.min_corner_ratio = f64::INFINITY;
-    let bad = prism_check(wall, layered, &points, &heights, &sigma, Some(&mut report.min_corner_ratio));
+    let bad = prism_check(wall, layered, fan_tri, &points, &heights, &sigma, Some(&mut report.min_corner_ratio));
     report.n_prisms = n_layers * layered.iter().filter(|&&l| l).count();
     report.n_bad_prisms = bad.len();
     for &(k, t) in bad.iter().take(10) {
@@ -699,13 +771,18 @@ pub fn grow_on(wall: &TriSurface, spec: &LayerSpec, layered: &[bool]) -> (Layers
     // 5. Make room on the unlayered parts next to sliding columns.
     let mut wall_out = wall.clone();
     if report.n_sliding > 0 {
-        report.shrink_folds = shrink(&mut wall_out, layered, &column, &mut points, n_layers);
+        report.shrink_folds = shrink(&mut wall_out, layered, &tri_normal, &column, &mut points, n_layers);
     }
 
     (
         Layers {
             wall: wall_out,
             layered: layered.to_vec(),
+            origin_vertex: split.origin_vertex.clone(),
+            origin_tri: split.origin_tri.clone(),
+            fan_tri: split.fan_tri.clone(),
+            partner: split.partner.clone(),
+            tri_normal,
             column,
             n_layers,
             normals,
@@ -773,6 +850,8 @@ pub fn layer_mesh(l: &Layers) -> PolyMesh {
         }
         let t = t as u32;
         // Wall triangles face into the prism, so the wall face is reversed.
+        // On a fan triangle this face has no area, but it keeps the prism
+        // closed.
         b.boundary(vec![pt(0, tri[0]), pt(0, tri[2]), pt(0, tri[1])], cell(0, t), PATCH_WALL);
         for k in 0..nl {
             let top: Vec<u32> = tri.iter().map(|&v| pt(k + 1, v)).collect();
@@ -870,7 +949,8 @@ mod tests {
         assert!(r.is_ok(), "{r}");
         // Every top point is at least the stack height off the cube.
         let stack = spec.heights()[4];
-        let nv = wall.points.len();
+        let nv = layers.wall.points.len();
+        assert!(rep.n_fan_columns > 0, "{rep}");
         for p in &layers.points[4 * nv..] {
             let d = (0..3).map(|i| (p[i] - 1.0).max(-p[i]).max(0.0).powi(2)).sum::<f64>().sqrt();
             assert!(d > stack * 0.999, "top point {p:?} only {d} off the cube, stack {stack}");
@@ -906,9 +986,9 @@ mod tests {
         let (layers, rep) = grow(&wall, &spec);
         assert!(rep.n_proximity_limited > 0, "{rep}");
         assert_eq!(rep.n_bad_prisms, 0, "{rep}");
-        let nv = wall.points.len();
+        let nv = layers.wall.points.len();
         for v in 0..nv {
-            let (p0, top) = (wall.points[v], layers.points[5 * nv + v]);
+            let (p0, top) = (layers.wall.points[v], layers.points[5 * nv + v]);
             // Wall points on the facing sides stay on their side of x = 1.025.
             if (p0[0] - 1.0).abs() < 1e-9 && p0[1] > 0.1 && p0[1] < 0.9 && p0[2] > 0.1 && p0[2] < 0.9 {
                 assert!(top[0] < 1.025, "stack of {p0:?} reaches {top:?}");
@@ -966,12 +1046,13 @@ mod tests {
         assert!(rep.n_sliding > 0, "{rep}");
         assert_eq!(rep.n_bad_prisms, 0, "{rep}");
         assert_eq!(rep.shrink_folds, 0, "{rep}");
-        let nv = wall.points.len();
+        let nv = lay.wall.points.len();
         for v in 0..nv {
-            if lay.column[v] && wall.points[v][2].abs() < 1e-12 && layered.iter().zip(&wall.tris).any(|(&l, t)| !l && t.contains(&(v as u32))) {
+            let on_floor = lay.layered.iter().zip(&lay.wall.tris).any(|(&l, t)| !l && t.contains(&(v as u32)));
+            if lay.column[v] && wall.points[lay.origin_vertex[v] as usize][2].abs() < 1e-12 && on_floor {
                 // A column at the cube's foot ends on the floor, outside the cube.
                 let top = lay.points[4 * nv + v];
-                assert!(top[2].abs() < 1e-12, "column of {:?} leaves the floor: {top:?}", wall.points[v]);
+                assert!(top[2].abs() < 1e-12, "column of {:?} leaves the floor: {top:?}", lay.wall.points[v]);
                 assert!(top[0] < -1e-6 || top[0] > 1.0 + 1e-6 || top[1] < -1e-6 || top[1] > 1.0 + 1e-6, "{top:?}");
             }
         }

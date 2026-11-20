@@ -415,6 +415,7 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill, parts: &[u32],
         .iter()
         .filter(|(_, ts)| {
             ts.len() == 2
+                && !ts.iter().any(|&t| layers.fan_tri[t as usize])
                 && dot(
                     wall.normal(ts[0] as usize).unwrap_or([0.0; 3]),
                     wall.normal(ts[1] as usize).unwrap_or([0.0; 3]),
@@ -796,13 +797,45 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill, parts: &[u32],
 
     // ---- points
     let mut pts = Points { pos: Vec::new(), id: HashMap::default() };
-    let layer_c = |pts: &mut Points, k: u32, t: u32| {
-        let tri = wall.tris[t as usize];
-        pts.get(Key::LayerCentroid(k, t), || centroid(&[lpos(k, tri[0]), lpos(k, tri[1]), lpos(k, tri[2])]))
+    // On the wall (level 0) the copies of a vertex at a fan are one point,
+    // and so are the points derived from them.
+    let org = |v: u32| layers.origin_vertex[v as usize];
+    let layer_v = |pts: &mut Points, k: u32, v: u32| {
+        let v = if k == 0 { org(v) } else { v };
+        pts.get(Key::LayerVertex(k, v), || lpos(k, v))
     };
     let layer_m = |pts: &mut Points, k: u32, a: u32, b: u32| {
+        let (a, b) = if k == 0 { (org(a), org(b)) } else { (a, b) };
+        if a == b {
+            return pts.get(Key::LayerVertex(k, a), || lpos(k, a));
+        }
         let (a, b) = sorted2(a, b);
         pts.get(Key::LayerMid(k, a, b), || centroid(&[lpos(k, a), lpos(k, b)]))
+    };
+    let layer_c = |pts: &mut Points, k: u32, t: u32| {
+        let tri = wall.tris[t as usize];
+        if k == 0 && layers.fan_tri[t as usize] {
+            // A fan triangle on the wall is an edge or a point.
+            let mut o = tri.map(org).to_vec();
+            o.sort_unstable();
+            o.dedup();
+            return match o[..] {
+                [a] => layer_m(pts, 0, a, a),
+                [a, b] => layer_m(pts, 0, a, b),
+                _ => pts.get(Key::LayerCentroid(k, t), || centroid(&[lpos(k, tri[0]), lpos(k, tri[1]), lpos(k, tri[2])])),
+            };
+        }
+        let q = layers.partner[t as usize];
+        if q != NONE {
+            // One centre for both halves of a strip quad.
+            let mut c: Vec<u32> = tri.to_vec();
+            c.extend(wall.tris[q as usize]);
+            c.sort_unstable();
+            c.dedup();
+            let ps: Vec<[f64; 3]> = c.iter().map(|&v| lpos(k, v)).collect();
+            return pts.get(Key::LayerCentroid(k, t.min(q)), || centroid(&ps));
+        }
+        pts.get(Key::LayerCentroid(k, t), || centroid(&[lpos(k, tri[0]), lpos(k, tri[1]), lpos(k, tri[2])]))
     };
     let face_c = |pts: &mut Points, f: u32| -> u32 {
         if let Some(bf) = bfaces.get(&f) {
@@ -837,7 +870,7 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill, parts: &[u32],
         let layered = parts.iter().zip(&layers.layered).any(|(&p, &l)| p as usize == i && l);
         patch_list.push((name.as_str(), if layered { PatchKind::Wall } else { PatchKind::Patch }));
     }
-    let patch_of = |t: u32| 1 + parts[t as usize] as usize;
+    let patch_of = |t: u32| 1 + parts[layers.origin_tri[t as usize] as usize] as usize;
     let mut b = Builder::new(&patch_list);
 
     // ---- core faces other than the gap, with midpoints where a core edge
@@ -890,6 +923,10 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill, parts: &[u32],
                 }
                 let poly = orient(&pts.pos, poly, n);
                 if k == 0 {
+                    // A fan column stands on an edge: no wall face.
+                    if order.iter().all(|&i| layers.fan_tri[tris[i].2 as usize]) {
+                        continue;
+                    }
                     let mut down = poly;
                     down.reverse();
                     b.boundary(down, layer_cell(0, v, 0), wall_patch);
@@ -900,18 +937,23 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill, parts: &[u32],
             }
             for (si, sec) in sectors.iter().enumerate() {
                 let si = si as u32;
-                let mut poly = vec![pts.get(Key::LayerVertex(k, v), || lpos(k, v))];
+                let mut poly = vec![layer_v(&mut pts, k, v)];
                 let mut sn = [0.0; 3];
                 for &i in sec {
                     let (x, _, t) = tris[i];
                     poly.push(layer_m(&mut pts, k, v, x));
                     poly.push(layer_c(&mut pts, k, t));
-                    sn = add(sn, wall.normal(t as usize).unwrap_or([0.0; 3]));
+                    if !layers.fan_tri[t as usize] {
+                        sn = add(sn, layers.tri_normal[t as usize]);
+                    }
                 }
                 let last = tris[*sec.last().unwrap()].1;
                 poly.push(layer_m(&mut pts, k, v, last));
-                let poly = orient(&pts.pos, poly, sn);
+                let poly = orient(&pts.pos, poly, if sn == [0.0; 3] { n } else { sn });
                 if k == 0 {
+                    if sec.iter().all(|&i| layers.fan_tri[tris[i].2 as usize]) {
+                        continue;
+                    }
                     let mut down = poly;
                     down.reverse();
                     b.boundary(down, layer_cell(0, v, si), patch_of(tris[sec[0]].2));
@@ -936,7 +978,7 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill, parts: &[u32],
             // the unlayered part, which the columns slide along.
             let t = ts[0];
             let Some(&other) = all.iter().find(|&&o| !layers.layered[o as usize]) else { continue };
-            let out_of_column = scale(wall.normal(other as usize).unwrap_or([0.0; 3]), -1.0);
+            let out_of_column = scale(layers.tri_normal[other as usize], -1.0);
             for k in 0..nl {
                 let dir = sub(add(lpos(k, w), lpos(k + 1, w)), add(lpos(k, v), lpos(k + 1, v)));
                 let poly = vec![
@@ -949,10 +991,10 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill, parts: &[u32],
                 b.internal(poly, layer_cell(k, v, sv(v, t)), layer_cell(k, w, sv(w, t)));
                 for u in [v, w] {
                     let poly = vec![
-                        pts.get(Key::LayerVertex(k, u), || lpos(k, u)),
+                        layer_v(&mut pts, k, u),
                         layer_m(&mut pts, k, v, w),
                         layer_m(&mut pts, k + 1, v, w),
-                        pts.get(Key::LayerVertex(k + 1, u), || lpos(k + 1, u)),
+                        layer_v(&mut pts, k + 1, u),
                     ];
                     let poly = orient(&pts.pos, poly, out_of_column);
                     b.boundary(poly, layer_cell(k, u, sv(u, t)), patch_of(other));
@@ -996,10 +1038,10 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill, parts: &[u32],
                     continue;
                 }
                 let poly = vec![
-                    pts.get(Key::LayerVertex(k, u), || lpos(k, u)),
+                    layer_v(&mut pts, k, u),
                     layer_m(&mut pts, k, v, w),
                     layer_m(&mut pts, k + 1, v, w),
-                    pts.get(Key::LayerVertex(k + 1, u), || lpos(k + 1, u)),
+                    layer_v(&mut pts, k + 1, u),
                 ];
                 let d = sub(layer_centroid_pos(k, t1), layer_centroid_pos(k, t0));
                 let poly = orient(&pts.pos, poly, d);
