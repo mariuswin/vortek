@@ -17,6 +17,9 @@
 //! subdivision: node, edge midpoints, face centroids, tet centroid). A
 //! transition cell is a set of corner regions of one node. Faces are the
 //! quads between corner regions of different cells, merged per cell pair.
+//! At the end the centroids of interior tet faces are dropped again: they
+//! only put kinks into the edges between tet centroids, and the faces come
+//! out much flatter without them.
 //!
 //! An interior node gets one cell. A boundary node gets one cell per
 //! *sector*: the boundary triangles around it, grouped across every edge
@@ -1139,9 +1142,19 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill, parts: &[u32],
             _ => false,
         };
     }
-    rep.free_points = free;
-    let (mesh, kinds) = b.finish_tagged(pts.pos, n_cells);
+    let (mut mesh, kinds) = b.finish_tagged(pts.pos, n_cells);
     rep.face_kind = kinds;
+    // The centroids of interior tet faces are only kinks in the edges
+    // between tet centroids; with them every dual face zig-zags, and
+    // OpenFOAM and ParaView cannot cut it into tets (on the car 23,000
+    // faces, against 300 without them).
+    let keep = crate::polymesh::drop_edge_kinks(&mut mesh, &free);
+    rep.free_points = vec![false; mesh.points.len()];
+    for (old, &new) in keep.iter().enumerate() {
+        if new != u32::MAX {
+            rep.free_points[new as usize] = free[old];
+        }
+    }
     (mesh, rep)
 }
 

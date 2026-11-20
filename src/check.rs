@@ -373,6 +373,47 @@ pub struct Quality {
     /// away from the owner centre and towards the neighbour centre: folded
     /// faces, and cells poking through faces (tangled geometry).
     pub bad_face_tets: Vec<usize>,
+    /// Faces OpenFOAM and ParaView cannot decompose into tets
+    /// (`foam_face_decomposable`); `checkMesh -allGeometry` "face tets".
+    pub undecomposable_faces: Vec<usize>,
+}
+
+/// OpenFOAM's tet decomposition of a face (`polyMeshTetDecomposition`):
+/// a fan from one of the face's own points, each triangle joined to the
+/// cell centre. Works if some base point gives positive tets for the
+/// owner and the neighbour alike. ParaView cuts polyhedra up the same way,
+/// so a face that fails here shows up there as a hole in the cell.
+pub fn foam_face_decomposable(points: &[[f64; 3]], face: &[u32], co: [f64; 3], cn: Option<[f64; 3]>) -> bool {
+    let n = face.len();
+    if n == 3 {
+        let p = |k: usize| points[face[k] as usize];
+        let tn = cross(sub(p(1), p(0)), sub(p(2), p(0)));
+        let ok_o = tet_quality(tn, p(0), co) > MIN_TET_QUALITY;
+        return ok_o && cn.map_or(true, |cn| -tet_quality(tn, p(0), cn) > MIN_TET_QUALITY);
+    }
+    (0..n).any(|base| {
+        let b = points[face[base] as usize];
+        (1..n - 1).all(|k| {
+            let a = points[face[(base + k) % n] as usize];
+            let c = points[face[(base + k + 1) % n] as usize];
+            let tn = cross(sub(a, b), sub(c, b));
+            tet_quality(tn, b, co) > MIN_TET_QUALITY && cn.map_or(true, |cn| -tet_quality(tn, b, cn) > MIN_TET_QUALITY)
+        })
+    })
+}
+
+/// OpenFOAM's `polyMeshTetDecomposition::minTetQuality`.
+const MIN_TET_QUALITY: f64 = 1e-15;
+
+/// Signed volume of the tet (centre, triangle) over the cube of its
+/// triangle's size: scale free, positive when the triangle's normal `tn`
+/// (twice its area) points away from `centre`.
+fn tet_quality(tn: [f64; 3], on_tri: [f64; 3], centre: [f64; 3]) -> f64 {
+    let a = norm(tn);
+    if a == 0.0 {
+        return 0.0;
+    }
+    dot(tn, sub(on_tri, centre)) / (a * a.sqrt())
 }
 
 pub fn quality(mesh: &PolyMesh, g: &Geometry) -> Quality {
@@ -437,6 +478,9 @@ pub fn quality(mesh: &PolyMesh, g: &Geometry) -> Quality {
         let cn = (f < ni).then(|| g.cell_centres[mesh.neighbour[f] as usize]);
         if crate::optimize::face_tet_failures(&mesh.points, &mesh.faces[f], g.face_centres[f], co, cn) > 0 {
             q.bad_face_tets.push(f);
+        }
+        if !foam_face_decomposable(&mesh.points, &mesh.faces[f], co, cn) {
+            q.undecomposable_faces.push(f);
         }
     }
     q

@@ -171,7 +171,12 @@ impl State<'_> {
         // away from the owner centre and towards the neighbour centre. A
         // cell that pokes through a face, or a face folded over itself,
         // fails this even where the angles look fine.
-        let tets = face_tet_failures(&self.mesh.points, &self.mesh.faces[f], fc, co, cn);
+        let mut tets = face_tet_failures(&self.mesh.points, &self.mesh.faces[f], fc, co, cn);
+        // And OpenFOAM's own decomposition, a fan from one of the face's
+        // corners: what checkMesh tests and ParaView draws.
+        if tets == 0 && !crate::check::foam_face_decomposable(&self.mesh.points, &self.mesh.faces[f], co, cn) {
+            tets = 1;
+        }
         let d = match cn {
             Some(cn) => sub(cn, co),
             None => scale(n, dot(n, sub(fc, co))),

@@ -171,17 +171,18 @@ On the closed reference geometries, with default settings:
 
 | geometry | cells | max non-orthogonality | max skewness | `checkMesh` |
 |---|---|---|---|---|
-| sphere | 210k | 53° | 2.6 | OK |
-| blob | 234k | 63° | 2.4 | OK |
+| sphere | 210k | 50° | 3.0 | OK |
+| blob | 234k | 51° | 2.6 | OK |
 | simpleCar | 157k | 60° | 2.8 | OK |
-| cone | 178k | 74° | 4.9 | five skewed faces and two failed pyramids at the tip |
+| cone | 178k | 64° | 4.9 | three skewed faces at the tip |
 
 The mean non-orthogonality is around 10–12° in all of them; a 2:1 step
 between hexes always has about 25°, as it does in snappyHexMesh. That is
-`checkMesh` with its standard checks. With `-allGeometry` it also flags many
-faces whose decomposition into tets is poor and many concave cells, mostly
-in the polyhedra right against the hexes; improving those is the next big
-item.
+`checkMesh` with its standard checks. With `-allGeometry` it also flags a few
+hundred faces (well under 0.1%) that OpenFOAM cannot cut into tets, mostly
+where polyhedra wrap round an edge of the hex core, and it calls most
+polyhedra "concave". The latter is normal for polyhedral meshes: their
+faces are not quite flat.
 
 ## Limitations
 

@@ -234,6 +234,62 @@ pub fn core_mesh(tree: &Octree, ortho: &Orthotree, class: &[CellClass]) -> PolyM
     b.finish(points, n_cells as usize)
 }
 
+/// Remove points that sit on a single edge between two others: they are
+/// only kinks in that edge, and every face through them zig-zags. In the
+/// dual these are the centroids of interior tet faces, and without them
+/// the dual faces run straight from tet centroid to tet centroid, much
+/// flatter. Only points with `removable[p]` go, and only where every face
+/// keeps at least three points. Points are renumbered; `keep` maps old
+/// point indices to new ones (`u32::MAX` for removed).
+pub fn drop_edge_kinks(mesh: &mut PolyMesh, removable: &[bool]) -> Vec<u32> {
+    let np = mesh.points.len();
+    let mut nbrs: Vec<[u32; 3]> = vec![[u32::MAX; 3]; np];
+    let mut degree = vec![0u8; np];
+    let note = |a: u32, b: u32, nbrs: &mut Vec<[u32; 3]>, degree: &mut Vec<u8>| {
+        let (ai, d) = (a as usize, degree[a as usize] as usize);
+        if nbrs[ai][..d.min(3)].contains(&b) {
+            return;
+        }
+        if d < 3 {
+            nbrs[ai][d] = b;
+        }
+        degree[ai] = degree[ai].saturating_add(1).min(3);
+    };
+    for f in &mesh.faces {
+        for k in 0..f.len() {
+            let (a, b) = (f[k], f[(k + 1) % f.len()]);
+            note(a, b, &mut nbrs, &mut degree);
+            note(b, a, &mut nbrs, &mut degree);
+        }
+    }
+    let mut drop: Vec<bool> = (0..np).map(|p| removable[p] && degree[p] == 2).collect();
+    // A face must keep three points; give a point back if it would not.
+    for f in &mesh.faces {
+        let left = f.iter().filter(|&&p| !drop[p as usize]).count();
+        if left < 3 {
+            for &p in f {
+                drop[p as usize] = false;
+            }
+        }
+    }
+    let mut keep = vec![u32::MAX; np];
+    let mut points = Vec::with_capacity(np);
+    for p in 0..np {
+        if !drop[p] {
+            keep[p] = points.len() as u32;
+            points.push(mesh.points[p]);
+        }
+    }
+    for f in &mut mesh.faces {
+        f.retain(|&p| !drop[p as usize]);
+        for p in f.iter_mut() {
+            *p = keep[*p as usize];
+        }
+    }
+    mesh.points = points;
+    keep
+}
+
 /// Collects faces in any order and sorts them into polyMesh layout.
 pub struct Builder {
     faces: Vec<(Vec<u32>, u32, Option<u32>, usize)>,
@@ -324,6 +380,54 @@ impl Builder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kinks_go_corners_stay() {
+        // Two cells: unit cubes side by side, with an extra point in the
+        // middle of the top edge of the shared face (a kink, degree 2) and
+        // one in the middle of the shared face's bottom edge that is not
+        // removable.
+        let mut pts: Vec<[f64; 3]> = Vec::new();
+        for x in 0..3 {
+            for y in 0..2 {
+                for z in 0..2 {
+                    pts.push([x as f64, y as f64, z as f64]);
+                }
+            }
+        }
+        let id = |x: u32, y: u32, z: u32| x * 4 + y * 2 + z;
+        pts.push([1.0, 0.5, 1.0]); // 12: on edge (1,0,1)-(1,1,1)
+        let mut b = Builder::new(&[("all", PatchKind::Patch)]);
+        b.internal(vec![id(1, 0, 0), id(1, 1, 0), id(1, 1, 1), 12, id(1, 0, 1)], 0, 1);
+        for (c, x0) in [(0u32, 0u32), (1, 1)] {
+            let x1 = x0 + 1;
+            if x0 == 0 {
+                b.boundary(vec![id(0, 0, 0), id(0, 0, 1), id(0, 1, 1), id(0, 1, 0)], c, 0);
+            } else {
+                b.boundary(vec![id(2, 0, 0), id(2, 1, 0), id(2, 1, 1), id(2, 0, 1)], c, 0);
+            }
+            b.boundary(vec![id(x0, 0, 0), id(x1, 0, 0), id(x1, 0, 1), id(x0, 0, 1)], c, 0);
+            b.boundary(vec![id(x0, 1, 0), id(x0, 1, 1), id(x1, 1, 1), id(x1, 1, 0)], c, 0);
+            b.boundary(vec![id(x0, 0, 0), id(x0, 1, 0), id(x1, 1, 0), id(x1, 0, 0)], c, 0);
+            let top = if x0 == 0 {
+                vec![id(0, 0, 1), id(1, 0, 1), 12, id(1, 1, 1), id(0, 1, 1)]
+            } else {
+                vec![id(1, 0, 1), id(2, 0, 1), id(2, 1, 1), id(1, 1, 1), 12]
+            };
+            b.boundary(top, c, 0);
+        }
+        let mut mesh = b.finish(pts, 2);
+        assert!(crate::check::check(&mesh).is_ok());
+        let mut removable = vec![false; 13];
+        removable[12] = true;
+        removable[id(1, 0, 1) as usize] = true; // a corner: degree 3, stays
+        let keep = drop_edge_kinks(&mut mesh, &removable);
+        assert_eq!(keep[12], u32::MAX);
+        assert_ne!(keep[id(1, 0, 1) as usize], u32::MAX);
+        assert_eq!(mesh.points.len(), 12);
+        assert!(mesh.faces.iter().all(|f| f.len() == 4));
+        assert!(crate::check::check(&mesh).is_ok());
+    }
     use crate::check::check;
     use crate::orthotree::{balance, BalanceKind};
     use crate::Aabb;

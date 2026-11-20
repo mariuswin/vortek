@@ -206,13 +206,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let q = check::quality(&mesh, &check::geometry(&mesh));
     println!("\n{report}");
     println!(
-        "non-orthogonality max {:.1} mean {:.1} deg, skewness max {:.2}, failed face pyramids {}, failed face tets {}",
+        "non-orthogonality max {:.1} mean {:.1} deg, skewness max {:.2}, failed face pyramids {}, failed face tets {}, not decomposable {}",
         q.max_non_ortho_deg,
         q.mean_non_ortho_deg,
         q.max_skewness,
         q.bad_pyramid_faces.len(),
-        q.bad_face_tets.len()
+        q.bad_face_tets.len(),
+        q.undecomposable_faces.len()
     );
+    {
+        let kind = |c: u32| {
+            let c = c as usize;
+            if c < drep.core_cells { "hex" } else if c < first_transition { "layer" } else { "poly" }
+        };
+        let mut by: std::collections::BTreeMap<String, usize> = Default::default();
+        for &f in &q.undecomposable_faces {
+            let n = if f < mesh.neighbour.len() { kind(mesh.neighbour[f]) } else { "boundary" };
+            let free = mesh.faces[f].iter().any(|&p| drep.free_points[p as usize]);
+            *by.entry(format!("{}-{}{}", kind(mesh.owner[f]), n, if free { "" } else { " (fixed)" })).or_insert(0) += 1;
+        }
+        if !by.is_empty() {
+            println!("not decomposable by cells: {by:?}");
+        }
+    }
     if skip_optimise && !q.bad_face_tets.is_empty() {
         // Face indices still match the dual's tags only without the quality
         // pass (it can merge cells).

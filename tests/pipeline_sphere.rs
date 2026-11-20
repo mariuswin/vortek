@@ -75,4 +75,8 @@ fn coarse_sphere_end_to_end() {
     assert!(q.bad_pyramid_faces.is_empty(), "{} bad pyramids", q.bad_pyramid_faces.len());
     assert!(q.max_non_ortho_deg < 70.0, "non-orthogonality {}", q.max_non_ortho_deg);
     assert!(q.max_skewness < 4.0, "skewness {}", q.max_skewness);
+    // Faces OpenFOAM cannot cut into tets show up as holes in ParaView.
+    // Before the dual dropped its kink points this was over 10% of faces.
+    let share = q.undecomposable_faces.len() as f64 / mesh.faces.len() as f64;
+    assert!(share < 0.01, "{} faces not decomposable", q.undecomposable_faces.len());
 }

@@ -227,20 +227,25 @@ choice at the time.
 
 ## Where things stand
 
-On the closed reference geometries the whole pipeline takes one to four
-minutes, most of it in the quality pass. Apart from the cone's tip, the
+On the closed reference geometries, apart from the cone's tip, the
 result passes `checkMesh` with its standard checks:
 
 | geometry | cells | max non-orthogonality | max skewness | checkMesh |
 |---|---|---|---|---|
-| sphere | 210k | 53° | 2.6 | OK |
-| blob | 234k | 63° | 2.4 | OK |
+| sphere | 210k | 50° | 3.0 | OK |
+| blob | 234k | 51° | 2.6 | OK |
 | simpleCar | 157k | 60° | 2.8 | OK |
-| cone | 178k | 74° | 4.9 | five skewed faces and two failed pyramids at the apex |
+| cone | 178k | 64° | 4.9 | three skewed faces at the apex |
 
-With `-allGeometry`, `checkMesh` also reports faces whose tet decomposition
-is poor (a few percent of all faces) and concave cells, mostly in the
-polyhedra against the hex staircase.
+With `-allGeometry`, `checkMesh` also reports a few hundred faces it cannot
+cut into tets (under 0.1% of all faces), mostly pieces of hex faces where a
+polyhedron wraps round a hex edge, and concave cells, which every
+polyhedral mesh has since its faces are not quite flat. The whole run takes
+20 seconds to two minutes.
+
+Until the dual dropped its kink points (the centroids of interior tet
+faces), over 10% of the faces could not be cut into tets, and ParaView,
+which cuts cells up the same way, drew those cells with holes in them.
 
 The ONERA M6 wing in a box (layers on the wing only, 358k cells) is not
 there yet: 14 faces fail the face-pyramid test and 19 are more than 70°
@@ -254,11 +259,10 @@ at the wing tip.
   ONERA M6 wing.
 - **Patch types are guessed.** Parts with layers become `wall`, the others
   `patch`.
-- **Polyhedra on the hex staircase.** The split cells at protruding hex
-  edges produce most of the faces whose tet decomposition fails, and many
-  concave cells.
-- **The quality pass is slow** since it learned not to tangle the mesh
-  (sphere: 90 s instead of 6 s).
+- **Polyhedra wrapping round hex edges.** Where the dual merges two sector
+  cells at a pinch, the merged cell touches both faces at a hex edge, and
+  its face there cannot be cut into tets. Most of the faces checkMesh still
+  flags are of this kind.
 - **Every wall is refined to the same size**, so a large box costs many
   cells along its walls.
 - **TetGen is an external dependency.** It is AGPL, so it is called as a
