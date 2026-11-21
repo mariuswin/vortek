@@ -62,7 +62,7 @@ volume term in the quality pass, are the two ideas not tried yet.
   cell with its transition neighbour furthest in front of the hex face
   made it much worse (95 and 338 failures, skewness in the hundreds): the
   unions are badly shaped. The sector assignment in `dual.rs` is the
-  place to fix it. Next steps: those sectors; refine the layered walls' transition
+  place to fix it. A second refinement round did not change the drag (README of the Ahmed case): the mesh is no longer what limits it there. Next steps: those sectors; refine the layered walls' transition
   too (a size field for TetGen); then other indicators (the user's
   study found gradient sizing best for RANS; a Hessian or adjoint
   indicator would be the next thing to compare).

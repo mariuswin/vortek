@@ -49,6 +49,7 @@ of 3000 iterations; the body alone at the last iteration:
 | 25 degrees, layers for y+ 50 from that run | 0.397 | 0.26 | 0.363 |
 | 25 degrees, hex core refined from that run (621k cells) | 0.400 | 0.36 | 0.353 |
 | 25 degrees, refined down to the floor (674k cells) | 0.375 | 0.38 | 0.314 |
+| 25 degrees, second round from that run (1.28M cells) | 0.376 | 0.41 | 0.329 |
 | measured, 25 degrees (Ahmed et al.) | | | about 0.285 |
 | 35 degrees, slant edge rounded by the remesher | 0.506 | 0.64 | 0.479 |
 | 35 degrees, slant edge sharp | 0.406 | 0.22 | 0.367 |
@@ -84,6 +85,17 @@ by two local cells instead of two floor cells) puts hexes there down to
 25 mm from the floor; the recirculation behind the base is resolved, and
 the body's drag comes down to 0.31 (measured 0.285). The drag still
 oscillates by about 0.05 between iterations.
+
+A second round from that run (674k to 1.28M cells) leaves the drag where
+it was: 0.376 against 0.375 on body and stilts, and the body's 0.33 at the
+last iteration lies inside the oscillation. The mesh no longer decides the
+drag; what is left of the gap to 0.285 is the steady k-omega SST solution
+of the separating and reattaching flow on the 25 degree slant, which RANS
+models are known to get wrong (published k-omega SST drag at 25 degrees
+is usually above the measurement too). The wake changes shape between rounds and between iterations: in
+the second round the shear layer off the slant leaves at a steeper angle
+and the flow from under the body turns up behind the base. A time-averaged
+unsteady run would be the next step for the flow, not a finer mesh.
 
 ## References
 
