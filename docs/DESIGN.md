@@ -83,7 +83,12 @@ layer keeps its full thickness above every face. Where the layers do not fit
 (two walls close together, a spike) they are made thinner locally, the
 way SALOME does it, rather than dropped. Every prism has to pass a check of
 its six corner tetrahedra, which catches twisted cells as well as inverted
-ones.
+ones. The top of the layers must not cross itself either: a ray along the
+normal only sees walls straight ahead, and two bodies, or the two sides of
+a slot, whose stacks meet at an angle grew through each other and left
+TetGen a boundary it cannot mesh. Each round also tests every top
+triangle against the top triangles near it (not those sharing a vertex)
+and thins the stack where they cross.
 
 At a sharp convex edge (sharper than 45°, like a trailing edge or the rim of
 the cone's base) one column per vertex cannot work: the only direction both
@@ -144,6 +149,15 @@ way OpenFOAM's `checkMesh` measures them. It first minimises an energy that
 weighs bad faces heavily, then works directly on the worst faces that are
 left. If a face still fails the face-pyramid test after that, the two
 transition cells on either side of it are merged.
+
+The pattern search tries positions against an overlay (the point, its
+faces and its cells) and changes nothing, so searches for points that do
+not read each other's cells run on all cores. Each round sorts the
+candidates worst first and cuts them into batches with no cell read by
+two of them; a batch is searched in parallel and then applied in order, so
+the result is the same on any number of threads. On the sphere this took
+the pass from 72 to 18 seconds on 12 cores; scores are kept between
+rounds and only refreshed round points that moved.
 
 Hexes of different size get a move of their own before that
 (`optimize::tilt_level_steps`). Where the octree changes level, a coarse hex

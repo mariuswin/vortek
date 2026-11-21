@@ -267,15 +267,21 @@ pub struct Geometry {
 
 /// Face centre and area vector, OpenFOAM style.
 pub fn face_centre_area(points: &[[f64; 3]], face: &[u32]) -> ([f64; 3], [f64; 3]) {
-    let n = face.len();
+    let pos: Vec<[f64; 3]> = face.iter().map(|&i| points[i as usize]).collect();
+    face_centre_area_of(&pos)
+}
+
+/// `face_centre_area` of the polygon `pos` (its points in order).
+pub fn face_centre_area_of(pos: &[[f64; 3]]) -> ([f64; 3], [f64; 3]) {
+    let n = pos.len();
     let mut est = [0.0; 3];
-    for &i in face {
-        est = add(est, points[i as usize]);
+    for &p in pos {
+        est = add(est, p);
     }
     est = scale(est, 1.0 / n as f64);
     let (mut sum_n, mut sum_a, mut sum_ac) = ([0.0; 3], 0.0, [0.0; 3]);
     for k in 0..n {
-        let (a, b) = (points[face[k] as usize], points[face[(k + 1) % n] as usize]);
+        let (a, b) = (pos[k], pos[(k + 1) % n]);
         let nn = cross(sub(b, a), sub(est, a));
         let m = norm(nn);
         sum_n = add(sum_n, nn);
@@ -390,18 +396,23 @@ pub struct Quality {
 /// owner and the neighbour alike. ParaView cuts polyhedra up the same way,
 /// so a face that fails here shows up there as a hole in the cell.
 pub fn foam_face_decomposable(points: &[[f64; 3]], face: &[u32], co: [f64; 3], cn: Option<[f64; 3]>) -> bool {
-    let n = face.len();
+    let pos: Vec<[f64; 3]> = face.iter().map(|&i| points[i as usize]).collect();
+    foam_decomposable_of(&pos, co, cn)
+}
+
+/// `foam_face_decomposable` of the polygon `pos` (its points in order).
+pub fn foam_decomposable_of(pos: &[[f64; 3]], co: [f64; 3], cn: Option<[f64; 3]>) -> bool {
+    let n = pos.len();
     if n == 3 {
-        let p = |k: usize| points[face[k] as usize];
-        let tn = cross(sub(p(1), p(0)), sub(p(2), p(0)));
-        let ok_o = tet_quality(tn, p(0), co) > MIN_TET_QUALITY;
-        return ok_o && cn.map_or(true, |cn| -tet_quality(tn, p(0), cn) > MIN_TET_QUALITY);
+        let tn = cross(sub(pos[1], pos[0]), sub(pos[2], pos[0]));
+        let ok_o = tet_quality(tn, pos[0], co) > MIN_TET_QUALITY;
+        return ok_o && cn.map_or(true, |cn| -tet_quality(tn, pos[0], cn) > MIN_TET_QUALITY);
     }
     (0..n).any(|base| {
-        let b = points[face[base] as usize];
+        let b = pos[base];
         (1..n - 1).all(|k| {
-            let a = points[face[(base + k) % n] as usize];
-            let c = points[face[(base + k + 1) % n] as usize];
+            let a = pos[(base + k) % n];
+            let c = pos[(base + k + 1) % n];
             let tn = cross(sub(a, b), sub(c, b));
             tet_quality(tn, b, co) > MIN_TET_QUALITY && cn.map_or(true, |cn| -tet_quality(tn, b, cn) > MIN_TET_QUALITY)
         })

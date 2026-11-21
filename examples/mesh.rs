@@ -225,8 +225,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "layers",
         t,
         format!(
-            "{} prisms, {} invalid, {} vertices compressed, {} sliding along unlayered parts",
-            lrep.n_prisms, lrep.n_bad_prisms, lrep.n_compressed, lrep.n_sliding
+            "{} prisms, {} invalid, {} vertices compressed, {} sliding along unlayered parts, {} where the top crosses itself",
+            lrep.n_prisms, lrep.n_bad_prisms, lrep.n_compressed, lrep.n_sliding, lrep.n_top_crossings
         ),
     );
 

@@ -108,6 +108,49 @@ fn prism_check(
     bad
 }
 
+/// Wall vertices of layer-top triangles that cross another part of the
+/// layer top: two bodies, or two sides of one, whose stacks grow into each
+/// other at an angle the ray along the normal does not see. The gap fill
+/// cannot mesh a boundary that crosses itself. Triangles sharing a vertex
+/// are not tested against each other (their prisms are checked already).
+fn top_crossings(wall: &TriSurface, layered: &[bool], top: &[[f64; 3]]) -> Vec<u32> {
+    let ids: Vec<usize> = (0..wall.tris.len()).filter(|&t| layered[t]).collect();
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let surface = TriSurface { points: top.to_vec(), tris: ids.iter().map(|&t| wall.tris[t]).collect() };
+    let bvh = crate::bvh::TriangleBvh::build(&surface);
+    let crosses = |p: [f64; 3], q: [f64; 3], t: [u32; 3]| {
+        let [a, b, c] = t.map(|v| top[v as usize]);
+        crate::geom::ray_triangle_hit(p, sub(q, p), a, b, c).is_some_and(|x| x < 1.0)
+    };
+    let mut hit = vec![false; wall.points.len()];
+    let mut near = Vec::new();
+    for (i, &t) in surface.tris.iter().enumerate() {
+        let [a, b, c] = t.map(|v| top[v as usize]);
+        let bb = crate::geom::triangle_aabb(a, b, c);
+        bvh.triangles_in(&bb, &mut near);
+        for &j in &near {
+            if j <= i {
+                continue;
+            }
+            let u = surface.tris[j];
+            if t.iter().any(|v| u.contains(v)) {
+                continue;
+            }
+            let [d, e, f] = u.map(|v| top[v as usize]);
+            let cut = [(a, b), (b, c), (c, a)].iter().any(|&(p, q)| crosses(p, q, u))
+                || [(d, e), (e, f), (f, d)].iter().any(|&(p, q)| crosses(p, q, t));
+            if cut {
+                for v in t.iter().chain(&u) {
+                    hit[*v as usize] = true;
+                }
+            }
+        }
+    }
+    (0..wall.points.len() as u32).filter(|&v| hit[v as usize]).collect()
+}
+
 #[derive(Clone, Debug)]
 pub struct LayerSpec {
     pub first_height: f64,
@@ -187,6 +230,8 @@ pub struct LayerReport {
     pub n_prisms: usize,
     /// Prisms with a non-positive corner tetrahedron.
     pub n_bad_prisms: usize,
+    /// Wall vertices whose layer top still crosses another part of it.
+    pub n_top_crossings: usize,
     /// Smallest corner tetrahedron volume over the ideal for its prism.
     pub min_corner_ratio: f64,
     /// (layer, wall triangle centroid) of the first few bad prisms.
@@ -764,7 +809,8 @@ pub fn grow_on_scaled(
     let mut points = build(&sigma);
     for round in 0..COMPRESSION_ROUNDS {
         let bad = prism_check(wall, layered, fan_tri, &points, &heights, &sigma, None);
-        if bad.is_empty() {
+        let crossing = top_crossings(wall, layered, &points[n_layers * nv..]);
+        if bad.is_empty() && crossing.is_empty() {
             break;
         }
         report.compression_rounds = round + 1;
@@ -773,6 +819,9 @@ pub fn grow_on_scaled(
             for &v in &wall.tris[t] {
                 hit[v as usize] = true;
             }
+        }
+        for v in crossing {
+            hit[v as usize] = true;
         }
         for v in 0..nv {
             if hit[v] {
@@ -790,6 +839,7 @@ pub fn grow_on_scaled(
     let bad = prism_check(wall, layered, fan_tri, &points, &heights, &sigma, Some(&mut report.min_corner_ratio));
     report.n_prisms = n_layers * layered.iter().filter(|&&l| l).count();
     report.n_bad_prisms = bad.len();
+    report.n_top_crossings = top_crossings(wall, layered, &points[n_layers * nv..]).len();
     for &(k, t) in bad.iter().take(10) {
         let tri = wall.tris[t];
         let c = scale(add(add(points[k * nv + tri[0] as usize], points[k * nv + tri[1] as usize]), points[k * nv + tri[2] as usize]), 1.0 / 3.0);

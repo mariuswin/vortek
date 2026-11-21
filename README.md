@@ -202,6 +202,18 @@ where polyhedra wrap round an edge of the hex core or where the layers fan
 round a corner, and it calls most polyhedra "concave". The latter is normal for polyhedral meshes: their
 faces are not quite flat.
 
+### Stress test
+
+`cargo run --release --example stress -- 40 1` writes 40 awkward shapes
+with random parameters (seed 1) to `tests/output/stress/`: thin plates,
+rotated cubes, sharp wedges, L, T and star prisms, two bodies a small gap
+apart, a big sphere with a small one, thin slots, posts on plates, and
+melted blobs. `tools/stress.sh 6` meshes them six at a time with default
+settings, runs `checkMesh` on each, and writes a table to
+`tests/output/stress/summary.tsv`. On the first 18 (seed 1), 8 pass, 7 are
+meshed but fail `checkMesh`, and 3 stop with an error; see
+`docs/HANDOFF.md` for what fails and why.
+
 ## Validation
 
 Each folder in `validation/` has an OpenFOAM case, an `Allrun` script and a
@@ -274,7 +286,8 @@ On the sphere at Re = 100 (see `validation/sphere-re100`):
   AGPL licensed, so it is never linked into this crate; replacing it with
   our own tet mesher is planned.
 - Layers get thinner where they do not fit, but never fewer.
-- The domain is a cube around the body, and everything runs on one core.
+- The domain is a cube around the body. The quality pass runs on all
+  cores (`HCM_THREADS` limits it), everything else on one.
 
 ## Layout
 
@@ -297,6 +310,7 @@ On the sphere at Re = 100 (see `validation/sphere-re100`):
 | `examples/` | `mesh` (the whole pipeline), `remesh_surface`, and the tunnel builders `wing_in_box`, `ahmed_in_box`, `drivaer_in_box` |
 | `validation/` | OpenFOAM cases with reference data |
 | `tools/snapshot.py` | ParaView screenshots of a mesh, from the command line |
+| `tools/stress.sh`, `examples/stress.rs` | stress test: awkward generated shapes, meshed and checked in bulk |
 | `tests/` | integration tests and the reference geometries |
 | `docs/DESIGN.md` | how it works and why |
 

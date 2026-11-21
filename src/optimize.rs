@@ -51,10 +51,15 @@ pub struct OptReport {
 /// Triangles of the fan around `fc` that face the wrong way: towards the
 /// owner centre `co`, or away from the neighbour centre `cn`.
 pub fn face_tet_failures(points: &[[f64; 3]], face: &[u32], fc: [f64; 3], co: [f64; 3], cn: Option<[f64; 3]>) -> u32 {
+    let pos: Vec<[f64; 3]> = face.iter().map(|&i| points[i as usize]).collect();
+    face_tet_failures_of(&pos, fc, co, cn)
+}
+
+/// `face_tet_failures` of the polygon `pos` (its points in order).
+pub fn face_tet_failures_of(pos: &[[f64; 3]], fc: [f64; 3], co: [f64; 3], cn: Option<[f64; 3]>) -> u32 {
     let mut bad = 0;
-    for k in 0..face.len() {
-        let a = points[face[k] as usize];
-        let b = points[face[(k + 1) % face.len()] as usize];
+    for k in 0..pos.len() {
+        let (a, b) = (pos[k], pos[(k + 1) % pos.len()]);
         let tn = crate::geom::cross(sub(a, fc), sub(b, fc));
         if dot(tn, sub(fc, co)) <= 0.0 {
             bad += 1;
@@ -118,6 +123,24 @@ struct State<'a> {
     point_faces: Csr,
 }
 
+/// One point at a trial position, and what that changes: the centres
+/// and areas of its faces and the centres of its cells.
+struct Over {
+    p: usize,
+    pos: [f64; 3],
+    faces: Vec<(usize, [f64; 3], [f64; 3])>,
+    cells: Vec<(usize, [f64; 3])>,
+}
+
+impl Over {
+    fn face(&self, f: usize) -> Option<([f64; 3], [f64; 3])> {
+        self.faces.iter().find(|x| x.0 == f).map(|x| (x.1, x.2))
+    }
+    fn cell(&self, c: usize) -> Option<[f64; 3]> {
+        self.cells.iter().find(|x| x.0 == c).map(|x| x.1)
+    }
+}
+
 impl<'a> State<'a> {
     fn new(mesh: &'a mut PolyMesh) -> Self {
         let nf = mesh.faces.len();
@@ -160,31 +183,33 @@ impl<'a> State<'a> {
     /// axes and towards the centroid of its neighbours, at shrinking
     /// sizes, judged over all faces of the cells around it. Phase 0 lowers
     /// the energy, phase 1 the worst face. Points whose faces are all fine
-    /// already are left alone unless `always`. Returns whether it moved.
-    fn search(&mut self, p: usize, phase: usize, always: bool) -> bool {
-        let st = self;
-        let (cells, faces) = st.neighbourhood(p);
-        let start = st.mesh.points[p];
-        let mut best = st.local(&faces);
+    /// already are left alone unless `always`. Changes nothing: trial
+    /// positions go into an overlay, so searches for points that do not
+    /// see each other's cells can run at the same time. Returns the new
+    /// position if it found a better one.
+    fn search(&self, p: usize, phase: usize, always: bool) -> Option<[f64; 3]> {
+        let (cells, faces) = self.neighbourhood(p);
+        let start = self.mesh.points[p];
+        let mut best = self.local(&faces, None);
         if !always && best.0 == 0 && best.1 <= TARGET {
-            return false;
+            return None;
         }
         // Step scale: the shortest edge at this point.
         let mut h = f64::INFINITY;
         let mut nbr_sum = [0.0; 3];
         let mut nbr_n = 0.0;
-        for &f in st.point_faces.of(p) {
-            let face = &st.mesh.faces[f as usize];
+        for &f in self.point_faces.of(p) {
+            let face = &self.mesh.faces[f as usize];
             let k = face.iter().position(|&x| x as usize == p).unwrap();
             for q in [face[(k + 1) % face.len()], face[(k + face.len() - 1) % face.len()]] {
-                let d = norm(sub(st.mesh.points[q as usize], start));
+                let d = norm(sub(self.mesh.points[q as usize], start));
                 h = h.min(d);
-                nbr_sum = add(nbr_sum, st.mesh.points[q as usize]);
+                nbr_sum = add(nbr_sum, self.mesh.points[q as usize]);
                 nbr_n += 1.0;
             }
         }
         if !h.is_finite() || h <= 0.0 {
-            return false;
+            return None;
         }
         let towards = sub(scale(nbr_sum, 1.0 / nbr_n), start);
         let mut dirs: Vec<[f64; 3]> = vec![
@@ -194,6 +219,7 @@ impl<'a> State<'a> {
         if let Some(t) = crate::geom::normalize(towards) {
             dirs.insert(0, t);
         }
+        let mut ov = Over { p, pos: start, faces: Vec::new(), cells: Vec::new() };
         let mut pos = start;
         for step in [0.3, 0.15, 0.07, 0.03] {
             let mut again = true;
@@ -201,11 +227,11 @@ impl<'a> State<'a> {
                 again = false;
                 for d in &dirs {
                     let trial = add(pos, scale(*d, step * h));
-                    if norm(sub(trial, st.origin[p])) > st.reach[p] {
+                    if norm(sub(trial, self.origin[p])) > self.reach[p] {
                         continue;
                     }
-                    st.place(p, trial, &cells);
-                    let w = st.local(&faces);
+                    self.trial(&mut ov, trial, &cells);
+                    let w = self.local(&faces, Some(&ov));
                     // Fewer pyramid failures wins, as long as it does
                     // not buy a bad angle; otherwise lower energy
                     // (phase 0) or a lower worst metric, energy as
@@ -224,20 +250,33 @@ impl<'a> State<'a> {
                         again = true;
                         break;
                     }
-                    st.place(p, pos, &cells);
                 }
             }
         }
-        pos != start
+        (pos != start).then_some(pos)
     }
 
-    fn update_face(&mut self, f: usize) {
-        let (c, a) = face_centre_area(&self.mesh.points, &self.mesh.faces[f]);
-        self.fc[f] = c;
-        self.fa[f] = a;
+    /// Fill the overlay `ov` for point `ov.p` at `to`: the centres and
+    /// areas of its faces, and the centres of its cells.
+    fn trial(&self, ov: &mut Over, to: [f64; 3], cells: &[usize]) {
+        ov.pos = to;
+        ov.faces.clear();
+        let mut buf: Vec<[f64; 3]> = Vec::new();
+        for &f in self.point_faces.of(ov.p) {
+            let f = f as usize;
+            buf.clear();
+            buf.extend(self.mesh.faces[f].iter().map(|&q| if q as usize == ov.p { to } else { self.mesh.points[q as usize] }));
+            let (c, a) = crate::check::face_centre_area_of(&buf);
+            ov.faces.push((f, c, a));
+        }
+        ov.cells.clear();
+        for &c in cells {
+            let centre = self.cell_centre(c, Some(ov));
+            ov.cells.push((c, centre));
+        }
     }
 
-    fn update_cell(&mut self, c: usize) {
+    fn cell_centre(&self, c: usize, ov: Option<&Over>) -> [f64; 3] {
         let faces: Vec<([f64; 3], [f64; 3], f64)> = self
             .cell_faces
             .of(c)
@@ -245,35 +284,58 @@ impl<'a> State<'a> {
             .map(|&f| {
                 let f = f as usize;
                 let sign = if self.mesh.owner[f] as usize == c { 1.0 } else { -1.0 };
-                (self.fc[f], self.fa[f], sign)
+                let (fc, fa) = ov.and_then(|o| o.face(f)).unwrap_or((self.fc[f], self.fa[f]));
+                (fc, fa, sign)
             })
             .collect();
-        self.cc[c] = cell_centre_volume(&faces).0;
+        cell_centre_volume(&faces).0
+    }
+
+    /// Move `p` to `to` for good and refresh everything that depends on it.
+    fn place(&mut self, p: usize, to: [f64; 3]) {
+        let (cells, _) = self.neighbourhood(p);
+        self.mesh.points[p] = to;
+        for i in 0..self.point_faces.of(p).len() {
+            let f = self.point_faces.of(p)[i] as usize;
+            let (c, a) = face_centre_area(&self.mesh.points, &self.mesh.faces[f]);
+            self.fc[f] = c;
+            self.fa[f] = a;
+        }
+        for &c in &cells {
+            self.cc[c] = self.cell_centre(c, None);
+        }
     }
 
     /// Combined score (pyramid penalty included), for picking bad faces.
     fn score(&self, f: usize) -> f64 {
-        let (pyr, tets, m) = self.score_parts(f);
+        let (pyr, tets, m) = self.score_parts(f, None);
         PYRAMID_PENALTY * (pyr + tets) as f64 + m
     }
 
     /// (failed pyramid sides, failed face tets, max of non-orthogonality
-    /// and weighted skewness).
-    fn score_parts(&self, f: usize) -> (u32, u32, f64) {
-        let a = self.fa[f];
+    /// and weighted skewness), seen through the overlay if there is one.
+    fn score_parts(&self, f: usize, ov: Option<&Over>) -> (u32, u32, f64) {
+        let (fc, a) = ov.and_then(|o| o.face(f)).unwrap_or((self.fc[f], self.fa[f]));
         let am = norm(a);
         if am <= MIN_AREA_FRACTION * self.area0[f] {
             return (2, 0, 90.0);
         }
+        let centre = |c: usize| ov.and_then(|o| o.cell(c)).unwrap_or(self.cc[c]);
+        let pos: Vec<[f64; 3]> = self.mesh.faces[f]
+            .iter()
+            .map(|&q| match ov {
+                Some(o) if q as usize == o.p => o.pos,
+                _ => self.mesh.points[q as usize],
+            })
+            .collect();
         let n = scale(a, 1.0 / am);
-        let fc = self.fc[f];
-        let co = self.cc[self.mesh.owner[f] as usize];
+        let co = centre(self.mesh.owner[f] as usize);
         let ni = self.mesh.neighbour.len();
         let mut pen = 0u32;
         if dot(sub(fc, co), n) <= 0.0 {
             pen += 1;
         }
-        let cn = (f < ni).then(|| self.cc[self.mesh.neighbour[f] as usize]);
+        let cn = (f < ni).then(|| centre(self.mesh.neighbour[f] as usize));
         if let Some(cn) = cn {
             if dot(sub(cn, fc), n) <= 0.0 {
                 pen += 1;
@@ -283,10 +345,10 @@ impl<'a> State<'a> {
         // away from the owner centre and towards the neighbour centre. A
         // cell that pokes through a face, or a face folded over itself,
         // fails this even where the angles look fine.
-        let mut tets = face_tet_failures(&self.mesh.points, &self.mesh.faces[f], fc, co, cn);
+        let mut tets = face_tet_failures_of(&pos, fc, co, cn);
         // And OpenFOAM's own decomposition, a fan from one of the face's
         // corners: what checkMesh tests and ParaView draws.
-        if tets == 0 && !crate::check::foam_face_decomposable(&self.mesh.points, &self.mesh.faces[f], co, cn) {
+        if tets == 0 && !crate::check::foam_decomposable_of(&pos, co, cn) {
             tets = 1;
         }
         let d = match cn {
@@ -303,8 +365,8 @@ impl<'a> State<'a> {
         let sv = sub(cpf, scale(d, dot(a, cpf) / (dot(a, d) + 1e-300)));
         let sv_hat = scale(sv, 1.0 / (norm(sv) + 1e-300));
         let mut fd = 0.2 * norm(d) + 1e-300;
-        for &p in &self.mesh.faces[f] {
-            fd = fd.max(dot(sv_hat, sub(self.mesh.points[p as usize], fc)).abs());
+        for &q in &pos {
+            fd = fd.max(dot(sv_hat, sub(q, fc)).abs());
         }
         let skew = norm(sv) / fd;
         (pen, tets, angle.max(SKEW_WEIGHT * skew))
@@ -328,28 +390,33 @@ impl<'a> State<'a> {
         (cells, faces)
     }
 
+    /// Cells whose state a search for `p` reads: its own cells and their
+    /// neighbours across faces (whose centres the face tests use).
+    fn reads(&self, p: usize) -> Vec<usize> {
+        let (cells, faces) = self.neighbourhood(p);
+        let mut out = cells;
+        let ni = self.mesh.neighbour.len();
+        for f in faces {
+            out.push(self.mesh.owner[f] as usize);
+            if f < ni {
+                out.push(self.mesh.neighbour[f] as usize);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
     /// Over `faces`: failed pyramid sides, worst metric, energy.
-    fn local(&self, faces: &[usize]) -> (u32, f64, f64) {
+    fn local(&self, faces: &[usize], ov: Option<&Over>) -> (u32, f64, f64) {
         let (mut pyr, mut worst, mut e) = (0u32, 0.0f64, 0.0);
         for &f in faces {
-            let (p, t, m) = self.score_parts(f);
+            let (p, t, m) = self.score_parts(f, ov);
             pyr += p + t;
             worst = worst.max(m);
             e += energy(m);
         }
         (pyr, worst, e)
-    }
-
-    /// Move `p` to `to` and refresh everything that depends on it.
-    fn place(&mut self, p: usize, to: [f64; 3], cells: &[usize]) {
-        self.mesh.points[p] = to;
-        let faces: Vec<usize> = self.point_faces.of(p).iter().map(|&f| f as usize).collect();
-        for f in faces {
-            self.update_face(f);
-        }
-        for &c in cells {
-            self.update_cell(c);
-        }
     }
 }
 
@@ -554,6 +621,12 @@ fn optimize_pass(mesh: &mut PolyMesh, free: &[bool], max_rounds: usize, rep: &mu
     let nf = mesh.faces.len();
     let ni = mesh.neighbour.len();
     let mut st = State::new(mesh);
+    // All cores, or HCM_THREADS (several meshes at once, as tools/stress.sh runs them).
+    let threads = std::env::var("HCM_THREADS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1))
+        .max(1);
 
     if first {
         let all_scores: Vec<f64> = (0..nf).map(|f| st.score(f)).collect();
@@ -594,17 +667,74 @@ fn optimize_pass(mesh: &mut PolyMesh, free: &[bool], max_rounds: usize, rep: &mu
         }
         cand.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap().then(a.1.cmp(&b.1)));
         let mut seen = vec![false; st.mesh.points.len()];
+        let order: Vec<usize> = cand.into_iter().filter_map(|(_, p)| (!std::mem::replace(&mut seen[p], true)).then_some(p)).collect();
+        // Worst first, in batches of points whose searches cannot see each
+        // other (no cell read by two of them), each batch searched on all
+        // threads and then applied. The result does not depend on the
+        // number of threads.
+        let reads: Vec<Vec<usize>> = order.iter().map(|&p| st.reads(p)).collect();
+        let mut done = vec![false; order.len()];
+        let mut stamp = vec![0u32; st.mesh.n_cells];
+        let mut epoch = 0u32;
+        let mut first_open = 0;
         let mut improved = 0;
-        for (_, p) in cand {
-            if seen[p] {
-                continue;
+        loop {
+            epoch += 1;
+            let mut batch: Vec<usize> = Vec::new();
+            while first_open < order.len() && done[first_open] {
+                first_open += 1;
             }
-            seen[p] = true;
-            if st.search(p, phase, false) {
-                improved += 1;
-                moved[p] = true;
-                for f in st.neighbourhood(p).1 {
-                    scores[f] = st.score(f);
+            for k in first_open..order.len() {
+                if done[k] || reads[k].iter().any(|&c| stamp[c] == epoch) {
+                    continue;
+                }
+                for &c in &reads[k] {
+                    stamp[c] = epoch;
+                }
+                done[k] = true;
+                batch.push(order[k]);
+            }
+            if batch.is_empty() {
+                break;
+            }
+            let found: Vec<Option<[f64; 3]>> = if batch.len() < 4 || threads == 1 {
+                batch.iter().map(|&p| st.search(p, phase, false)).collect()
+            } else {
+                // Threads take points one at a time: searches differ a lot
+                // in cost.
+                let st_ref = &st;
+                let batch_ref = &batch;
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                let next_ref = &next;
+                let mut out: Vec<(usize, Option<[f64; 3]>)> = std::thread::scope(|scope| {
+                    let handles: Vec<_> = (0..threads.min(batch.len()))
+                        .map(|_| {
+                            scope.spawn(move || {
+                                let mut mine = Vec::new();
+                                loop {
+                                    let i = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    if i >= batch_ref.len() {
+                                        break;
+                                    }
+                                    mine.push((i, st_ref.search(batch_ref[i], phase, false)));
+                                }
+                                mine
+                            })
+                        })
+                        .collect();
+                    handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+                });
+                out.sort_unstable_by_key(|x| x.0);
+                out.into_iter().map(|x| x.1).collect()
+            };
+            for (&p, to) in batch.iter().zip(found) {
+                if let Some(to) = to {
+                    st.place(p, to);
+                    improved += 1;
+                    moved[p] = true;
+                    for f in st.neighbourhood(p).1 {
+                        scores[f] = st.score(f);
+                    }
                 }
             }
         }
@@ -619,7 +749,7 @@ fn optimize_pass(mesh: &mut PolyMesh, free: &[bool], max_rounds: usize, rep: &mu
     rep.bad_after = all_scores.iter().filter(|&&s| s > TARGET).count();
     rep.points_moved += moved.iter().filter(|&&m| m).count();
     (0..ni)
-        .filter(|&f| st.score_parts(f).0 > 0)
+        .filter(|&f| st.score_parts(f, None).0 > 0)
         .map(|f| (st.mesh.owner[f], st.mesh.neighbour[f]))
         .collect()
 }
