@@ -49,6 +49,7 @@ fn coarse_sphere_end_to_end() {
 
     let parts = vec![0; lay.wall.num_tris()];
     let (mut mesh, rep) = dual::assemble(&core, &lay, &fill, &parts, &["wall".to_string()]).unwrap();
+    assert!(dual::open_cells(&mesh).is_empty(), "cells that do not close");
     let first_trans = rep.core_cells + rep.layer_cells;
     let mergeable: Vec<bool> = (0..mesh.n_cells).map(|c| c >= first_trans).collect();
     hexcoremesher::optimize::optimize(&mut mesh, &rep.free_points, &mergeable, 10);

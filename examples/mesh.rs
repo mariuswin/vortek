@@ -292,6 +292,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 5. Turn tets and prisms into polyhedra and join everything.
     let t = Instant::now();
     let (mut mesh, drep) = dual::assemble(&core, &lay, &fill, &parts, &loaded.part_names)?;
+    let open = dual::open_cells(&mesh);
+    if !open.is_empty() {
+        println!("WARNING: {} cells do not close (first {}); please report this case", open.len(), open[0]);
+    }
     step(
         "polyhedra",
         t,

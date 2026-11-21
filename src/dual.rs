@@ -270,7 +270,12 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill, parts: &[u32],
     // Tets around every edge in order, as faces F0, T1, F1, ..., Tk, Fk.
     // Boundary edges start and end on a boundary face; for interior edges
     // Fk == F0.
-    let rings: Vec<(Vec<u32>, Vec<u32>)> = {
+    // Rings of tets around each tet edge, with the faces between them. An
+    // interior edge has one closed ring; a boundary edge one open ring
+    // from boundary face to boundary face, or more where the core boundary
+    // is not manifold: two hexes touching only along an edge, with the gap
+    // on both other sides, give two rings round that edge.
+    let rings: Vec<Vec<(Vec<u32>, Vec<u32>)>> = {
         let mut by_id: Vec<(u32, u32)> = vec![(0, 0); edge_tets.len()];
         for (&k, &e) in &edge_id {
             by_id[e as usize] = k;
@@ -292,33 +297,42 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill, parts: &[u32],
                     }
                     out
                 };
-                let (mut t, mut f) = if edge_on_boundary[e] {
-                    tets.iter()
-                        .flat_map(|&t| faces_with(t).map(|f| (t, f)))
-                        .find(|&(_, f)| is_bface(f))
-                        .expect("boundary edge without boundary face")
+                let starts: Vec<(u32, u32)> = if edge_on_boundary[e] {
+                    tets.iter().flat_map(|&t| faces_with(t).map(|f| (t, f))).filter(|&(_, f)| f != NONE && is_bface(f)).collect()
                 } else {
-                    (tets[0], faces_with(tets[0])[0])
+                    vec![(tets[0], faces_with(tets[0])[0])]
                 };
-                let first = f;
-                let mut ring_faces = vec![f];
-                let mut ring_tets = Vec::new();
-                for _ in 0..=tets.len() {
-                    ring_tets.push(t);
-                    let fs = faces_with(t);
-                    let nf = if fs[0] == f { fs[1] } else { fs[0] };
-                    ring_faces.push(nf);
-                    if nf == first {
-                        break;
+                assert!(!starts.is_empty(), "boundary edge without boundary face");
+                let mut used: Vec<u32> = Vec::new();
+                let mut out = Vec::new();
+                for (t0, f0) in starts {
+                    if used.contains(&f0) {
+                        continue;
                     }
-                    let ft = face_tets[nf as usize];
-                    if ft[1] == NONE {
-                        break;
+                    let (mut t, mut f) = (t0, f0);
+                    let first = f;
+                    let mut ring_faces = vec![f];
+                    let mut ring_tets = Vec::new();
+                    for _ in 0..=tets.len() {
+                        ring_tets.push(t);
+                        let fs = faces_with(t);
+                        let nf = if fs[0] == f { fs[1] } else { fs[0] };
+                        ring_faces.push(nf);
+                        if nf == first {
+                            break;
+                        }
+                        let ft = face_tets[nf as usize];
+                        if ft[1] == NONE {
+                            break;
+                        }
+                        t = if ft[0] == t { ft[1] } else { ft[0] };
+                        f = nf;
                     }
-                    t = if ft[0] == t { ft[1] } else { ft[0] };
-                    f = nf;
+                    used.push(first);
+                    used.push(*ring_faces.last().unwrap());
+                    out.push((ring_tets, ring_faces));
                 }
-                (ring_tets, ring_faces)
+                out
             })
             .collect()
     };
@@ -671,7 +685,7 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill, parts: &[u32],
     let corner = |cc: &Vec<[u32; 4]>, t: u32, a: u32| cell_of_corner(cc, &fill.tets, t, a);
     for _round in 0..10 {
         let mut moved = 0;
-        for (e, (ring, _)) in rings.iter().enumerate() {
+        for (e, (ring, _)) in rings.iter().enumerate().flat_map(|(e, list)| list.iter().map(move |r| (e, r))) {
             let (a, c) = edge_ends[e];
             if node_sectors[a as usize].len() < 2 && node_sectors[c as usize].len() < 2 {
                 continue;
@@ -1134,46 +1148,47 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill, parts: &[u32],
     edges.sort_unstable();
     for ((a, c), e) in edges {
         let boundary = edge_on_boundary[e as usize];
-        let (ring_tets, ring_faces) = &rings[e as usize];
-        let pair = |t: u32| (cell_at(t, a), cell_at(t, c));
-        let k = ring_tets.len();
-        let dir = sub(npos(c), npos(a));
-        let all_same = ring_tets.iter().all(|&t| pair(t) == pair(ring_tets[0]));
-        if !boundary && all_same {
-            let (from, to) = pair(ring_tets[0]);
-            if from == to {
+        for (ring_tets, ring_faces) in &rings[e as usize] {
+            let pair = |t: u32| (cell_at(t, a), cell_at(t, c));
+            let k = ring_tets.len();
+            let dir = sub(npos(c), npos(a));
+            let all_same = ring_tets.iter().all(|&t| pair(t) == pair(ring_tets[0]));
+            if !boundary && all_same {
+                let (from, to) = pair(ring_tets[0]);
+                if from == to {
+                    continue;
+                }
+                let mut poly = Vec::with_capacity(2 * k);
+                for i in 0..k {
+                    poly.push(face_c(&mut pts, ring_faces[i]));
+                    poly.push(tet_c(&mut pts, ring_tets[i]));
+                }
+                b.tag(4);
+                b.internal(orient(&pts.pos, poly, dir), from, to);
                 continue;
             }
-            let mut poly = Vec::with_capacity(2 * k);
-            for i in 0..k {
-                poly.push(face_c(&mut pts, ring_faces[i]));
-                poly.push(tet_c(&mut pts, ring_tets[i]));
-            }
-            b.tag(4);
-            b.internal(orient(&pts.pos, poly, dir), from, to);
-            continue;
-        }
-        // Runs of equal pairs; for a closed ring start at a change.
-        let start = if boundary { 0 } else { (0..k).find(|&i| pair(ring_tets[i]) != pair(ring_tets[(i + k - 1) % k])).unwrap() };
-        let mut i = 0;
-        while i < k {
-            let s = (start + i) % k;
-            let p = pair(ring_tets[s]);
-            let mut j = i;
-            while j < k && pair(ring_tets[(start + j) % k]) == p {
-                j += 1;
-            }
-            if p.0 != p.1 {
-                let mut poly = vec![edge_m(&mut pts, a, c), face_c(&mut pts, ring_faces[s])];
-                for jj in i..j {
-                    let tj = (start + jj) % k;
-                    poly.push(tet_c(&mut pts, ring_tets[tj]));
-                    poly.push(face_c(&mut pts, ring_faces[tj + 1]));
+            // Runs of equal pairs; for a closed ring start at a change.
+            let start = if boundary { 0 } else { (0..k).find(|&i| pair(ring_tets[i]) != pair(ring_tets[(i + k - 1) % k])).unwrap() };
+            let mut i = 0;
+            while i < k {
+                let s = (start + i) % k;
+                let p = pair(ring_tets[s]);
+                let mut j = i;
+                while j < k && pair(ring_tets[(start + j) % k]) == p {
+                    j += 1;
                 }
-                b.tag(5);
-                b.internal(orient(&pts.pos, poly, dir), p.0, p.1);
+                if p.0 != p.1 {
+                    let mut poly = vec![edge_m(&mut pts, a, c), face_c(&mut pts, ring_faces[s])];
+                    for jj in i..j {
+                        let tj = (start + jj) % k;
+                        poly.push(tet_c(&mut pts, ring_tets[tj]));
+                        poly.push(face_c(&mut pts, ring_faces[tj + 1]));
+                    }
+                    b.tag(5);
+                    b.internal(orient(&pts.pos, poly, dir), p.0, p.1);
+                }
+                i = j;
             }
-            i = j;
         }
     }
 
@@ -1202,6 +1217,25 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill, parts: &[u32],
         }
     }
     Ok((mesh, rep))
+}
+
+/// Cells whose faces do not close: an edge used by other than two of
+/// their faces. None in a correct mesh; a check.
+pub fn open_cells(mesh: &PolyMesh) -> Vec<usize> {
+    let mut edges: Vec<HashMap<(u32, u32), u32>> = vec![HashMap::default(); mesh.n_cells];
+    for (f, pts) in mesh.faces.iter().enumerate() {
+        let mut cells = vec![mesh.owner[f] as usize];
+        if f < mesh.neighbour.len() {
+            cells.push(mesh.neighbour[f] as usize);
+        }
+        for i in 0..pts.len() {
+            let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+            for &c in &cells {
+                *edges[c].entry((a.min(b), a.max(b))).or_insert(0) += 1;
+            }
+        }
+    }
+    (0..mesh.n_cells).filter(|&c| edges[c].values().any(|&n| n != 2)).collect()
 }
 
 impl std::fmt::Debug for DualReport {
