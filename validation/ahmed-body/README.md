@@ -39,14 +39,17 @@ skewness 3.8 and 2.4.
 
 ## Results
 
-Drag and lift coefficients, mean over the last third of 3000 iterations,
-on body and stilts unless said otherwise:
+Drag and lift coefficients on body and stilts, mean over the last third
+of 3000 iterations; the body alone at the last iteration:
 
 | mesh | Cd | Cl | body only Cd |
 |---|---|---|---|
+| 25 degrees, slant edge rounded by the remesher | 0.386 | 0.27 | 0.383 |
+| 25 degrees, slant edge sharp | 0.398 | 0.30 | 0.366 |
+| measured, 25 degrees (Ahmed et al.) | | | about 0.285 |
 | 35 degrees, slant edge rounded by the remesher | 0.506 | 0.64 | 0.479 |
 | 35 degrees, slant edge sharp | 0.406 | 0.22 | 0.367 |
-| measured (Ahmed et al.) | | | about 0.26 |
+| measured, 35 degrees | | | about 0.26 |
 
 The remesher used to keep only edges bent by more than 45 degrees; the
 slant edge bends by 25 or 35, so it came out chamfered by about a
@@ -57,7 +60,9 @@ pressure drag is 89% of the body's. The wake behind the base sits in
 hexes of 25 mm and polyhedra over the coarsened floor, a handful of cells
 over the height of the base, which is where refinement from the solution
 should help. Blockage (4.3% of the tunnel section) adds a few percent.
-y+ on the body is 18 to 148, mean 105.
+y+ on the body is 18 to 148, mean 105. At 25 degrees the flow separates
+at the edge and reattaches near the end of the slant, the regime RANS
+models find hardest; the drag oscillates between 0.38 and 0.42 there.
 
 ## References
 
