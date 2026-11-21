@@ -468,6 +468,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let d = hexcoremesher::geom::sub(g.cell_centres[n], g.cell_centres[o]);
                 let ang = (hexcoremesher::geom::dot(a, d) / (hexcoremesher::geom::norm(a) * hexcoremesher::geom::norm(d))).acos().to_degrees();
                 println!("LBAD {f} {} pts {} ang {ang:.0} fc {:.4?} nrm {:.2?} co {:.4?} vo {:.2e} cn {:.4?} vn {:.2e}", dual::FACE_KINDS[drep.face_kind[f] as usize], mesh.faces[f].len(), g.face_centres[f], hexcoremesher::geom::normalize(a).unwrap_or([0.0;3]), g.cell_centres[o], g.cell_volumes[o], g.cell_centres[n], g.cell_volumes[n]);
+                let ft = drep.core_cells + drep.layer_cells;
+                if n >= ft && n - ft < drep.trans_info.len() {
+                    let (node, secs, k) = drep.trans_info[n - ft];
+                    let nf = mesh.owner.iter().filter(|&&c| c as usize == n).count() + mesh.neighbour.iter().filter(|&&c| c as usize == n).count();
+                    println!("     neighbour cell {n}: node {node} kind {k}, {secs} sectors, {nf} faces");
+                }
             }
         }
         for &f in bad.iter().step_by((bad.len() / 8).max(1)).take(8) {
