@@ -77,5 +77,12 @@ volume term in the quality pass, are the two ideas not tried yet.
 - **Our own tet mesher** to replace TetGen (AGPL, external). It would also
   revive the experiment on branch `conformal-staircase` (one polyhedron per
   hex face), which needs control over the points next to the staircase.
+- **A crash to look into:** with the Ahmed stilts faceted at 48 points
+  and 12 fillet rings, the dual panicked with "boundary triangle mixes
+  core and layer points": a tet face on the gap boundary touching both
+  the core and the layer top, so somewhere the two met. TetGen accepted
+  the boundary. 48 points and 6 rings (the generator's setting) mesh fine.
+  The dual should at least report this as an error, and the gap should
+  never close.
 - **The face-tet check** (`-allGeometry`): a few hundred faces per case,
   mostly polyhedra wrapped round convex hex edges after pinch merges.

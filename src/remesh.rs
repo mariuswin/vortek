@@ -41,7 +41,9 @@ pub struct RemeshSettings {
     pub target: f64,
     /// Rounds of split/collapse/flip/smooth. Default 10.
     pub iterations: u32,
-    /// Dihedral angle above which an edge counts as sharp. Default 45.
+    /// Dihedral angle above which an edge counts as sharp. Default 20: the
+    /// slant edge of the Ahmed body bends by 25 degrees, and a rounded
+    /// one changes the flow completely.
     pub feature_angle_deg: f64,
     /// Smallest edge length in tight bends, as a fraction of the target.
     /// Default 1/8; 1 gives a uniform mesh.
@@ -64,7 +66,7 @@ impl RemeshSettings {
         RemeshSettings {
             target,
             iterations: 10,
-            feature_angle_deg: 45.0,
+            feature_angle_deg: 20.0,
             min_size_ratio: 0.125,
             part_target: Vec::new(),
             fine_near: 0.0,

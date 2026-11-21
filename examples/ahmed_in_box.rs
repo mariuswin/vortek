@@ -56,7 +56,7 @@ const TUNNEL_HALF_W: f64 = 0.935;
 const TUNNEL_H: f64 = 1.4;
 /// Rings round the front rounding, and points round a stilt.
 const FRONT_RINGS: usize = 12;
-const STILT_POINTS: usize = 24;
+const STILT_POINTS: usize = 48;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/reference/geometries");

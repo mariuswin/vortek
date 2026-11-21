@@ -44,7 +44,11 @@ which is why this step exists.
 **2. Remesh the wall** (`remesh`). The input triangles are usually far too
 coarse or too uneven to grow layers from. The wall is remeshed to a uniform
 edge length (Botsch & Kobbelt: split, collapse, flip, smooth, project back
-onto the input). Edges sharper than 45° are kept as features, and so are
+onto the input). Edges bent by more than 20° are kept as features (at 45°, the
+default for a long time, the 25° and 35° slant edges of the Ahmed body
+were rounded off by the remeshing, a millimetre deep, and the flow stayed
+attached over the slant: drag coefficient 0.48 instead of about 0.26 at
+35°), and so are
 corners: vertices where a feature line kinks, and tips like the apex of a
 cone, where no single edge is sharp but the angles around the vertex fall
 well short of 360°.
