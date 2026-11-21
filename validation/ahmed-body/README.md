@@ -31,8 +31,35 @@ compare with: they depend on how the stilts are counted.
 The stilts meet the body in a 10 mm fillet, which the original model
 does not have: with the sharp corner, the stilts' layers and those of the
 underside squashed each other into tiny cells (80 faces failing the
-face-pyramid test, 1 with the fillet). Known mesh issues left: that one
-face, and two faces with a skewness of 7.7, all at the fillets.
+face-pyramid test). With the fillet, and the stilts faceted at 48 points
+round (at 24 the fillet's facets bend by more than the 20 degree feature
+angle and the remesher keeps them as creases), both meshes pass checkMesh
+without failed pyramids: 69 and 71 degrees maximum non-orthogonality,
+skewness 3.8 and 2.4.
+
+## Results
+
+Drag and lift coefficients, mean over the last third of 3000 iterations,
+on body and stilts unless said otherwise:
+
+| mesh | Cd | Cl | body only Cd |
+|---|---|---|---|
+| 35 degrees, slant edge rounded by the remesher | 0.506 | 0.64 | 0.479 |
+| 35 degrees, slant edge sharp | 0.406 | 0.22 | 0.367 |
+| measured (Ahmed et al.) | | | about 0.26 |
+
+The remesher used to keep only edges bent by more than 45 degrees; the
+slant edge bends by 25 or 35, so it came out chamfered by about a
+millimetre, and over the rounded edge the flow stayed attached down the
+35 degree slant. That is the wrong regime: above about 30 degrees the flow
+separates at the edge, which it now does. The drag is still 40% high. The
+pressure drag is 89% of the body's. The wake behind the base sits in
+hexes of 25 mm and polyhedra over the coarsened floor, a handful of cells
+over the height of the base, which is where refinement from the solution
+should help. Blockage (4.3% of the tunnel section) adds a few percent.
+y+ on the body is 18 to 148, mean 105.
+
+## References
 
 - S. R. Ahmed, G. Ramm, G. Faltin, *Some salient features of the
   time-averaged ground vehicle wake*, SAE 840300, 1984.
