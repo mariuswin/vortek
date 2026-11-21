@@ -302,6 +302,8 @@ pub struct RemeshStats {
     /// Edges between two triangles facing almost opposite ways (folds).
     /// Must be zero; layers cannot grow from a folded wall.
     pub folds: usize,
+    /// Flat triangles removed from the result (`heal::remove_caps`).
+    pub caps_removed: usize,
     /// What the orientation fix on the input did.
     pub orient: crate::heal::OrientStats,
 }
@@ -520,7 +522,12 @@ pub fn remesh_parts(input: &TriSurface, parts: &[u32], settings: &RemeshSettings
             *e = (n, part);
         }
     }
-    let out_parts = (0..nt).map(|t| winner[&root(&mut parent, t)].1).collect();
+    let mut out_parts: Vec<u32> = (0..nt).map(|t| winner[&root(&mut parent, t)].1).collect();
+    // Flat triangles can survive between feature vertices the remesher may
+    // not move (a jagged crease in the input); a prism grown on one is
+    // invalid at any height.
+    let mut out = out;
+    stats.caps_removed = crate::heal::remove_caps(&mut out, &mut out_parts);
     (out, out_parts, stats)
 }
 
@@ -1068,6 +1075,7 @@ impl Work {
             .map(|h| h.dist2.sqrt())
             .fold(0.0, f64::max);
         RemeshStats {
+            caps_removed: 0,
             n_verts: self.pos.len(),
             n_tris: self.tris.len(),
             n_feature_edges: self.feat.len(),

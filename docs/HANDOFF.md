@@ -58,7 +58,17 @@ volume term in the quality pass, are the two ideas not tried yet.
     triangles unlayered and let the columns next to them slide, as at the
     border to a part without layers).
     All the errors left are of this kind: the posts on plates without a
-    fillet, and the blobs.
+    fillet, and the blobs. `HCM_LAYERBAD=1` prints the first invalid
+    prisms. What they are: (a) wall triangles of zero area where two
+    remeshed points coincide (the remesher now removes flat triangles from
+    its result, but not these), and (b) fan prisms on jagged creases: the
+    marching-tetrahedra surfaces zigzag along a concave crease, the
+    remesher keeps convex feature edges there, and fans in a concave
+    corner twist. Tried and dropped: stopping the layers locally (the
+    failing triangles and two rings round them made unlayered, grown
+    again). The columns on the new border slide along the bare wall and
+    the bare wall is pushed back, which folds on a curved crease: 23
+    invalid prisms became 492. That machinery is made for flat floors.
   - *Failed face pyramids*: posts on plates (30 to 200), two bodies 2.6 mm
     apart (about 700; less than one first layer, where the layers should
     stop), thin slots and one star prism (a few to 16).

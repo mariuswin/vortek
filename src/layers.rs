@@ -811,6 +811,17 @@ pub fn grow_on_scaled(
     //     up to their neighbours). Moves stay in the plane of sliding
     //     columns, and a column never turns towards the wall.
     if spec.offset == LayerOffset::Smooth {
+        // Columns at fans (sharp convex edges) stay: the fan between two
+        // sides was laid out for their directions, and turning one side
+        // twists it.
+        let mut at_fan = vec![false; nv];
+        for (t, tri) in wall.tris.iter().enumerate() {
+            if fan_tri[t] {
+                for &v in tri {
+                    at_fan[v as usize] = true;
+                }
+            }
+        }
         let mut top: Vec<[f64; 3]> = (0..nv).map(|v| add(wall.points[v], scale(normals[v], stretch[v] * full))).collect();
         for it in 0..2 * TAUBIN_ITERATIONS {
             let f = if it % 2 == 0 { TAUBIN_LAMBDA } else { TAUBIN_MU };
@@ -839,7 +850,15 @@ pub fn grow_on_scaled(
             }
             let d = sub(top[v], wall.points[v]);
             let l = norm(d);
-            if l > 0.0 && dot(d, normals[v]) > 0.2 * l && (vfaces[v].is_empty() || visibility(scale(d, 1.0 / l), &vfaces[v]) > MIN_VISIBILITY) {
+            // As for the smoothing of the normals: every adjacent face must
+            // still see the column nearly as well as before (a column a
+            // face hardly sees gives a prism that is invalid at any
+            // height). Fan copies keep their place between their sides.
+            if vfaces[v].is_empty() || at_fan[v] || !matches!(split.copy[v], crate::fan::Copy::Wall) {
+                continue;
+            }
+            let keep = (SMOOTH_KEEP * visibility(normals[v], &vfaces[v])).min(CONCAVE_MIN_VISIBILITY).max(MIN_VISIBILITY);
+            if l > 0.0 && dot(d, normals[v]) > 0.2 * l && visibility(scale(d, 1.0 / l), &vfaces[v]) >= keep {
                 normals[v] = scale(d, 1.0 / l);
                 stretch[v] = (l / full).min(MAX_STRETCH);
             }
@@ -934,6 +953,30 @@ pub fn grow_on_scaled(
     report.n_prisms = n_layers * layered.iter().filter(|&&l| l).count();
     report.n_bad_prisms = bad.len();
     report.n_top_crossings = top_crossings(wall, layered, &points[n_layers * nv..]).len();
+    if std::env::var("HCM_LAYERBAD").is_ok() {
+        for &(k, t) in bad.iter().take(8) {
+            let tri = wall.tris[t];
+            let p = |i: usize, kk: usize| points[kk * nv + tri[i] as usize];
+            let c = [
+                tet6(p(0, k), p(1, k), p(2, k), p(0, k + 1)),
+                tet6(p(1, k), p(2, k), p(0, k), p(1, k + 1)),
+                tet6(p(2, k), p(0, k), p(1, k), p(2, k + 1)),
+                tet6(p(0, k + 1), p(2, k + 1), p(1, k + 1), p(0, k)),
+                tet6(p(1, k + 1), p(0, k + 1), p(2, k + 1), p(1, k)),
+                tet6(p(2, k + 1), p(1, k + 1), p(0, k + 1), p(2, k)),
+            ];
+            let area = norm(cross(sub(p(1, 0), p(0, 0)), sub(p(2, 0), p(0, 0)))) / 2.0;
+            let shortest = (0..3).map(|i| norm(sub(p(i, 0), p((i + 1) % 3, 0)))).fold(f64::INFINITY, f64::min);
+            eprintln!(
+                "LAYERBAD k {k} t {t} fan {} area {area:.1e} shortest {shortest:.1e} n.fn {:.2?} stretch {:.2?} corners {:?} wall-copy {:?}",
+                fan_tri[t],
+                tri.map(|v| dot(normals[v as usize], fnorm[t])),
+                tri.map(|v| stretch[v as usize]),
+                c,
+                tri.map(|v| matches!(split.copy[v as usize], crate::fan::Copy::Wall))
+            );
+        }
+    }
     for &(k, t) in bad.iter().take(10) {
         let tri = wall.tris[t];
         let c = scale(add(add(points[k * nv + tri[0] as usize], points[k * nv + tri[1] as usize]), points[k * nv + tri[2] as usize]), 1.0 / 3.0);
