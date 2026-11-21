@@ -51,13 +51,15 @@ volume term in the quality pass, are the two ideas not tried yet.
   (a keep-out per wall point) would balance that.
 - **Refinement from a solution** works for the hex core (`refine.rs`,
   `--refine-from`, README "Refinement from a solution"): the sphere's
-  wake went from 25% to 4% short in two passes. On the Ahmed body it
-  refines the shear layer off the slant and the upper wake, but the lower
-  wake, between the base and the floor, lies in the transition over the
-  floor: polyhedra 40 to 50 mm across that the hex core refinement cannot
-  touch (`tests/output/ahmed25_refined/rear.png`). Next steps: refine the
-  transition too (a size field for TetGen, from the same targets), and
-  let the bare floor's band follow the field; then other indicators (the user's
+  wake went from 25% to 4% short in two passes. It reaches walls
+  without layers too (their triangles follow the field through
+  `RemeshSettings::size_sources`, and the core is carved back from them by
+  two local cells): on the Ahmed body that resolved the wake between base
+  and floor and brought the body's drag from 0.37 to 0.31 (measured
+  0.285). Left there: 3 failed face pyramids, sector cells of core nodes
+  at convex corners of the core whose centroid ends up behind the hex
+  face. Next steps: those sectors; refine the layered walls' transition
+  too (a size field for TetGen); then other indicators (the user's
   study found gradient sizing best for RANS; a Hessian or adjoint
   indicator would be the next thing to compare).
 - **Walls without layers** are coarsened by whole octree levels only
@@ -91,21 +93,3 @@ volume term in the quality pass, are the two ideas not tried yet.
   panicking; the gap should never close in the first place.
 - **The face-tet check** (`-allGeometry`): a few hundred faces per case,
   mostly polyhedra wrapped round convex hex edges after pinch merges.
-
-## Branch `refine-bare-walls` (work in progress)
-
-Refinement from a solution reaching walls without layers: the field is
-built before the wall is remeshed, samples next to bare walls count
-(except the cells touching them, whose gradient is the wall's own shear),
-and the remesher takes the field's samples as size sources
-(`RemeshSettings::size_sources`). The core is carved back from bare walls
-by two local cells (of the coarsest neighbour), not a fixed two bare
-cells (`classify::carve_gap_local`); that alone also helps the default
-Ahmed mesh (71.0 to 69.7 degrees, the five reference cases unchanged).
-
-Ahmed body at 25 degrees refined from `tests/output/ahmed25-run`: 674k
-cells, 68.8 degrees, the lower wake in hexes down to about 25 mm from the
-floor (`tests/output/dev_ahmed_rf2/rear.png`). Left: 3 failed face
-pyramids, small polyhedra wrapped round convex hex edges at the bottom of
-the core (the staircase case the sectors are for). The open cells this
-first gave were a dual bug, fixed on master too.

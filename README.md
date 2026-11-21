@@ -237,9 +237,10 @@ cargo run --release --example mesh -- sphere --domain 20 --refine-from tests/out
 see the top of the script). By hand, use the same arguments as for the
 first mesh, plus `--refine-from <run>`;
 `--refine-factor f` sets how many times more cells to aim for (default 2).
-The result goes to `<name>_refined` (or `--out <name>`). Only the hex core
-is refined, down to the size of the cells next to the gap; the layers and
-the transition stay as they are.
+The result goes to `<name>_refined` (or `--out <name>`). The hex core is
+refined, down to the size of the cells next to the gap, and so are walls
+without layers (a tunnel floor) and the transition over them; next to
+walls with layers, the layers and the transition stay as they are.
 
 The same first run can also size the layers: `--yplus-from <run> --yplus
 <target>` makes the first layer `2 y+ nu / u_tau` high, with `u_tau` from

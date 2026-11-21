@@ -176,6 +176,19 @@ come from OpenFOAM's `postProcess` as text (`validation/export-fields.sh`);
 nothing else of the old mesh is needed, so the new one may differ in
 anything but the domain.
 
+Walls without layers follow the field. Next to walls with layers the
+core is carved away for layers and transition, so samples there take no
+part; next to bare walls they do, except in the cells touching the wall,
+whose gradient is the wall's own shear and would take the whole budget.
+The octree splits down to those walls; their triangles follow too, the
+remesher taking the refined samples as size sources (target times the
+usual surface-to-cell ratio, growing with the grading away from them);
+and the core is carved back from bare walls by two local cells, counted
+in the size of the coarsest neighbour so that a fine cell next to a
+carved coarse one does not stick out into the gap. Before, the band was
+two bare-wall cells thick whatever the cells next to it, and the Ahmed
+body's lower wake sat in polyhedra 40 to 50 mm across.
+
 The first run can size the layers as well. From its wall shear stress
 (OpenFOAM's `wallShearStress`, written by `export-fields.sh`) comes the
 friction velocity at every wall face, and from a target y+ the first layer
