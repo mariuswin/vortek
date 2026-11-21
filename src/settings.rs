@@ -85,7 +85,7 @@ impl Default for Advanced {
             bare_coarsening: 0,
             level_step_tilt: 0.25,
             gap_tilt: 0.4,
-            layer_offset: crate::layers::LayerOffset::Face,
+            layer_offset: crate::layers::LayerOffset::Smooth,
         }
     }
 }

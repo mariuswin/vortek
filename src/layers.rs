@@ -166,8 +166,9 @@ pub enum LayerOffset {
     /// get a little thinner over edges and corners, and the columns there
     /// stay short.
     Node,
-    /// `Node`, then the layer surfaces are smoothed (Taubin), which moves
-    /// columns apart in concave corners and evens out the thickness.
+    /// `Face`, with the top of the layers smoothed (Taubin) near concave
+    /// edges: the columns there spread apart instead of crowding into the
+    /// corner.
     Smooth,
     /// `Face`, but where a prism is invalid or the top crosses itself, the
     /// column first falls back to `Node` before the stack gets thinner.
@@ -577,7 +578,9 @@ fn concave_zone(wall: &TriSurface, fnorm: &[[f64; 3]], radius: f64) -> Vec<bool>
     let mut dist = vec![f64::INFINITY; nv];
     let mut heap = std::collections::BinaryHeap::new();
     for (&(a, b), ts) in &by_edge {
-        if ts.len() != 2 || dot(fnorm[ts[0]], fnorm[ts[1]]) > cos_sharp {
+        // Fan triangles (zero normal) stand on convex edges; an edge to one
+        // is not a concave edge, whatever rounding says.
+        if ts.len() != 2 || norm(fnorm[ts[0]]) == 0.0 || norm(fnorm[ts[1]]) == 0.0 || dot(fnorm[ts[0]], fnorm[ts[1]]) > cos_sharp {
             continue;
         }
         // Concave: the far corner of one face lies on the fluid side of the
@@ -790,7 +793,7 @@ pub fn grow_on_scaled(
         } else {
             stretch[v] = (1.0 / vis_v).min(MAX_STRETCH);
         }
-        if matches!(spec.offset, LayerOffset::Node | LayerOffset::Smooth) {
+        if spec.offset == LayerOffset::Node {
             stretch[v] = 1.0;
         }
         report.max_stretch = report.max_stretch.max(stretch[v]);
@@ -799,6 +802,49 @@ pub fn grow_on_scaled(
     let heights = spec.heights();
     let n_layers = spec.layers as usize;
     let full = heights[n_layers];
+
+    // 3b. `Smooth`: Taubin smoothing of the top of a full stack (shrink,
+    //     then inflate, so the surface is not pulled in as a whole), done
+    //     once; each column then runs from its wall vertex to the smoothed
+    //     top. Compression later scales the columns one by one, as for the
+    //     other methods (smoothing after it would pull thinned columns back
+    //     up to their neighbours). Moves stay in the plane of sliding
+    //     columns, and a column never turns towards the wall.
+    if spec.offset == LayerOffset::Smooth {
+        let mut top: Vec<[f64; 3]> = (0..nv).map(|v| add(wall.points[v], scale(normals[v], stretch[v] * full))).collect();
+        for it in 0..2 * TAUBIN_ITERATIONS {
+            let f = if it % 2 == 0 { TAUBIN_LAMBDA } else { TAUBIN_MU };
+            let old = top.clone();
+            for v in 0..nv {
+                if !column[v] || vnb_all[v].is_empty() {
+                    continue;
+                }
+                let avg = scale(vnb_all[v].iter().fold([0.0; 3], |a, &w| add(a, old[w as usize])), 1.0 / vnb_all[v].len() as f64);
+                let mut d = scale(sub(avg, old[v]), f);
+                if let Some(m) = slide[v] {
+                    d = sub(d, scale(m, dot(d, m)));
+                }
+                top[v] = add(old[v], d);
+            }
+        }
+        for v in 0..nv {
+            if !column[v] {
+                continue;
+            }
+            // Only near concave edges: over convex edges and corners the
+            // columns fan out, and smoothing their tops bends the fans
+            // (more failed face tets and worse angles on the car and cone).
+            if !zone[v] {
+                continue;
+            }
+            let d = sub(top[v], wall.points[v]);
+            let l = norm(d);
+            if l > 0.0 && dot(d, normals[v]) > 0.2 * l && (vfaces[v].is_empty() || visibility(scale(d, 1.0 / l), &vfaces[v]) > MIN_VISIBILITY) {
+                normals[v] = scale(d, 1.0 / l);
+                stretch[v] = (l / full).min(MAX_STRETCH);
+            }
+        }
+    }
 
     // 4. Local compression. Thickness factor per vertex, limited by
     //    proximity to the wall ahead, kept gradual, and lowered until every
@@ -840,45 +886,11 @@ pub fn grow_on_scaled(
         }
     };
     limit_gradient(&mut sigma);
-    let smooth_tops = spec.offset == LayerOffset::Smooth;
     let build = |sigma: &[f64], stretch: &[f64]| -> Vec<[f64; 3]> {
-        // Column direction and length per vertex: along the normal, or
-        // to the smoothed top.
-        let mut dir: Vec<[f64; 3]> = (0..nv).map(|v| scale(normals[v], stretch[v] * sigma[v])).collect();
-        if smooth_tops {
-            // Taubin smoothing of the top: shrink, then inflate, so the
-            // surface is not pulled in as a whole. Moves stay in the plane
-            // of sliding columns.
-            let mut top: Vec<[f64; 3]> = (0..nv).map(|v| add(wall.points[v], scale(dir[v], full))).collect();
-            for it in 0..2 * TAUBIN_ITERATIONS {
-                let f = if it % 2 == 0 { TAUBIN_LAMBDA } else { TAUBIN_MU };
-                let old = top.clone();
-                for v in 0..nv {
-                    if !column[v] || vnb_all[v].is_empty() {
-                        continue;
-                    }
-                    let avg = scale(vnb_all[v].iter().fold([0.0; 3], |a, &w| add(a, old[w as usize])), 1.0 / vnb_all[v].len() as f64);
-                    let mut d = scale(sub(avg, old[v]), f);
-                    if let Some(m) = slide[v] {
-                        d = sub(d, scale(m, dot(d, m)));
-                    }
-                    top[v] = add(old[v], d);
-                }
-            }
-            for v in 0..nv {
-                if column[v] {
-                    let d = scale(sub(top[v], wall.points[v]), 1.0 / full);
-                    // Never towards the wall or sideways past it.
-                    if dot(d, normals[v]) > 0.2 * norm(d) {
-                        dir[v] = d;
-                    }
-                }
-            }
-        }
         let mut points = Vec::with_capacity((n_layers + 1) * nv);
         for h in &heights {
             for v in 0..nv {
-                points.push(add(wall.points[v], scale(dir[v], *h)));
+                points.push(add(wall.points[v], scale(normals[v], stretch[v] * sigma[v] * h)));
             }
         }
         points

@@ -45,20 +45,23 @@ volume term in the quality pass, are the two ideas not tried yet.
 ## Open, roughly by payoff
 
 - **The stress test** (`examples/stress.rs`, `tools/stress.sh`, README
-  "Stress test"). Seed 1, first 18 cases: 8 pass, 7 fail `checkMesh`, 3
-  stop with an error (before the layer-top crossing test: 6, 2 and 10).
-  What is left, by kind:
+  "Stress test"). Seed 1, 36 cases, smooth layers: 22 pass, 7 fail
+  `checkMesh`, 7 stop with an error. (First 18 before the layer-top
+  crossing test: 6 pass, 10 errors.) Fixed since: cells that did not
+  close (the dual wound faces round tet edges by their own normal), and
+  the concave-edge pyramids of L/T/star prisms (smooth layers). What is
+  left, by kind:
   - *Layers that cannot be made valid*: the melted blobs (sharp concave
     creases from the marching tetrahedra) keep hundreds of invalid prisms
     and crossing tops after all compression rounds, and TetGen fails.
     Thinner does not help there; the layers have to stop locally (mark the
     triangles unlayered and let the columns next to them slide, as at the
     border to a part without layers).
-  - *Open cells from the dual* (`s1_004_pair`, `s1_011_wedge`): a few
-    cells whose faces do not close, between layer tops a gap apart.
-  - *Failed face pyramids*: L and T prisms (20 to 30, at their concave
-    edges), the post on a plate without a fillet (190), two bodies 2.6 mm
-    apart (566; less than one first layer).
+    All the errors left are of this kind: the posts on plates without a
+    fillet, and the blobs.
+  - *Failed face pyramids*: posts on plates (30 to 200), two bodies 2.6 mm
+    apart (about 700; less than one first layer, where the layers should
+    stop), thin slots and one star prism (a few to 16).
 
 - **Speed of the quality pass.** It is most of the run time: 6 minutes of
   10 on the 1.28M-cell Ahmed mesh, a minute on the sphere. Its scores are

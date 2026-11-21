@@ -90,6 +90,23 @@ TetGen a boundary it cannot mesh. Each round also tests every top
 triangle against the top triangles near it (not those sharing a vertex)
 and thins the stack where they cross.
 
+How long each column is follows one of SALOME's three extrusion methods
+(`--layer-offset`): *face* offset stretches the column so that the stack
+is its full height above every adjacent face (what is described above),
+*node* offset makes every column the stack height long, a little thinner
+over bends, and *smooth* is face offset with the top of the layers
+smoothed (Taubin) near concave edges, so the columns spread apart instead
+of crowding into the corner. Smooth is the default. On 36 stress shapes
+it meshed 22 cleanly against 19 for face offset and 19 for node offset
+(node offset alone barely helped); it removes the failed face pyramids
+at the concave edges of L, T and star prisms (11 to 28 each, then 0).
+Smoothing everywhere was worse: over convex edges the columns fan out,
+and smoothing bends the fans (the cone's worst angle went from 50 to 62
+degrees). Smoothing the top again after each compression round also
+failed: it pulled thinned columns back up to their neighbours, and in
+thin gaps the layers never became valid; the smoothed directions are
+fixed once, before compression.
+
 At a sharp convex edge (sharper than 45°, like a trailing edge or the rim of
 the cone's base) one column per vertex cannot work: the only direction both
 sides see is the bisector, almost in line with the faces, and the cells next
