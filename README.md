@@ -187,10 +187,10 @@ On the reference geometries, with default settings:
 | geometry | cells | max non-orthogonality | max skewness | `checkMesh` |
 |---|---|---|---|---|
 | sphere | 210k | 50° | 3.0 | OK |
-| blob | 234k | 51° | 2.7 | OK |
+| blob | 235k | 52° | 2.6 | OK |
 | simpleCar | 168k | 52° | 1.9 | OK |
 | cone | 182k | 51° | 2.5 | OK |
-| ONERA M6 in a box | 371k | 79° | 2.8 | OK |
+| ONERA M6 in a box | 366k | 85° | 3.0 | OK |
 
 The mean non-orthogonality is around 10–12° in all of them. A 2:1 step
 between hexes has about 15° (25° in a plain octree, as in snappyHexMesh;

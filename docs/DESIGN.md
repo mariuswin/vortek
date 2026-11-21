@@ -353,10 +353,10 @@ All reference geometries pass `checkMesh` with its standard checks:
 | geometry | cells | max non-orthogonality | max skewness | checkMesh |
 |---|---|---|---|---|
 | sphere | 210k | 50° | 3.0 | OK |
-| blob | 234k | 51° | 2.7 | OK |
+| blob | 235k | 52° | 2.6 | OK |
 | simpleCar | 168k | 52° | 1.9 | OK |
 | cone | 182k | 51° | 2.5 | OK |
-| ONERA M6 in a box | 371k | 79° | 2.8 | OK |
+| ONERA M6 in a box | 366k | 85° | 3.0 | OK |
 
 With `-allGeometry`, `checkMesh` also reports a few hundred faces it cannot
 cut into tets (under 0.1% of all faces), mostly pieces of hex faces where a
@@ -378,7 +378,7 @@ per vertex the layer cells there were sheared flat (102° non-orthogonality,
 step was the tip itself: with edges no shorter than a quarter cell its
 rounded cap, about 0.005 across, was still cut into triangles bent by more
 than 45°, and the fans treated it as a tangle of sharp edges. An eighth of
-a cell keeps it round. The worst faces left (79°) are polyhedra near the
+a cell keeps it round. The worst faces left (79°, 85° since edges from 20° on are kept sharp) are polyhedra near the
 leading edge at the tip.
 
 ## Known limitations
