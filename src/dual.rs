@@ -210,7 +210,10 @@ fn cell_of_corner(corner_cell: &[[u32; 4]], tets: &[[u32; 4]], t: u32, a: u32) -
 /// Join hex core, layers and the dual of the tet fill into one mesh.
 /// `parts[t]` names the part of every wall triangle (an index into
 /// `part_names`); every part becomes a patch, after `domain`.
-pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill, parts: &[u32], part_names: &[String]) -> (PolyMesh, DualReport) {
+/// Fails if the gap fill's boundary does not separate the core from the
+/// layers (a boundary triangle with points of both): somewhere the layer
+/// top touched the core.
+pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill, parts: &[u32], part_names: &[String]) -> Result<(PolyMesh, DualReport), String> {
     let mut rep = DualReport::default();
     let wall = &layers.wall;
     let nv = wall.points.len() as u32;
@@ -370,17 +373,18 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill, parts: &[u32],
         if let [Some(a), Some(b), Some(c)] = vs[..] {
             bf.wall_tri = wall_tri[&sorted3([a, b, c])];
         } else {
-            let cps: Vec<u32> = n
+            let at = centroid(&p);
+            let cps = n
                 .iter()
                 .map(|&x| match fill.source[x as usize] {
-                    Source::Core(p) => p,
-                    _ => panic!("boundary triangle mixes core and layer points"),
+                    Source::Core(p) => Ok(p),
+                    _ => Err(format!("the gap fill's boundary has a triangle with points of both the hex core and the layer top, at {at:.4?}: the layers reach the core there")),
                 })
-                .collect();
+                .collect::<Result<Vec<u32>, String>>()?;
             bf.core_face = *faces_of_point[&cps[0]]
                 .iter()
                 .find(|q| cps[1..].iter().all(|p| faces_of_point[p].contains(q)))
-                .expect("boundary triangle in no core face");
+                .ok_or_else(|| format!("a boundary triangle of the gap fill at {at:.4?} lies in no hex core face"))?;
         }
         bfaces.insert(f, bf);
     }
@@ -1197,7 +1201,7 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill, parts: &[u32],
             rep.free_points[new as usize] = free[old];
         }
     }
-    (mesh, rep)
+    Ok((mesh, rep))
 }
 
 impl std::fmt::Debug for DualReport {

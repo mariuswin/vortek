@@ -82,7 +82,7 @@ volume term in the quality pass, are the two ideas not tried yet.
   core and layer points": a tet face on the gap boundary touching both
   the core and the layer top, so somewhere the two met. TetGen accepted
   the boundary. 48 points and 6 rings (the generator's setting) mesh fine.
-  The dual should at least report this as an error, and the gap should
-  never close.
+  The dual now reports it as an error with the position, instead of
+  panicking; the gap should never close in the first place.
 - **The face-tet check** (`-allGeometry`): a few hundred faces per case,
   mostly polyhedra wrapped round convex hex edges after pinch merges.

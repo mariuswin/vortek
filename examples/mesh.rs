@@ -274,7 +274,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 5. Turn tets and prisms into polyhedra and join everything.
     let t = Instant::now();
-    let (mut mesh, drep) = dual::assemble(&core, &lay, &fill, &parts, &loaded.part_names);
+    let (mut mesh, drep) = dual::assemble(&core, &lay, &fill, &parts, &loaded.part_names)?;
     step(
         "polyhedra",
         t,
