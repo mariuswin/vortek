@@ -59,6 +59,10 @@ pub struct RemeshSettings {
     /// cells on the two sides of the narrow space differ hundreds of times
     /// in size).
     pub fine_near: f64,
+    /// Points with a size of their own: within reach the edges are no
+    /// longer than that size plus the grading times the distance
+    /// (refinement from a solution, on walls the octree refines next to).
+    pub size_sources: Vec<([f64; 3], f64)>,
 }
 
 impl RemeshSettings {
@@ -70,6 +74,7 @@ impl RemeshSettings {
             min_size_ratio: 0.125,
             part_target: Vec::new(),
             fine_near: 0.0,
+            size_sources: Vec::new(),
         }
     }
 }
@@ -228,6 +233,51 @@ struct Work {
     fine_parts: Option<TriangleBvh>,
     fine_target: f64,
     fine_near: f64,
+    sources: SizeSources,
+}
+
+/// Size sources on a uniform grid of cells as large as the farthest any
+/// source reaches: a query looks at its own cell and the 26 round it.
+struct SizeSources {
+    points: Vec<([f64; 3], f64)>,
+    grid: crate::HashMap<[i64; 3], Vec<u32>>,
+    cell: f64,
+}
+
+impl SizeSources {
+    /// Sources finer than `coarsest` (the largest target anywhere; a
+    /// source reaches until it has grown to that).
+    fn new(points: &[([f64; 3], f64)], coarsest: f64) -> Self {
+        let points: Vec<([f64; 3], f64)> = points.iter().copied().filter(|&(_, s)| s > 0.0 && s < coarsest).collect();
+        let smallest = points.iter().map(|&(_, s)| s).fold(f64::INFINITY, f64::min);
+        let cell = ((coarsest - smallest) / SIZE_GRADING).max(1e-12);
+        let mut grid: crate::HashMap<[i64; 3], Vec<u32>> = crate::HashMap::default();
+        for (i, (p, _)) in points.iter().enumerate() {
+            grid.entry(p.map(|x| (x / cell).floor() as i64)).or_default().push(i as u32);
+        }
+        SizeSources { points, grid, cell }
+    }
+
+    fn size_at(&self, p: [f64; 3]) -> f64 {
+        if self.points.is_empty() {
+            return f64::INFINITY;
+        }
+        let c = p.map(|x| (x / self.cell).floor() as i64);
+        let mut best = f64::INFINITY;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    if let Some(list) = self.grid.get(&[c[0] + dx, c[1] + dy, c[2] + dz]) {
+                        for &i in list {
+                            let (q, s) = self.points[i as usize];
+                            best = best.min(s + SIZE_GRADING * norm(sub(p, q)));
+                        }
+                    }
+                }
+            }
+        }
+        best
+    }
 }
 
 /// Summary of a remeshed surface, against the target length.
@@ -364,6 +414,7 @@ pub fn remesh_parts(input: &TriSurface, parts: &[u32], settings: &RemeshSettings
         fine_parts: None,
         fine_target: l,
         fine_near: settings.fine_near,
+        sources: SizeSources::new(&settings.size_sources, settings.part_target.iter().copied().fold(l, f64::max)),
         in_tri_target: (0..welded.tris.len()).map(|t| settings.part_target.get(welded_parts[t] as usize).copied().unwrap_or(l)).collect(),
     };
     if w.graded && settings.fine_near > 0.0 {
@@ -519,13 +570,14 @@ impl Work {
     fn size_at(&self, bvh: &TriangleBvh, p: [f64; 3]) -> f64 {
         bvh.closest_point(p).map_or(f64::INFINITY, |h| {
             if !self.graded {
-                return self.in_tris[h.tri].iter().map(|&v| self.in_size[v as usize]).fold(self.in_tri_target[h.tri], f64::min);
+                return self.in_tris[h.tri].iter().map(|&v| self.in_size[v as usize]).fold(self.in_tri_target[h.tri], f64::min).min(self.sources.size_at(h.point));
             }
             self.in_tris[h.tri]
                 .iter()
                 .map(|&v| self.in_size[v as usize] + SIZE_GRADING * norm(sub(h.point, self.in_points[v as usize])))
                 .fold(self.in_tri_target[h.tri], f64::min)
                 .min(self.near_fine_size(h.point, self.in_tri_target[h.tri]))
+                .min(self.sources.size_at(h.point))
         })
     }
 

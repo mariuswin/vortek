@@ -138,6 +138,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
+    // Refinement from a solution: target sizes from a first run.
+    let field = match &refine_from {
+        Some(run) => {
+            let input_part = |want: bool| {
+                TriangleBvh::build(&stl::TriSurface {
+                    points: input.points.clone(),
+                    tris: input.tris.iter().zip(&loaded.parts).filter(|(_, &p)| layered_parts[p as usize] == want).map(|(t, _)| *t).collect(),
+                })
+            };
+            let (layered_in, bare_in) = (input_part(true), input_part(false));
+            // Next to walls with layers the core is carved away for layers
+            // and transition; a cell there gains nothing from a finer
+            // octree. Walls without layers follow the field (the octree
+            // down to them, and their triangles), except in the cells
+            // touching them, whose gradient is the wall's own shear.
+            let refinable = |p: [f64; 3], h: f64| {
+                let near = |bvh: &TriangleBvh, d: f64| bvh.closest_point_within(p, d).is_some();
+                !near(&layered_in, sizing.keep_out + 2.0 * sizing.wall_cell + h) && !near(&bare_in, 0.75 * h)
+            };
+            let f = hexcoremesher::refine::SizeField::from_run(run, domain.min, domain.size(), sizing.wall_level, sizing.wall_cell, refine_factor, refinable)?;
+            println!("refinement from {}: {}", run.display(), f.report);
+            Some(f)
+        }
+        None => None,
+    };
+
     // 1. Wall: heal and remesh, finer on parts with layers than without.
     let t = Instant::now();
     let mut remesh_settings = remesh::RemeshSettings::new(sizing.surface_size);
@@ -145,6 +171,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Columns sliding along an unlayered part push it back: keep it fine
     // for a keep-out distance before it coarsens.
     remesh_settings.fine_near = sizing.keep_out;
+    if let Some(f) = &field {
+        // Triangles as much smaller than the cells as elsewhere.
+        let ratio = sizing.bare_surface_size / sizing.bare_cell;
+        remesh_settings.size_sources = f.sources.iter().map(|&(p, t)| (p, ratio * t)).collect();
+    }
     let (mut wall, parts, rs) = remesh::remesh_parts(&input, &loaded.parts, &remesh_settings);
     // The remesher points the normals out of the enclosed volume. Layers
     // grow along them, so for internal flow they have to point inwards.
@@ -207,20 +238,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let layered_bvh = TriangleBvh::build(&part_surface(true));
     let bare_bvh = TriangleBvh::build(&part_surface(false));
-    let field = match &refine_from {
-        Some(run) => {
-            // The core next to the walls is carved away; a cell there gains
-            // nothing from a finer octree.
-            let refinable = |p: [f64; 3], h: f64| {
-                let near = |bvh: &TriangleBvh, d: f64| bvh.closest_point_within(p, d).is_some();
-                !near(&layered_bvh, sizing.keep_out + 2.0 * sizing.wall_cell + h) && !near(&bare_bvh, sizing.bare_clearance + 2.0 * sizing.bare_cell + h)
-            };
-            let f = hexcoremesher::refine::SizeField::from_run(run, domain.min, domain.size(), sizing.wall_level, sizing.wall_cell, refine_factor, refinable)?;
-            println!("refinement from {}: {}", run.display(), f.report);
-            Some(f)
-        }
-        None => None,
-    };
     let mut tree = classify::refine_near_surfaces(&domain, &layered_bvh, Some(&bare_bvh), field.as_ref(), &sizing);
     let cut = classify::mark_cut(&tree, &wall_bvh);
     let corner = [domain.min[0] + 0.01 * size, domain.min[1] + 0.01 * size, domain.min[2] + 0.01 * size];

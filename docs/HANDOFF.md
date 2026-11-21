@@ -91,3 +91,21 @@ volume term in the quality pass, are the two ideas not tried yet.
   panicking; the gap should never close in the first place.
 - **The face-tet check** (`-allGeometry`): a few hundred faces per case,
   mostly polyhedra wrapped round convex hex edges after pinch merges.
+
+## Branch `refine-bare-walls` (work in progress)
+
+Refinement from a solution reaching walls without layers: the field is
+built before the wall is remeshed, samples next to bare walls count
+(except the cells touching them, whose gradient is the wall's own shear),
+and the remesher takes the field's samples as size sources
+(`RemeshSettings::size_sources`). Tried on the Ahmed body (25 degrees, from
+`tests/output/ahmed25-run`): 593k cells, 68.8 degrees, skewness 3.5, but
+
+- 234 open cells: pairs of transition polyhedra with a missing face
+  between them, a quad hole whose corners are core points plus one gap
+  point. All at the bottom of the hex core (z 0.11 to 0.14 m), where the
+  field refined the core to the finest level right at the gap boundary.
+  The dual has not met that before; find which tet edge's face is lost.
+- The band over the floor stays coarse anyway: the core is carved back
+  `bare_clearance` (two bare cells, 0.11 m here) from bare walls whatever
+  the local cell size. It should be two local cells.
