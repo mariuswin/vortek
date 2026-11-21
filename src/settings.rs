@@ -70,6 +70,8 @@ pub struct Advanced {
     /// average against the line between the cell centres at 0, 17 at the
     /// default of 0.4 (the car); beyond 0.5 it gets worse again.
     pub gap_tilt: f64,
+    /// How the layer columns are sized at bends (`layers::LayerOffset`).
+    pub layer_offset: crate::layers::LayerOffset,
 }
 
 impl Default for Advanced {
@@ -83,6 +85,7 @@ impl Default for Advanced {
             bare_coarsening: 0,
             level_step_tilt: 0.25,
             gap_tilt: 0.4,
+            layer_offset: crate::layers::LayerOffset::Face,
         }
     }
 }

@@ -1159,6 +1159,23 @@ pub fn assemble(
             let pair = |t: u32| (cell_at(t, a), cell_at(t, c));
             let k = ring_tets.len();
             let dir = sub(npos(c), npos(a));
+            // Which way the ring turns round a -> c: the sign of the tets'
+            // volumes, summed over the ring. A face that follows the ring
+            // then points along a -> c or against it, whatever its shape;
+            // its own normal can flip where it is squashed flat (a ring of
+            // one tet lying on the layer top).
+            let turn: f64 = (0..k)
+                .map(|i| {
+                    let fc = |f: u32| centroid(&face_nodes[f as usize].map(npos));
+                    dot(dir, cross(sub(fc(ring_faces[i]), npos(a)), sub(fc(ring_faces[i + 1]), npos(a))))
+                })
+                .sum();
+            let wind = |mut poly: Vec<u32>| {
+                if turn < 0.0 {
+                    poly.reverse();
+                }
+                poly
+            };
             let all_same = ring_tets.iter().all(|&t| pair(t) == pair(ring_tets[0]));
             if !boundary && all_same {
                 let (from, to) = pair(ring_tets[0]);
@@ -1171,7 +1188,7 @@ pub fn assemble(
                     poly.push(tet_c(&mut pts, ring_tets[i]));
                 }
                 b.tag(4);
-                b.internal(orient(&pts.pos, poly, dir), from, to);
+                b.internal(wind(poly), from, to);
                 continue;
             }
             // Runs of equal pairs; for a closed ring start at a change.
@@ -1192,7 +1209,7 @@ pub fn assemble(
                         poly.push(face_c(&mut pts, ring_faces[tj + 1]));
                     }
                     b.tag(5);
-                    b.internal(orient(&pts.pos, poly, dir), p.0, p.1);
+                    b.internal(wind(poly), p.0, p.1);
                 }
                 i = j;
             }
@@ -1206,8 +1223,7 @@ pub fn assemble(
     // of hex edges sink `gap_tilt` hex edges into the core; the points
     // inside the hex face (triangle centroids, the diagonal's midpoint)
     // stay. Each hex face becomes a shallow pyramid whose quarters lean
-    // towards their cells. Dual points inside the fill follow the nodes
-    // Only points on the core's surface move, and only into the core, so
+    // towards their cells. Only points on the core's surface move, and only into the core, so
     // the transition cells only grow at their base. (Moving the dual
     // points in the fill along with their nodes brought the tet centroids
     // over a hex face down to the face's centre and turned cells inside
@@ -1322,24 +1338,33 @@ pub fn assemble(
     Ok((mesh, rep))
 }
 
-/// Cells whose faces do not close: an edge used by an odd number of
-/// their faces. None in a correct mesh; a check. (Four is allowed: a cell
-/// that wraps round a hex edge from both sides touches itself there.)
+/// Cells whose faces do not close: an edge that their faces, each wound
+/// out of the cell, do not run along as often one way as the other. None
+/// in a correct mesh; a check. (A cell that wraps round a hex edge from
+/// both sides uses that edge four times, twice each way, which is fine.)
 pub fn open_cells(mesh: &PolyMesh) -> Vec<usize> {
-    let mut edges: Vec<HashMap<(u32, u32), u32>> = vec![HashMap::default(); mesh.n_cells];
+    open_cell_edges(mesh).into_iter().map(|(c, _)| c).collect()
+}
+
+/// `open_cells`, each with one edge where it does not close.
+pub fn open_cell_edges(mesh: &PolyMesh) -> Vec<(usize, (u32, u32))> {
+    let mut edges: Vec<HashMap<(u32, u32), i32>> = vec![HashMap::default(); mesh.n_cells];
     for (f, pts) in mesh.faces.iter().enumerate() {
-        let mut cells = vec![mesh.owner[f] as usize];
+        let mut cells = vec![(mesh.owner[f] as usize, 1)];
         if f < mesh.neighbour.len() {
-            cells.push(mesh.neighbour[f] as usize);
+            cells.push((mesh.neighbour[f] as usize, -1));
         }
         for i in 0..pts.len() {
             let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
-            for &c in &cells {
-                *edges[c].entry((a.min(b), a.max(b))).or_insert(0) += 1;
+            let dir = if a < b { 1 } else { -1 };
+            for &(c, side) in &cells {
+                *edges[c].entry((a.min(b), a.max(b))).or_insert(0) += dir * side;
             }
         }
     }
-    (0..mesh.n_cells).filter(|&c| edges[c].values().any(|&n| n % 2 == 1)).collect()
+    (0..mesh.n_cells)
+        .filter_map(|c| edges[c].iter().find(|(_, &n)| n != 0).map(|(&e, _)| (c, e)))
+        .collect()
 }
 
 impl std::fmt::Debug for DualReport {

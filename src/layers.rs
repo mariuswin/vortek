@@ -52,6 +52,10 @@ const MAX_SIGMA_STEP: f64 = 0.15;
 /// end.
 const MIN_SIGMA: f64 = 0.005;
 const COMPRESSION_ROUNDS: usize = 30;
+/// Taubin smoothing of the layer top (`LayerOffset::Smooth`).
+const TAUBIN_ITERATIONS: usize = 10;
+const TAUBIN_LAMBDA: f64 = 0.5;
+const TAUBIN_MU: f64 = -0.53;
 /// How many rings of unlayered vertices around sliding columns may move,
 /// and how many smoothing sweeps they get.
 const SHRINK_RINGS: usize = 8;
@@ -151,11 +155,44 @@ fn top_crossings(wall: &TriSurface, layered: &[bool], top: &[[f64; 3]]) -> Vec<u
     (0..wall.points.len() as u32).filter(|&v| hit[v as usize]).collect()
 }
 
+/// How each column's length is chosen, after SALOME's viscous layers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayerOffset {
+    /// The stack is the full height above every adjacent face: the column
+    /// is stretched by 1 / visibility where the wall bends (up to
+    /// `MAX_STRETCH`). Even layers, long columns at edges and corners.
+    Face,
+    /// The column is the stack height long, whatever the bend: the layers
+    /// get a little thinner over edges and corners, and the columns there
+    /// stay short.
+    Node,
+    /// `Node`, then the layer surfaces are smoothed (Taubin), which moves
+    /// columns apart in concave corners and evens out the thickness.
+    Smooth,
+    /// `Face`, but where a prism is invalid or the top crosses itself, the
+    /// column first falls back to `Node` before the stack gets thinner.
+    Auto,
+}
+
+impl std::str::FromStr for LayerOffset {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "face" => Ok(LayerOffset::Face),
+            "node" => Ok(LayerOffset::Node),
+            "smooth" => Ok(LayerOffset::Smooth),
+            "auto" => Ok(LayerOffset::Auto),
+            _ => Err(format!("layer offset {s}: one of face, node, smooth, auto")),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct LayerSpec {
     pub first_height: f64,
     pub layers: u32,
     pub growth: f64,
+    pub offset: LayerOffset,
 }
 
 impl LayerSpec {
@@ -164,6 +201,7 @@ impl LayerSpec {
             first_height: s.first_layer_height,
             layers: s.layers,
             growth: s.growth,
+            offset: s.advanced.layer_offset,
         }
     }
 
@@ -232,6 +270,8 @@ pub struct LayerReport {
     pub n_bad_prisms: usize,
     /// Wall vertices whose layer top still crosses another part of it.
     pub n_top_crossings: usize,
+    /// Columns that fell back from face to node offset (`LayerOffset::Auto`).
+    pub n_node_fallback: usize,
     /// Smallest corner tetrahedron volume over the ideal for its prism.
     pub min_corner_ratio: f64,
     /// (layer, wall triangle centroid) of the first few bad prisms.
@@ -750,6 +790,9 @@ pub fn grow_on_scaled(
         } else {
             stretch[v] = (1.0 / vis_v).min(MAX_STRETCH);
         }
+        if matches!(spec.offset, LayerOffset::Node | LayerOffset::Smooth) {
+            stretch[v] = 1.0;
+        }
         report.max_stretch = report.max_stretch.max(stretch[v]);
     }
 
@@ -797,16 +840,50 @@ pub fn grow_on_scaled(
         }
     };
     limit_gradient(&mut sigma);
-    let build = |sigma: &[f64]| -> Vec<[f64; 3]> {
+    let smooth_tops = spec.offset == LayerOffset::Smooth;
+    let build = |sigma: &[f64], stretch: &[f64]| -> Vec<[f64; 3]> {
+        // Column direction and length per vertex: along the normal, or
+        // to the smoothed top.
+        let mut dir: Vec<[f64; 3]> = (0..nv).map(|v| scale(normals[v], stretch[v] * sigma[v])).collect();
+        if smooth_tops {
+            // Taubin smoothing of the top: shrink, then inflate, so the
+            // surface is not pulled in as a whole. Moves stay in the plane
+            // of sliding columns.
+            let mut top: Vec<[f64; 3]> = (0..nv).map(|v| add(wall.points[v], scale(dir[v], full))).collect();
+            for it in 0..2 * TAUBIN_ITERATIONS {
+                let f = if it % 2 == 0 { TAUBIN_LAMBDA } else { TAUBIN_MU };
+                let old = top.clone();
+                for v in 0..nv {
+                    if !column[v] || vnb_all[v].is_empty() {
+                        continue;
+                    }
+                    let avg = scale(vnb_all[v].iter().fold([0.0; 3], |a, &w| add(a, old[w as usize])), 1.0 / vnb_all[v].len() as f64);
+                    let mut d = scale(sub(avg, old[v]), f);
+                    if let Some(m) = slide[v] {
+                        d = sub(d, scale(m, dot(d, m)));
+                    }
+                    top[v] = add(old[v], d);
+                }
+            }
+            for v in 0..nv {
+                if column[v] {
+                    let d = scale(sub(top[v], wall.points[v]), 1.0 / full);
+                    // Never towards the wall or sideways past it.
+                    if dot(d, normals[v]) > 0.2 * norm(d) {
+                        dir[v] = d;
+                    }
+                }
+            }
+        }
         let mut points = Vec::with_capacity((n_layers + 1) * nv);
         for h in &heights {
             for v in 0..nv {
-                points.push(add(wall.points[v], scale(normals[v], stretch[v] * sigma[v] * h)));
+                points.push(add(wall.points[v], scale(dir[v], *h)));
             }
         }
         points
     };
-    let mut points = build(&sigma);
+    let mut points = build(&sigma, &stretch);
     for round in 0..COMPRESSION_ROUNDS {
         let bad = prism_check(wall, layered, fan_tri, &points, &heights, &sigma, None);
         let crossing = top_crossings(wall, layered, &points[n_layers * nv..]);
@@ -825,11 +902,16 @@ pub fn grow_on_scaled(
         }
         for v in 0..nv {
             if hit[v] {
-                sigma[v] = (sigma[v] * 0.7).max(MIN_SIGMA);
+                if spec.offset == LayerOffset::Auto && stretch[v] > 1.0 {
+                    stretch[v] = 1.0;
+                    report.n_node_fallback += 1;
+                } else {
+                    sigma[v] = (sigma[v] * 0.7).max(MIN_SIGMA);
+                }
             }
         }
         limit_gradient(&mut sigma);
-        points = build(&sigma);
+        points = build(&sigma, &stretch);
     }
     report.min_sigma = sigma.iter().copied().fold(1.0, f64::min);
     report.n_compressed = sigma.iter().filter(|&&s| s < 0.999).count();
@@ -975,7 +1057,7 @@ mod tests {
 
     #[test]
     fn heights_are_geometric() {
-        let h = LayerSpec { first_height: 1.0, layers: 3, growth: 2.0 }.heights();
+        let h = LayerSpec { first_height: 1.0, layers: 3, growth: 2.0, offset: LayerOffset::Face }.heights();
         assert_eq!(h, vec![0.0, 1.0, 3.0, 7.0]);
     }
 
@@ -984,7 +1066,7 @@ mod tests {
         let p = format!("{}/tests/reference/geometries/sphere.stl.gz", env!("CARGO_MANIFEST_DIR"));
         let (s, _) = crate::stl::read_stl_gz_file(p).unwrap();
         let (wall, _) = remesh(&s, &RemeshSettings::new(0.05));
-        let spec = LayerSpec { first_height: 0.004, layers: 5, growth: 1.2 };
+        let spec = LayerSpec { first_height: 0.004, layers: 5, growth: 1.2, offset: LayerOffset::Face };
         let (layers, rep) = grow(&wall, &spec);
         assert_eq!(rep.n_bad_prisms, 0, "{rep}");
         assert_eq!(rep.n_invisible, 0, "{rep}");
@@ -1020,7 +1102,7 @@ mod tests {
             tris.push([q[0], q[2], q[3]]);
         }
         let (wall, _) = remesh(&TriSurface { points: c.to_vec(), tris }, &RemeshSettings::new(0.1));
-        let spec = LayerSpec { first_height: 0.01, layers: 4, growth: 1.2 };
+        let spec = LayerSpec { first_height: 0.01, layers: 4, growth: 1.2, offset: LayerOffset::Face };
         let (layers, rep) = grow(&wall, &spec);
         assert_eq!(rep.n_bad_prisms, 0, "{rep}");
         let r = crate::check::check(&layer_mesh(&layers));
@@ -1059,7 +1141,7 @@ mod tests {
         both.points.extend(b.points);
         both.tris.extend(b.tris.iter().map(|t| [t[0] + n, t[1] + n, t[2] + n]));
         let (wall, _) = remesh(&both, &RemeshSettings::new(0.1));
-        let spec = LayerSpec { first_height: 0.01, layers: 5, growth: 1.06 };
+        let spec = LayerSpec { first_height: 0.01, layers: 5, growth: 1.06, offset: LayerOffset::Face };
         assert!(spec.heights()[5] > 0.05);
         let (layers, rep) = grow(&wall, &spec);
         assert!(rep.n_proximity_limited > 0, "{rep}");
@@ -1119,7 +1201,7 @@ mod tests {
         let (wall, wparts, rs) = crate::remesh::remesh_parts(&soup, &parts, &RemeshSettings::new(0.1));
         assert_eq!(rs.folds, 0);
         let layered: Vec<bool> = wparts.iter().map(|&p| p == 0).collect();
-        let spec = LayerSpec { first_height: 0.02, layers: 4, growth: 1.2 };
+        let spec = LayerSpec { first_height: 0.02, layers: 4, growth: 1.2, offset: LayerOffset::Face };
         let (lay, rep) = grow_on(&wall, &spec, &layered);
         assert!(rep.n_sliding > 0, "{rep}");
         assert_eq!(rep.n_bad_prisms, 0, "{rep}");

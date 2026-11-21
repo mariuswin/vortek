@@ -1,6 +1,6 @@
 //! Mesh one closed surface, start to finish.
 //!
-//!     cargo run --release --example mesh -- <geometry> [first_layer_height] [--inside x,y,z] [--layers part,part] [--peel n] [--domain n] [--bare-coarsening n] [--tilt x] [--gap-tilt x] [--refine-from run [--refine-factor f]] [--yplus-from run --yplus y] [--out name] [--no-optimise]
+//!     cargo run --release --example mesh -- <geometry> [first_layer_height] [--inside x,y,z] [--layers part,part] [--peel n] [--domain n] [--bare-coarsening n] [--tilt x] [--gap-tilt x] [--layer-offset face|node|smooth|auto] [--refine-from run [--refine-factor f]] [--yplus-from run --yplus y] [--out name] [--no-optimise]
 //!
 //! `<geometry>` is either a path to an STL file (ascii or binary, plain or
 //! gzipped) or the name of one of the reference geometries in
@@ -45,6 +45,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut out_name: Option<String> = None;
     let mut tilt: Option<f64> = None;
     let mut gap_tilt: Option<f64> = None;
+    let mut layer_offset: Option<layers::LayerOffset> = None;
     let mut refine_from: Option<std::path::PathBuf> = None;
     let mut refine_factor = 2.0;
     let mut yplus_from: Option<std::path::PathBuf> = None;
@@ -65,6 +66,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             refine_factor = it.next().unwrap_or_default().parse()?;
         } else if a == "--tilt" {
             tilt = Some(it.next().unwrap_or_default().parse()?);
+        } else if a == "--layer-offset" {
+            layer_offset = Some(it.next().unwrap_or_default().parse::<layers::LayerOffset>()?);
         } else if a == "--gap-tilt" {
             gap_tilt = Some(it.next().unwrap_or_default().parse()?);
         } else if a == "--out" {
@@ -84,7 +87,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let Some(geometry) = args.first() else {
-        eprintln!("usage: mesh <stl file or reference name> [first_layer_height] [--inside x,y,z] [--layers part,part] [--peel n] [--domain n] [--bare-coarsening n] [--tilt x] [--gap-tilt x] [--refine-from run [--refine-factor f]] [--yplus-from run --yplus y] [--out name] [--no-optimise]");
+        eprintln!("usage: mesh <stl file or reference name> [first_layer_height] [--inside x,y,z] [--layers part,part] [--peel n] [--domain n] [--bare-coarsening n] [--tilt x] [--gap-tilt x] [--layer-offset face|node|smooth|auto] [--refine-from run [--refine-factor f]] [--yplus-from run --yplus y] [--out name] [--no-optimise]");
         std::process::exit(2);
     };
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -127,6 +130,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(x) = gap_tilt {
         settings.advanced.gap_tilt = x;
+    }
+    if let Some(x) = layer_offset {
+        settings.advanced.layer_offset = x;
     }
     let sizing = Sizing::derive(&settings, domain.size())?;
     println!("{name}: {} triangles, first layer {first:.3e}\n{sizing}\n", input.num_tris());
@@ -225,8 +231,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "layers",
         t,
         format!(
-            "{} prisms, {} invalid, {} vertices compressed, {} sliding along unlayered parts, {} where the top crosses itself",
-            lrep.n_prisms, lrep.n_bad_prisms, lrep.n_compressed, lrep.n_sliding, lrep.n_top_crossings
+            "{} prisms, {} invalid, {} vertices compressed, {} sliding along unlayered parts, {} where the top crosses itself, {} node offset",
+            lrep.n_prisms, lrep.n_bad_prisms, lrep.n_compressed, lrep.n_sliding, lrep.n_top_crossings, lrep.n_node_fallback
         ),
     );
 
@@ -305,9 +311,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 5. Turn tets and prisms into polyhedra and join everything.
     let t = Instant::now();
     let (mut mesh, drep) = dual::assemble(&core, &lay, &fill, &parts, &loaded.part_names, settings.advanced.gap_tilt)?;
-    let open = dual::open_cells(&mesh);
+    let open = dual::open_cell_edges(&mesh);
     if !open.is_empty() {
-        println!("WARNING: {} cells do not close (first {}); please report this case", open.len(), open[0]);
+        println!("WARNING: {} cells do not close (first {}); please report this case", open.len(), open[0].0);
+        if std::env::var("HCM_OPEN").is_ok() {
+            let ft = drep.core_cells + drep.layer_cells;
+            for &(c, (a, b)) in open.iter().take(6) {
+                let info = if c >= ft { format!("{:?}", drep.trans_info[c - ft]) } else { "core/layer".into() };
+                println!("OPEN cell {c} {info} edge {a}-{b} at {:.5?} {:.5?}", mesh.points[a as usize], mesh.points[b as usize]);
+                for (f, pts) in mesh.faces.iter().enumerate() {
+                    let on = (0..pts.len()).any(|i| {
+                        let (x, y) = (pts[i], pts[(i + 1) % pts.len()]);
+                        (x, y) == (a, b) || (x, y) == (b, a)
+                    });
+                    let mine = mesh.owner[f] as usize == c || (f < mesh.neighbour.len() && mesh.neighbour[f] as usize == c);
+                    if on && mine {
+                        let nb = if f < mesh.neighbour.len() { mesh.neighbour[f] as i64 } else { -1 };
+                        let other = if mesh.owner[f] as usize == c { nb } else { mesh.owner[f] as i64 };
+                        let oi = if other >= ft as i64 { format!("{:?}", drep.trans_info[other as usize - ft]) } else { format!("{other}") };
+                        println!("   face {f} {} owner {} other {other} {oi} pts {:?}", dual::FACE_KINDS[drep.face_kind[f] as usize], mesh.owner[f], pts);
+                    }
+                }
+            }
+        }
     }
     step(
         "polyhedra",

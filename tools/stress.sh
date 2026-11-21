@@ -11,6 +11,14 @@
 # an `openfoam` wrapper that runs it). The mesher is copied first, so
 # rebuilding while this runs changes nothing here.
 #
+# STRESS_ARGS adds options to every mesher call, and STRESS_TAG keeps
+# such a run apart (results in tests/output/stress/<tag>/, table
+# summary-<tag>.tsv), e.g. to compare settings:
+#
+#   STRESS_ARGS="--layer-offset node" STRESS_TAG=node tools/stress.sh 6
+#
+# MESH_BIN uses that mesher binary instead of building one.
+#
 # Status per case: ok (checkMesh standard checks pass), checkfail (the mesh
 # was written but checkMesh fails), error (the mesher stopped with an
 # error), panic, timeout.
@@ -23,9 +31,11 @@ if command -v checkMesh >/dev/null 2>&1; then check="checkMesh"; else check="ope
 if [ "$1" = "--one" ]; then
     name=$(basename "$2" .stl)
     minutes=$3
-    log="$dir/$name.log"
+    out="stress/${STRESS_TAG:+$STRESS_TAG/}$name"
+    log="tests/output/$out.log"
+    mkdir -p "$(dirname "$log")"
     start=$(date +%s)
-    timeout "${minutes}m" "$dir/mesh-bin" "$2" --out "stress/$name" > "$log" 2>&1
+    timeout "${minutes}m" "$bin" "$2" --out "$out" $STRESS_ARGS > "$log" 2>&1
     code=$?
     secs=$(( $(date +%s) - start ))
     quality=$(grep -E '^non-orthogonality max' "$log" | sed -E 's/non-orthogonality max ([0-9.]+) mean ([0-9.]+) deg, skewness max ([0-9.]+), failed face pyramids ([0-9]+).*/\1\t\2\t\3\t\4/')
@@ -33,7 +43,7 @@ if [ "$1" = "--one" ]; then
     if [ $code -eq 124 ]; then status=timeout
     elif grep -q "panicked" "$log"; then status=panic
     elif [ $code -ne 0 ]; then status=error
-    elif (cd "$dir/$name/mesh" && $check 2>&1) | grep -q "Mesh OK"; then status=ok
+    elif (cd "tests/output/$out/mesh" && $check 2>&1) | grep -q "Mesh OK"; then status=ok
     else status=checkfail
     fi
     why=""
@@ -49,10 +59,16 @@ minutes=${2:-20}
 HCM_THREADS=$(( $(nproc) / jobs ))
 [ "$HCM_THREADS" -ge 1 ] || HCM_THREADS=1
 export HCM_THREADS
-cargo build --release --example mesh >/dev/null 2>&1 || { echo "build failed"; exit 1; }
-cp target/release/examples/mesh "$dir/mesh-bin" || exit 1
+bin="$dir/mesh-bin${STRESS_TAG:+-$STRESS_TAG}"
+if [ -n "$MESH_BIN" ]; then
+    cp "$MESH_BIN" "$bin" || exit 1
+else
+    cargo build --release --example mesh >/dev/null 2>&1 || { echo "build failed"; exit 1; }
+    cp target/release/examples/mesh "$bin" || exit 1
+fi
+export bin
 {
     printf 'case\tstatus\tseconds\tcells\tmax_non_ortho\tmean_non_ortho\tmax_skewness\tfailed_pyramids\tnote\n'
     ls "$dir"/*.stl | xargs -P "$jobs" -I{} "$self" --one {} "$minutes" | sort
-} > "$dir/summary.tsv"
-tail -n +2 "$dir/summary.tsv" | cut -f2 | sort | uniq -c
+} > "$dir/summary${STRESS_TAG:+-$STRESS_TAG}.tsv"
+tail -n +2 "$dir/summary${STRESS_TAG:+-$STRESS_TAG}.tsv" | cut -f2 | sort | uniq -c
