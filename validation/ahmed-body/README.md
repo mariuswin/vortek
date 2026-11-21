@@ -47,6 +47,7 @@ of 3000 iterations; the body alone at the last iteration:
 | 25 degrees, slant edge rounded by the remesher | 0.386 | 0.27 | 0.383 |
 | 25 degrees, slant edge sharp | 0.398 | 0.30 | 0.366 |
 | 25 degrees, layers for y+ 50 from that run | 0.397 | 0.26 | 0.363 |
+| 25 degrees, hex core refined from that run (621k cells) | 0.400 | 0.36 | 0.353 |
 | measured, 25 degrees (Ahmed et al.) | | | about 0.285 |
 | 35 degrees, slant edge rounded by the remesher | 0.506 | 0.64 | 0.479 |
 | 35 degrees, slant edge sharp | 0.406 | 0.22 | 0.367 |
@@ -69,6 +70,14 @@ Layers sized from the first run for y+ 50 (`--yplus-from
 tests/output/ahmed25-run --yplus 50`) brought the body's mean y+ from 105
 to 55 and left the drag where it was: the wall treatment is not what
 makes it high.
+
+One round of refinement from the same run (`--refine-from`, 457k to 621k
+cells; it aimed for twice as many, but most of what it would refine lies
+next to the walls) resolves the shear layer off the slant edge: the
+bubble on the slant shrinks, the lift rises, and the drag stays at 0.40.
+The lower wake, between the base and the floor, is still in polyhedra 40
+to 50 mm across, in the band over the floor that refinement of the hex
+core does not reach (see docs/HANDOFF.md). That is the next thing to try.
 
 ## References
 
