@@ -51,8 +51,13 @@ volume term in the quality pass, are the two ideas not tried yet.
   (a keep-out per wall point) would balance that.
 - **Refinement from a solution** works for the hex core (`refine.rs`,
   `--refine-from`, README "Refinement from a solution"): the sphere's
-  wake went from 25% to 4% short in two passes. Next steps: refine the
-  transition too (a size field for TetGen), and other indicators (the user's
+  wake went from 25% to 4% short in two passes. On the Ahmed body it
+  refines the shear layer off the slant and the upper wake, but the lower
+  wake, between the base and the floor, lies in the transition over the
+  floor: polyhedra 40 to 50 mm across that the hex core refinement cannot
+  touch (`tests/output/ahmed25_refined/rear.png`). Next steps: refine the
+  transition too (a size field for TetGen, from the same targets), and
+  let the bare floor's band follow the field; then other indicators (the user's
   study found gradient sizing best for RANS; a Hessian or adjoint
   indicator would be the next thing to compare).
 - **Walls without layers** are coarsened by whole octree levels only
