@@ -46,6 +46,7 @@ of 3000 iterations; the body alone at the last iteration:
 |---|---|---|---|
 | 25 degrees, slant edge rounded by the remesher | 0.386 | 0.27 | 0.383 |
 | 25 degrees, slant edge sharp | 0.398 | 0.30 | 0.366 |
+| 25 degrees, layers for y+ 50 from that run | 0.397 | 0.26 | 0.363 |
 | measured, 25 degrees (Ahmed et al.) | | | about 0.285 |
 | 35 degrees, slant edge rounded by the remesher | 0.506 | 0.64 | 0.479 |
 | 35 degrees, slant edge sharp | 0.406 | 0.22 | 0.367 |
@@ -63,6 +64,11 @@ should help. Blockage (4.3% of the tunnel section) adds a few percent.
 y+ on the body is 18 to 148, mean 105. At 25 degrees the flow separates
 at the edge and reattaches near the end of the slant, the regime RANS
 models find hardest; the drag oscillates between 0.38 and 0.42 there.
+
+Layers sized from the first run for y+ 50 (`--yplus-from
+tests/output/ahmed25-run --yplus 50`) brought the body's mean y+ from 105
+to 55 and left the drag where it was: the wall treatment is not what
+makes it high.
 
 ## References
 
