@@ -44,6 +44,17 @@ volume term in the quality pass, are the two ideas not tried yet.
 
 ## Open, roughly by payoff
 
+- **Speed of the quality pass.** It is most of the run time: 6 minutes of
+  10 on the 1.28M-cell Ahmed mesh, a minute on the sphere. Its scores are
+  now cached between rounds; what is left is the pattern search itself
+  (every trial move re-scores all faces of the cells around the point,
+  with the face-tet tests). Threads over independent points, or fewer
+  trial directions, are the obvious next steps.
+- **Hex faces at edges and corners of the core** are not tilted towards
+  the transition (`gap_tilt` moves only nodes on flat stretches): on the
+  Ahmed mesh 52,000 hex-polyhedron faces are still above 40 degrees, most
+  of them there.
+
 - **Layers from a target y+** (`--yplus-from`, `--yplus`): thinner where a
   first run's wall shear says so, never thicker. Thinner layers make the
   step to the transition bigger: on the Ahmed body faces OpenFOAM cannot
@@ -56,13 +67,11 @@ volume term in the quality pass, are the two ideas not tried yet.
   `RemeshSettings::size_sources`, and the core is carved back from them by
   two local cells): on the Ahmed body that resolved the wake between base
   and floor and brought the body's drag from 0.37 to 0.31 (measured
-  0.285). Left there: 3 failed face pyramids, sector cells of core nodes
-  at convex corners of the core whose centroid ends up behind the hex
-  face. A second round (1.28M cells) has 18 of them. Merging such a
-  cell with its transition neighbour furthest in front of the hex face
-  made it much worse (95 and 338 failures, skewness in the hundreds): the
-  unions are badly shaped. The sector assignment in `dual.rs` is the
-  place to fix it. A second refinement round did not change the drag (README of the Ahmed case): the mesh is no longer what limits it there. Next steps: those sectors; refine the layered walls' transition
+  0.285). Sector cells of core nodes at protruding corners of the core
+  could end up with their centroid behind the hex face (18 failed face
+  pyramids on the second round); letting the quality pass move the core's
+  interface points took that to 1. (Merging such a cell with a
+  neighbour made it much worse: the unions are badly shaped.) A second refinement round did not change the drag (README of the Ahmed case): the mesh is no longer what limits it there. Next steps: those sectors; refine the layered walls' transition
   too (a size field for TetGen); then other indicators (the user's
   study found gradient sizing best for RANS; a Hessian or adjoint
   indicator would be the next thing to compare).

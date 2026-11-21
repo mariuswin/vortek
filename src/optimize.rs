@@ -562,6 +562,9 @@ fn optimize_pass(mesh: &mut PolyMesh, free: &[bool], max_rounds: usize, rep: &mu
     }
 
     let mut moved = vec![false; st.mesh.points.len()];
+    // Scores are kept and refreshed only round points that moved: a move
+    // changes the faces of the cells around the point and nothing else.
+    let mut scores: Vec<f64> = (0..nf).map(|f| st.score(f)).collect();
     // Phase 0: energy, for the whole tail. Phase 1: minimax, for what is
     // left (single stuck faces need moves that lower the worst face even
     // if its neighbours rise; with few faces left that stays local).
@@ -570,7 +573,7 @@ fn optimize_pass(mesh: &mut PolyMesh, free: &[bool], max_rounds: usize, rep: &mu
         // Free points on bad faces, worst first.
         let mut cand: Vec<(f64, usize)> = Vec::new();
         for f in 0..nf {
-            let s = st.score(f);
+            let s = scores[f];
             if s > TARGET {
                 // The face's own points and the free points of its cells.
                 let mut pts: Vec<usize> = st.mesh.faces[f].iter().map(|&p| p as usize).collect();
@@ -600,6 +603,9 @@ fn optimize_pass(mesh: &mut PolyMesh, free: &[bool], max_rounds: usize, rep: &mu
             if st.search(p, phase, false) {
                 improved += 1;
                 moved[p] = true;
+                for f in st.neighbourhood(p).1 {
+                    scores[f] = st.score(f);
+                }
             }
         }
         rep.rounds += 1;
@@ -608,7 +614,7 @@ fn optimize_pass(mesh: &mut PolyMesh, free: &[bool], max_rounds: usize, rep: &mu
         }
     }
     }
-    let all_scores: Vec<f64> = (0..nf).map(|f| st.score(f)).collect();
+    let all_scores = scores;
     rep.worst_after = all_scores.iter().copied().fold(0.0, f64::max);
     rep.bad_after = all_scores.iter().filter(|&&s| s > TARGET).count();
     rep.points_moved += moved.iter().filter(|&&m| m).count();

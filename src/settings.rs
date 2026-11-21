@@ -64,6 +64,12 @@ pub struct Advanced {
     /// different size lean 25 degrees against the line between the cell
     /// centres at 0, about 15 at the default of 0.25, 7 at 0.5.
     pub level_step_tilt: f64,
+    /// How far the hex corners on flat stretches of the interface to the
+    /// transition cells sink into the core, in hex edges (`dual::assemble`).
+    /// The faces between hexes and transition cells lean 40 degrees on
+    /// average against the line between the cell centres at 0, 17 at the
+    /// default of 0.4 (the car); beyond 0.5 it gets worse again.
+    pub gap_tilt: f64,
 }
 
 impl Default for Advanced {
@@ -76,6 +82,7 @@ impl Default for Advanced {
             surface_ratio: 1.0,
             bare_coarsening: 0,
             level_step_tilt: 0.25,
+            gap_tilt: 0.4,
         }
     }
 }

@@ -1,6 +1,6 @@
 //! Mesh one closed surface, start to finish.
 //!
-//!     cargo run --release --example mesh -- <geometry> [first_layer_height] [--inside x,y,z] [--layers part,part] [--peel n] [--domain n] [--bare-coarsening n] [--tilt x] [--refine-from run [--refine-factor f]] [--yplus-from run --yplus y] [--out name] [--no-optimise]
+//!     cargo run --release --example mesh -- <geometry> [first_layer_height] [--inside x,y,z] [--layers part,part] [--peel n] [--domain n] [--bare-coarsening n] [--tilt x] [--gap-tilt x] [--refine-from run [--refine-factor f]] [--yplus-from run --yplus y] [--out name] [--no-optimise]
 //!
 //! `<geometry>` is either a path to an STL file (ascii or binary, plain or
 //! gzipped) or the name of one of the reference geometries in
@@ -44,6 +44,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut bare_coarsening: Option<u32> = None;
     let mut out_name: Option<String> = None;
     let mut tilt: Option<f64> = None;
+    let mut gap_tilt: Option<f64> = None;
     let mut refine_from: Option<std::path::PathBuf> = None;
     let mut refine_factor = 2.0;
     let mut yplus_from: Option<std::path::PathBuf> = None;
@@ -64,6 +65,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             refine_factor = it.next().unwrap_or_default().parse()?;
         } else if a == "--tilt" {
             tilt = Some(it.next().unwrap_or_default().parse()?);
+        } else if a == "--gap-tilt" {
+            gap_tilt = Some(it.next().unwrap_or_default().parse()?);
         } else if a == "--out" {
             out_name = it.next();
         } else if a == "--bare-coarsening" {
@@ -81,7 +84,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let Some(geometry) = args.first() else {
-        eprintln!("usage: mesh <stl file or reference name> [first_layer_height] [--inside x,y,z] [--layers part,part] [--peel n] [--domain n] [--bare-coarsening n] [--tilt x] [--refine-from run [--refine-factor f]] [--yplus-from run --yplus y] [--out name] [--no-optimise]");
+        eprintln!("usage: mesh <stl file or reference name> [first_layer_height] [--inside x,y,z] [--layers part,part] [--peel n] [--domain n] [--bare-coarsening n] [--tilt x] [--gap-tilt x] [--refine-from run [--refine-factor f]] [--yplus-from run --yplus y] [--out name] [--no-optimise]");
         std::process::exit(2);
     };
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -121,6 +124,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(x) = tilt {
         settings.advanced.level_step_tilt = x;
+    }
+    if let Some(x) = gap_tilt {
+        settings.advanced.gap_tilt = x;
     }
     let sizing = Sizing::derive(&settings, domain.size())?;
     println!("{name}: {} triangles, first layer {first:.3e}\n{sizing}\n", input.num_tris());
@@ -298,7 +304,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 5. Turn tets and prisms into polyhedra and join everything.
     let t = Instant::now();
-    let (mut mesh, drep) = dual::assemble(&core, &lay, &fill, &parts, &loaded.part_names)?;
+    let (mut mesh, drep) = dual::assemble(&core, &lay, &fill, &parts, &loaded.part_names, settings.advanced.gap_tilt)?;
     let open = dual::open_cells(&mesh);
     if !open.is_empty() {
         println!("WARNING: {} cells do not close (first {}); please report this case", open.len(), open[0]);
@@ -458,6 +464,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             *by.entry(format!("{}-{}", kind(mesh.owner[f]), n)).or_insert(0) += 1;
         }
         println!("bad faces (pyramid or > 70 deg) by cells: {by:?}");
+        // Non-orthogonality by kinds of cell: count, mean, faces above 40.
+        let mut stats: std::collections::BTreeMap<String, (usize, f64, usize)> = Default::default();
+        for f in 0..mesh.neighbour.len() {
+            let (o, n) = (mesh.owner[f], mesh.neighbour[f]);
+            let d = hexcoremesher::geom::sub(g.cell_centres[n as usize], g.cell_centres[o as usize]);
+            let a = g.face_areas[f];
+            let ang = (hexcoremesher::geom::dot(a, d) / (hexcoremesher::geom::norm(a) * hexcoremesher::geom::norm(d)).max(1e-300)).clamp(-1.0, 1.0).acos().to_degrees();
+            let (k1, k2) = (kind(o), kind(n));
+            let key = if k1 <= k2 { format!("{k1}-{k2}") } else { format!("{k2}-{k1}") };
+            let e = stats.entry(key).or_insert((0, 0.0, 0));
+            e.0 += 1;
+            e.1 += ang;
+            e.2 += (ang > 40.0) as usize;
+        }
+        let parts: Vec<String> = stats.iter().map(|(k, (n, s, b))| format!("{k} {n} mean {:.1} >40: {b}", s / *n as f64)).collect();
+        println!("non-orthogonality by cells: {}", parts.join(", "));
         if std::env::var("HCM_LBAD").is_ok() {
             let mut bad: Vec<usize> = bad.clone();
             bad.extend(&q.skew_faces);

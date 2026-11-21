@@ -48,7 +48,7 @@ fn coarse_sphere_end_to_end() {
     let fill = tetfill::run_tetgen(&boundary, &work, 1.3).unwrap();
 
     let parts = vec![0; lay.wall.num_tris()];
-    let (mut mesh, rep) = dual::assemble(&core, &lay, &fill, &parts, &["wall".to_string()]).unwrap();
+    let (mut mesh, rep) = dual::assemble(&core, &lay, &fill, &parts, &["wall".to_string()], 0.25).unwrap();
     assert!(dual::open_cells(&mesh).is_empty(), "cells that do not close");
     let first_trans = rep.core_cells + rep.layer_cells;
     let mergeable: Vec<bool> = (0..mesh.n_cells).map(|c| c >= first_trans).collect();

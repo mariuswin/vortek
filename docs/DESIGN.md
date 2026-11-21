@@ -137,7 +137,9 @@ of both, so the sharp edge stays sharp.
 
 **7. Optimise** (`optimize`). The points the dual created inside the
 transition can move freely without touching any boundary. The optimiser
-moves them to lower non-orthogonality and skewness, measured exactly the
+moves them, and the hex core's points on the interface (its corners and
+the points the dual put on its faces), to lower non-orthogonality and
+skewness, measured exactly the
 way OpenFOAM's `checkMesh` measures them. It first minimises an energy that
 weighs bad faces heavily, then works directly on the worst faces that are
 left. If a face still fails the face-pyramid test after that, the two
@@ -159,6 +161,26 @@ to the gap or on the outer boundary, stay where they are. (Tried first:
 letting the pattern search of the quality pass loose on these points. It
 gets the angle down to 3 degrees, by moving every point its own way; the
 result is a jumble no two cells of which look alike.)
+
+The faces between hexes and transition cells get a tilt too, in the
+dual (`gap_tilt`). A transition cell stands on a hex corner, so the line
+from a hex centre to it leans against the quarter of the hex face they
+share, about 40 degrees on average: on the car's interface a third of the
+mean non-orthogonality of the whole mesh. On flat stretches of the
+interface the hex corners and the midpoints of hex edges sink 0.4 hex
+edges into the core, and the points inside each hex face stay; each hex
+face becomes a shallow pyramid whose quarters lean towards their cells
+(40 down to 17 degrees on the car; the optimum lies between 0.4 and 0.5).
+Only points on the core's surface move, and only into the core, so the
+transition cells just grow at their base. (Moving the dual's points in
+the fill along with them brought the tet centroids over a hex face down
+to the face's centre and turned hundreds of cells inside out.) Nodes on
+edges and corners of the core stay; they have more than one sector.
+
+Letting the quality pass move the hex core's interface points also
+removed most failed face pyramids at protruding corners of the core,
+where a transition cell's centre ended up behind the hex face: 18 to 1
+on the twice-refined Ahmed mesh.
 
 **Refinement from a solution** (`refine`). After a first run, the mesh
 can be built again with the hex core refined where the flow needs it. The

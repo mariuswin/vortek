@@ -213,7 +213,14 @@ fn cell_of_corner(corner_cell: &[[u32; 4]], tets: &[[u32; 4]], t: u32, a: u32) -
 /// Fails if the gap fill's boundary does not separate the core from the
 /// layers (a boundary triangle with points of both): somewhere the layer
 /// top touched the core.
-pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill, parts: &[u32], part_names: &[String]) -> Result<(PolyMesh, DualReport), String> {
+pub fn assemble(
+    core: &PolyMesh,
+    layers: &Layers,
+    fill: &TetFill,
+    parts: &[u32],
+    part_names: &[String],
+    gap_tilt: f64,
+) -> Result<(PolyMesh, DualReport), String> {
     let mut rep = DualReport::default();
     let wall = &layers.wall;
     let nv = wall.points.len() as u32;
@@ -1192,24 +1199,120 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill, parts: &[u32],
         }
     }
 
+    // Tilt the hex faces towards the transition cells. A transition cell
+    // stands on a hex corner, so the line from a hex centre to it leans
+    // about 40 degrees against the quarter of the hex face between them.
+    // On flat stretches of the interface the hex corners and the midpoints
+    // of hex edges sink `gap_tilt` hex edges into the core; the points
+    // inside the hex face (triangle centroids, the diagonal's midpoint)
+    // stay. Each hex face becomes a shallow pyramid whose quarters lean
+    // towards their cells. Dual points inside the fill follow the nodes
+    // Only points on the core's surface move, and only into the core, so
+    // the transition cells only grow at their base. (Moving the dual
+    // points in the fill along with their nodes brought the tet centroids
+    // over a hex face down to the face's centre and turned cells inside
+    // out.)
+    if gap_tilt > 0.0 {
+        let mut domain_point = vec![false; core.points.len()];
+        let dom = &core.patches[PATCH_DOMAIN];
+        for f in dom.start..dom.start + dom.size {
+            for &p in &core.faces[f] {
+                domain_point[p as usize] = true;
+            }
+        }
+        let mut hex_edge: crate::HashSet<(u32, u32)> = Default::default();
+        let mut hex_len: HashMap<u32, f64> = HashMap::default();
+        for f in gap.start..gap.start + gap.size {
+            let poly = &core.faces[f];
+            for k in 0..poly.len() {
+                let (p, q) = (poly[k], poly[(k + 1) % poly.len()]);
+                hex_edge.insert(sorted2(p, q));
+                let l = crate::geom::norm(sub(core.points[p as usize], core.points[q as usize]));
+                for x in [p, q] {
+                    let e = hex_len.entry(x).or_insert(f64::INFINITY);
+                    *e = e.min(l);
+                }
+            }
+        }
+        let core_of = |n: u32| match fill.source[n as usize] {
+            Source::Core(p) => Some(p),
+            _ => None,
+        };
+        // Displacement per fill node.
+        let mut disp: HashMap<u32, [f64; 3]> = HashMap::default();
+        for (&p, &a) in &core_node {
+            if domain_point[p as usize] || node_sectors[a as usize].len() != 1 {
+                continue;
+            }
+            let bf = &node_bfaces[a as usize];
+            let Some(&f0) = bf.first() else { continue };
+            let n0 = bfaces[&f0].n_in;
+            if bf.iter().any(|f| dot(bfaces[f].n_in, n0) < 0.999) {
+                continue;
+            }
+            let Some(&h) = hex_len.get(&p) else { continue };
+            disp.insert(a, scale(n0, -gap_tilt * h));
+        }
+        let d_of = |n: u32| disp.get(&n).copied().unwrap_or([0.0; 3]);
+        let mean = |ns: &[u32]| scale(ns.iter().fold([0.0; 3], |acc, &n| add(acc, d_of(n))), 1.0 / ns.len() as f64);
+        for (k, &i) in &pts.id {
+            let d = match *k {
+                Key::Core(p) => core_node.get(&p).map(|&a| d_of(a)).unwrap_or([0.0; 3]),
+                Key::EdgeMid(e) => {
+                    let (a, c) = edge_ends[e as usize];
+                    let on_hex_edge = match (core_of(a), core_of(c)) {
+                        (Some(p), Some(q)) => hex_edge.contains(&sorted2(p, q)),
+                        _ => false,
+                    };
+                    if on_hex_edge { mean(&[a, c]) } else { [0.0; 3] }
+                }
+                _ => [0.0; 3],
+            };
+            pts.pos[i as usize] = add(pts.pos[i as usize], d);
+        }
+    }
+
     // Points the quality pass may move: everything the dual created strictly
-    // inside the transition region.
+    // inside the transition region, and the hex core's side of the
+    // interface (its corners, and the edge midpoints and face centroids
+    // the dual put on its faces). Moving those tilts the hex faces towards
+    // the transition cells, and pulls a protruding hex corner back where a
+    // transition cell's centre would end up behind the face. Nothing on
+    // the walls, the layer top or the outer boundary moves.
+    // (`inner`: the first kind only, which are also the kinks dropped below.)
+    let on_core = |n: u32| matches!(fill.source[n as usize], Source::Core(_));
+    let mut inner = vec![false; pts.pos.len()];
     let mut free = vec![false; pts.pos.len()];
     for (k, &i) in &pts.id {
-        free[i as usize] = match *k {
+        inner[i as usize] = match *k {
             Key::TetCentroid(_) => true,
             Key::FaceCentroid(f) => !is_bface(f),
             Key::EdgeMid(e) => !edge_on_boundary[e as usize],
             _ => false,
         };
+        free[i as usize] = inner[i as usize]
+            || match *k {
+                Key::FaceCentroid(f) => bfaces[&f].core_face != NONE,
+                Key::EdgeMid(e) => {
+                    let (a, c) = edge_ends[e as usize];
+                    on_core(a) && on_core(c)
+                }
+                Key::Core(p) => faces_of_point.contains_key(&p),
+                _ => false,
+            };
     }
     let (mut mesh, kinds) = b.finish_tagged(pts.pos, n_cells);
+    for f in mesh.neighbour.len()..mesh.faces.len() {
+        for &p in &mesh.faces[f] {
+            free[p as usize] = false;
+        }
+    }
     rep.face_kind = kinds;
     // The centroids of interior tet faces are only kinks in the edges
     // between tet centroids; with them every dual face zig-zags, and
     // OpenFOAM and ParaView cannot cut it into tets (on the car 23,000
     // faces, against 300 without them).
-    let keep = crate::polymesh::drop_edge_kinks(&mut mesh, &free);
+    let keep = crate::polymesh::drop_edge_kinks(&mut mesh, &inner);
     rep.free_points = vec![false; mesh.points.len()];
     for (old, &new) in keep.iter().enumerate() {
         if new != u32::MAX {
