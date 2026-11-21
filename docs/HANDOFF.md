@@ -58,7 +58,11 @@ volume term in the quality pass, are the two ideas not tried yet.
   and floor and brought the body's drag from 0.37 to 0.31 (measured
   0.285). Left there: 3 failed face pyramids, sector cells of core nodes
   at convex corners of the core whose centroid ends up behind the hex
-  face. Next steps: those sectors; refine the layered walls' transition
+  face. A second round (1.28M cells) has 18 of them. Merging such a
+  cell with its transition neighbour furthest in front of the hex face
+  made it much worse (95 and 338 failures, skewness in the hundreds): the
+  unions are badly shaped. The sector assignment in `dual.rs` is the
+  place to fix it. Next steps: those sectors; refine the layered walls' transition
   too (a size field for TetGen); then other indicators (the user's
   study found gradient sizing best for RANS; a Hessian or adjoint
   indicator would be the next thing to compare).

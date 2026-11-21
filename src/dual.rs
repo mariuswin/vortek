@@ -1219,8 +1219,9 @@ pub fn assemble(core: &PolyMesh, layers: &Layers, fill: &TetFill, parts: &[u32],
     Ok((mesh, rep))
 }
 
-/// Cells whose faces do not close: an edge used by other than two of
-/// their faces. None in a correct mesh; a check.
+/// Cells whose faces do not close: an edge used by an odd number of
+/// their faces. None in a correct mesh; a check. (Four is allowed: a cell
+/// that wraps round a hex edge from both sides touches itself there.)
 pub fn open_cells(mesh: &PolyMesh) -> Vec<usize> {
     let mut edges: Vec<HashMap<(u32, u32), u32>> = vec![HashMap::default(); mesh.n_cells];
     for (f, pts) in mesh.faces.iter().enumerate() {
@@ -1235,7 +1236,7 @@ pub fn open_cells(mesh: &PolyMesh) -> Vec<usize> {
             }
         }
     }
-    (0..mesh.n_cells).filter(|&c| edges[c].values().any(|&n| n != 2)).collect()
+    (0..mesh.n_cells).filter(|&c| edges[c].values().any(|&n| n % 2 == 1)).collect()
 }
 
 impl std::fmt::Debug for DualReport {

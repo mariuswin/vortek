@@ -431,11 +431,39 @@ pub fn remesh_parts(input: &TriSurface, parts: &[u32], settings: &RemeshSettings
     w.classify_vertices();
     w.mark_extra_corners(&adj, settings.feature_angle_deg.to_radians());
 
-    for _ in 0..settings.iterations {
+    let check = std::env::var_os("HCM_RCHK").is_some();
+    let defects = |w: &Work| {
+        let mut seen: crate::HashMap<[u32; 3], u32> = crate::HashMap::default();
+        let mut edges: crate::HashMap<(u32, u32), u32> = crate::HashMap::default();
+        for t in &w.tris {
+            let mut k = *t;
+            k.sort_unstable();
+            *seen.entry(k).or_insert(0) += 1;
+            for i in 0..3 {
+                *edges.entry(ek(t[i], t[(i + 1) % 3])).or_insert(0) += 1;
+            }
+        }
+        (seen.values().filter(|&&n| n > 1).count(), edges.values().filter(|&&n| n > 2).count())
+    };
+    for it in 0..settings.iterations {
+        let mut last = if check { defects(&w) } else { (0, 0) };
+        let mut report = |w: &Work, op: &str| {
+            if check {
+                let d = defects(w);
+                if d != last {
+                    println!("HCM_RCHK iteration {it} after {op}: duplicate triangles {}, non-manifold edges {}", d.0, d.1);
+                    last = d;
+                }
+            }
+        };
         w.split_long(&bvh);
+        report(&w, "split");
         w.swap_caps();
+        report(&w, "swap caps");
         w.collapse_short();
+        report(&w, "collapse");
         w.flip_for_valence();
+        report(&w, "flip");
         w.smooth_and_project(&bvh, &segments);
         w.refresh_sizes(&bvh);
     }
@@ -660,6 +688,10 @@ impl Work {
         for _pass in 0..8 {
             let adj = Adj::build(self.pos.len(), &self.tris);
             let mut touched = vec![false; self.tris.len()];
+            // Edges made by swaps in this pass: `adj` does not know them,
+            // and making one twice gives two triangles on the same three
+            // points (a fold TetGen refuses).
+            let mut made: crate::HashSet<(u32, u32)> = crate::HashSet::default();
             let mut any = false;
             for t in 0..self.tris.len() {
                 if touched[t] {
@@ -685,7 +717,7 @@ impl Work {
                     continue;
                 }
                 let d = third(self.tris[n], a, b);
-                if d == r || adj.edges.contains_key(&ek(r, d)) {
+                if d == r || adj.edges.contains_key(&ek(r, d)) || made.contains(&ek(r, d)) {
                     continue;
                 }
                 // The neighbour (b, a, d), split at r: both halves must
@@ -698,6 +730,7 @@ impl Work {
                 }
                 self.tris[n] = t1;
                 self.tris[t] = t2;
+                made.insert(ek(r, d));
                 touched[t] = true;
                 touched[n] = true;
                 any = true;
