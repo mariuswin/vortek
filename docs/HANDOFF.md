@@ -98,14 +98,14 @@ Refinement from a solution reaching walls without layers: the field is
 built before the wall is remeshed, samples next to bare walls count
 (except the cells touching them, whose gradient is the wall's own shear),
 and the remesher takes the field's samples as size sources
-(`RemeshSettings::size_sources`). Tried on the Ahmed body (25 degrees, from
-`tests/output/ahmed25-run`): 593k cells, 68.8 degrees, skewness 3.5, but
+(`RemeshSettings::size_sources`). The core is carved back from bare walls
+by two local cells (of the coarsest neighbour), not a fixed two bare
+cells (`classify::carve_gap_local`); that alone also helps the default
+Ahmed mesh (71.0 to 69.7 degrees, the five reference cases unchanged).
 
-- 234 open cells: pairs of transition polyhedra with a missing face
-  between them, a quad hole whose corners are core points plus one gap
-  point. All at the bottom of the hex core (z 0.11 to 0.14 m), where the
-  field refined the core to the finest level right at the gap boundary.
-  The dual has not met that before; find which tet edge's face is lost.
-- The band over the floor stays coarse anyway: the core is carved back
-  `bare_clearance` (two bare cells, 0.11 m here) from bare walls whatever
-  the local cell size. It should be two local cells.
+Ahmed body at 25 degrees refined from `tests/output/ahmed25-run`: 674k
+cells, 68.8 degrees, the lower wake in hexes down to about 25 mm from the
+floor (`tests/output/dev_ahmed_rf2/rear.png`). Left: 3 failed face
+pyramids, small polyhedra wrapped round convex hex edges at the bottom of
+the core (the staircase case the sectors are for). The open cells this
+first gave were a dual bug, fixed on master too.

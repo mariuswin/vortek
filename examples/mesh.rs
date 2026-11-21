@@ -254,9 +254,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut class = classify::flood_fill(&tree, &Orthotree::build(&tree), &cut, material_point, &must_be_solid)?;
     // The core keeps the layer stack plus a cell away from walls with
     // layers, one cell from walls without, and one cell from the layer top.
-    classify::carve_gap_multi(
+    // From walls without layers, a cell's distance is counted in its own
+    // size: where the cells there are finer than elsewhere on those walls
+    // (near the layered walls, or refined from a solution), so is the band.
+    classify::carve_gap_local(
         &tree,
-        &[(&layered_bvh, sizing.keep_out), (&bare_bvh, sizing.bare_clearance), (&top_bvh, sizing.top_clearance)],
+        &[
+            (&layered_bvh, sizing.keep_out, 0.0),
+            (&bare_bvh, sizing.bare_clearance, settings.advanced.peel_layers as f64),
+            (&top_bvh, sizing.top_clearance, 0.0),
+        ],
         &mut class,
     );
     classify::coarsen_solid(&mut tree, &mut class, sizing.balance);
