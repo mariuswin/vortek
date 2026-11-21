@@ -217,13 +217,28 @@ pub fn carve_gap(tree: &Octree, bvh: &TriangleBvh, class: &mut [CellClass], keep
 /// (peel only): at convex corners the stretched layer top reaches further
 /// out than the stack height, and the core must clear it too.
 pub fn carve_gap_multi(tree: &Octree, surfaces: &[(&TriangleBvh, f64)], class: &mut [CellClass]) -> usize {
+    let with_cells: Vec<(&TriangleBvh, f64, f64)> = surfaces.iter().map(|&(b, d)| (b, d, 0.0)).collect();
+    carve_gap_local(tree, &with_cells, class)
+}
+
+/// `carve_gap_multi` where a surface's distance can be counted in cells:
+/// `(surface, d, k)` carves within `min(d, k * cell size)` of it (within
+/// `d` if `k` is 0). For walls without layers, whose neighbouring cells
+/// may be finer than the size the distance was set for.
+pub fn carve_gap_local(tree: &Octree, surfaces: &[(&TriangleBvh, f64, f64)], class: &mut [CellClass]) -> usize {
     let mut n = 0;
     for (i, c) in tree.cells().iter().enumerate() {
         if class[i] != CellClass::Core {
             continue;
         }
         let bb = tree.cell_bbox(c);
-        if surfaces.iter().any(|(bvh, d)| box_closer_than(bvh, &bb, *d)) {
+        // In cells, of the coarsest neighbour: a fine cell beside a
+        // carved coarse one would otherwise stick out into the gap, with
+        // gap on two sides (failed face pyramids on the Ahmed floor).
+        let size = || {
+            tree.cell_size(c) * if crate::orthotree::has_coarser_neighbour(tree, i) { 2.0 } else { 1.0 }
+        };
+        if surfaces.iter().any(|&(bvh, d, k)| box_closer_than(bvh, &bb, if k > 0.0 { d.min(k * size()) } else { d })) {
             class[i] = CellClass::Gap;
             n += 1;
         }

@@ -75,6 +75,29 @@ fn offset_anchor(cell: &Cell, off: [i64; 3]) -> Option<[u32; 3]> {
     Some(a)
 }
 
+/// Whether any of the 26 leaves around leaf `index` (across faces,
+/// edges and corners) is bigger than it.
+pub fn has_coarser_neighbour(tree: &Octree, index: usize) -> bool {
+    let cell = &tree.cells()[index];
+    for dx in -1i64..=1 {
+        for dy in -1i64..=1 {
+            for dz in -1i64..=1 {
+                if (dx, dy, dz) == (0, 0, 0) {
+                    continue;
+                }
+                if let Some(anchor) = offset_anchor(cell, [dx, dy, dz]) {
+                    if let Some(j) = tree.leaf_containing(anchor) {
+                        if tree.cells()[j].level() < cell.level() {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Neighbour of leaf `index` across face `dir`.
 ///
 /// Look at the same-size region across the face. Whatever leaf contains its

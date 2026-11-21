@@ -91,3 +91,21 @@ volume term in the quality pass, are the two ideas not tried yet.
   panicking; the gap should never close in the first place.
 - **The face-tet check** (`-allGeometry`): a few hundred faces per case,
   mostly polyhedra wrapped round convex hex edges after pinch merges.
+
+## Branch `refine-bare-walls` (work in progress)
+
+Refinement from a solution reaching walls without layers: the field is
+built before the wall is remeshed, samples next to bare walls count
+(except the cells touching them, whose gradient is the wall's own shear),
+and the remesher takes the field's samples as size sources
+(`RemeshSettings::size_sources`). The core is carved back from bare walls
+by two local cells (of the coarsest neighbour), not a fixed two bare
+cells (`classify::carve_gap_local`); that alone also helps the default
+Ahmed mesh (71.0 to 69.7 degrees, the five reference cases unchanged).
+
+Ahmed body at 25 degrees refined from `tests/output/ahmed25-run`: 674k
+cells, 68.8 degrees, the lower wake in hexes down to about 25 mm from the
+floor (`tests/output/dev_ahmed_rf2/rear.png`). Left: 3 failed face
+pyramids, small polyhedra wrapped round convex hex edges at the bottom of
+the core (the staircase case the sectors are for). The open cells this
+first gave were a dual bug, fixed on master too.

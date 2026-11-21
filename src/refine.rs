@@ -92,6 +92,8 @@ pub struct SizeField {
     root_size: f64,
     /// Per level: smallest target among the samples in each cell.
     levels: Vec<HashMap<[u32; 3], f64>>,
+    /// The samples to be refined and their target sizes.
+    pub sources: Vec<([f64; 3], f64)>,
     pub report: RefineReport,
 }
 
@@ -175,6 +177,7 @@ impl SizeField {
         let eps = hi;
         let mut report = RefineReport { samples: n, eps, cells_before: n, cells_estimate: count(eps), refined_samples: 0 };
         let mut levels: Vec<HashMap<[u32; 3], f64>> = vec![HashMap::default(); max_level as usize + 1];
+        let mut sources = Vec::new();
         for i in 0..n {
             let t = target(eps, i);
             if t >= h[i] {
@@ -182,13 +185,14 @@ impl SizeField {
             }
             report.refined_samples += 1;
             let p = [c[3 * i], c[3 * i + 1], c[3 * i + 2]];
+            sources.push((p, t));
             for (l, map) in levels.iter_mut().enumerate() {
                 let Some(key) = key_at(origin, root_size, l as u32, p) else { break };
                 let e = map.entry(key).or_insert(f64::INFINITY);
                 *e = e.min(t);
             }
         }
-        Ok(SizeField { origin, root_size, levels, report })
+        Ok(SizeField { origin, root_size, levels, sources, report })
     }
 
     /// Smallest target among the samples inside the octree cell at `level`
