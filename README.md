@@ -173,6 +173,19 @@ along the plane, and the plane's mesh moves aside to make room for them.
 
 <!-- screenshot: the wing root on the symmetry plane, layers sliding along it -->
 
+Other options, all optional:
+
+| option | what it does |
+|---|---|
+| `--layers a,b` | prism layers only on these parts (default: all) |
+| `--bare-coarsening n` | walls without layers `n` octree levels coarser |
+| `--domain f` | external flow: the domain cube `f` times the body (default 4) |
+| `--layer-offset face\|node\|smooth` | how the layer columns are sized at bends (default `smooth`, see DESIGN.md) |
+| `--noisy-surface` | for scanned or iso-surface STLs full of slivers |
+| `--tilt x`, `--gap-tilt x` | tilt of hex faces at level steps and towards the polyhedra |
+| `--refine-from run`, `--yplus-from run --yplus y` | refine or size layers from a first solution (below) |
+| `--out name` | output folder name under `tests/output/` |
+
 To see just what the remesher does with a surface:
 
 ```
