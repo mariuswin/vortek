@@ -254,6 +254,19 @@ fn data_lines(text: &str) -> impl Iterator<Item = Vec<f64>> + '_ {
 }
 
 /// Run TetGen in `workdir` on `boundary`.
+/// Is TetGen there? Checked before the work starts, so that a missing
+/// TetGen does not show up only after the slow steps.
+pub fn check_tetgen() -> Result<(), String> {
+    let exe = std::env::var("TETGEN").unwrap_or_else(|_| "tetgen".into());
+    match std::process::Command::new(&exe).arg("-h").output() {
+        Ok(_) => Ok(()),
+        Err(e) => Err(format!(
+            "cannot run TetGen ({exe}: {e}). Install it (Debian and Ubuntu: apt install tetgen; or build it from \
+             https://wias-berlin.de/software/tetgen/) or set TETGEN to its path."
+        )),
+    }
+}
+
 pub fn run_tetgen(boundary: &GapBoundary, workdir: &Path, quality: f64) -> Result<TetFill, FillError> {
     std::fs::create_dir_all(workdir)?;
     let poly = workdir.join("gap.poly");

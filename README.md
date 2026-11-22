@@ -50,7 +50,20 @@ You need:
   distributions package it as `tetgen`.
 - optionally OpenFOAM (for `checkMesh`) and ParaView to look at the result.
 
-Build and run the tests:
+Install the `hexcoremesher` command:
+
+```
+cargo install --path .
+hexcoremesher path/to/body.stl
+```
+
+That writes the OpenFOAM case to `./body/mesh/` (`-o DIR` puts it
+elsewhere); `hexcoremesher --help` lists the options. The tutorial below
+works in a checkout of the repository instead, with
+`cargo run --release --example mesh`: the same program, which also knows
+the reference geometries by name and writes to `tests/output/`.
+
+Run the tests:
 
 ```
 cargo test --release
@@ -321,7 +334,8 @@ On the sphere at Re = 100 (see `validation/sphere-re100`):
 | `src/foam.rs` | OpenFOAM writer |
 | `src/debug.rs` | PNG cuts and renders, VTK output |
 | `src/bvh.rs`, `src/geom.rs`, `src/inside.rs` | geometry helpers |
-| `examples/` | `mesh` (the whole pipeline), `remesh_surface`, and the tunnel builders `wing_in_box`, `ahmed_in_box`, `drivaer_in_box` |
+| `src/bin/hexcoremesher.rs` | the command-line program: the whole pipeline |
+| `examples/` | `mesh` (the same program, writing to `tests/output/`), `remesh_surface`, `stress`, and the tunnel builders `wing_in_box`, `ahmed_in_box`, `drivaer_in_box` |
 | `validation/` | OpenFOAM cases with reference data |
 | `tools/snapshot.py` | ParaView screenshots of a mesh, from the command line |
 | `tools/stress.sh`, `examples/stress.rs` | stress test: awkward generated shapes, meshed and checked in bulk |
