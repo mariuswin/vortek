@@ -7,10 +7,15 @@ OpenFOAM `polyMesh` and is meant to pass `checkMesh` without complaints.
 
 <!-- screenshot: a cut through the finished sphere mesh, layers + polyhedra + hexes -->
 
-It is young. It meshes closed surfaces in external flow, end to end, in
-well under half a minute for the reference geometries. A lot is still
-missing (see [Limitations](#limitations)), but what is there is tested and
-measured.
+**Status: beta.** It meshes closed surfaces, flow outside or inside them,
+end to end: under a minute for the reference geometries, about ten
+minutes for a million cells. All reference cases and the Ahmed body pass
+`checkMesh`; on a set of deliberately awkward generated shapes about two
+thirds do (see [Stress test](#stress-test)). Known weak spots: surfaces
+full of slivers (scans, iso-surfaces), thin parts meeting a wall at a
+sharp concave corner, and very large inputs (millions of triangles). More
+under [Limitations](#limitations). Please try it on your geometry and
+[report](CONTRIBUTING.md) what breaks.
 
 ## What it does
 
@@ -312,7 +317,13 @@ On the sphere at Re = 100 (see `validation/sphere-re100`):
 - The gap is filled by TetGen, called as an external program. TetGen is
   AGPL licensed, so it is never linked into this crate; replacing it with
   our own tet mesher is planned.
-- Layers get thinner where they do not fit, but never fewer.
+- Layers get thinner where they do not fit, but never fewer, and they
+  cannot stop part-way along a wall: where they cannot be made valid at
+  all (sharp concave junctions on uneven surfaces), the mesher fails.
+- Large inputs are slow: the surface remesher takes over an hour on 11
+  million triangles. Reduce the STL first.
+- Surfaces full of slivers (scans, iso-surfaces) remesh with dense
+  patches and folds; `--noisy-surface` helps, but not always.
 - The domain is a cube around the body. The quality pass runs on all
   cores (`HCM_THREADS` limits it), everything else on one.
 
