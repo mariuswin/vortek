@@ -45,6 +45,12 @@ pub struct RemeshSettings {
     /// slant edge of the Ahmed body bends by 25 degrees, and a rounded
     /// one changes the flow completely.
     pub feature_angle_deg: f64,
+    /// The input is full of slivers (scanned, or an iso-surface): their
+    /// normals are noise. Then slivers get no say in the shape checks, and
+    /// the curvature comes from area-weighted, smoothed normals, ignoring
+    /// edges far below the target. Off by default: on clean CAD input it
+    /// changes the result a little, not always for the better.
+    pub noisy_input: bool,
     /// Smallest edge length in tight bends, as a fraction of the target.
     /// Default 1/8; 1 gives a uniform mesh.
     pub min_size_ratio: f64,
@@ -71,6 +77,7 @@ impl RemeshSettings {
             target,
             iterations: 10,
             feature_angle_deg: 20.0,
+            noisy_input: false,
             min_size_ratio: 0.125,
             part_target: Vec::new(),
             fine_near: 0.0,
@@ -200,12 +207,136 @@ fn merge_coincident(s: &TriSurface, parts: &[u32], tol: f64) -> (TriSurface, Vec
     (TriSurface { points, tris }, tparts, merged)
 }
 
+/// Runs of feature edges shorter than this many target lengths, with weak
+/// ends (sharp turns or loose ends), are noise: the zigzag of a jagged
+/// crease, or sharp edges between slivers.
+const JAGGED_RUN: f64 = 3.0;
+
+/// Drop the zigzag of jagged creases from the features.
+///
+/// The features split into runs at every vertex where they branch, end, or
+/// turn by more than the feature angle. A crease from CAD gives long runs
+/// between real corners; a crease that zigzags (an iso-surface, a scan, a
+/// coarse export) gives short runs that turn sharply at both ends, and
+/// slivers give isolated sharp edges with two loose ends. Those are
+/// dropped: the remesher would have to keep every turn as a fixed
+/// corner and could not clean up between them (folds, angles of zero).
+/// The surface there is remeshed as smooth, which rounds the crease by
+/// about a target length. Open edges and part borders always stay. Repeats
+/// until nothing changes, as dropping a run can join two others. Returns
+/// how many edges were dropped.
+fn drop_jagged_features(
+    pos: &[[f64; 3]],
+    feat: &mut HashSet<(u32, u32)>,
+    protected: &HashSet<(u32, u32)>,
+    target: &[f64],
+    feature_angle: f64,
+) -> usize {
+    let mut dropped = 0;
+    for _ in 0..5 {
+        let mut nb: HashMap<u32, Vec<u32>> = HashMap::default();
+        for &(a, b) in feat.iter() {
+            nb.entry(a).or_default().push(b);
+            nb.entry(b).or_default().push(a);
+        }
+        // Where a run ends, and whether that end is a sharp turn (the
+        // only kind of end a zigzag has).
+        let kink = |v: u32| -> bool {
+            let n = &nb[&v];
+            if n.len() != 2 {
+                return false;
+            }
+            let d0 = normalize(sub(pos[n[0] as usize], pos[v as usize]));
+            let d1 = normalize(sub(pos[v as usize], pos[n[1] as usize]));
+            matches!((d0, d1), (Some(d0), Some(d1)) if dot(d0, d1) < feature_angle.cos())
+        };
+        let is_end = |v: u32| nb[&v].len() != 2 || kink(v);
+        if std::env::var("HCM_FEAT").is_ok() {
+            let mut deg: std::collections::BTreeMap<usize, usize> = Default::default();
+            let mut kinks = 0;
+            for (&v, n) in &nb {
+                *deg.entry(n.len()).or_insert(0) += 1;
+                kinks += kink(v) as usize;
+            }
+            let mean_len: f64 = feat.iter().map(|&(a, b)| norm(sub(pos[a as usize], pos[b as usize]))).sum::<f64>() / feat.len().max(1) as f64;
+            let t = target.iter().copied().fold(f64::INFINITY, f64::min);
+            eprintln!("FEAT edges {} mean length {:.2} targets, vertex degrees {deg:?}, kinks {kinks}, protected {}", feat.len(), mean_len / t, feat.iter().filter(|e| protected.contains(e)).count());
+        }
+        let mut seen: HashSet<(u32, u32)> = HashSet::default();
+        let mut drop: Vec<(u32, u32)> = Vec::new();
+        let starts: Vec<u32> = {
+            let mut v: Vec<u32> = nb.keys().copied().filter(|&v| is_end(v)).collect();
+            v.sort_unstable();
+            v
+        };
+        for s in starts {
+            for &first in &nb[&s] {
+                if seen.contains(&ek(s, first)) {
+                    continue;
+                }
+                let (mut prev, mut cur) = (s, first);
+                let mut run = vec![ek(s, first)];
+                let mut length = norm(sub(pos[s as usize], pos[first as usize]));
+                while !is_end(cur) {
+                    let next = *nb[&cur].iter().find(|&&x| x != prev).unwrap();
+                    run.push(ek(cur, next));
+                    length += norm(sub(pos[cur as usize], pos[next as usize]));
+                    prev = cur;
+                    cur = next;
+                    if cur == s {
+                        break;
+                    }
+                }
+                for &e in &run {
+                    seen.insert(e);
+                }
+                let size = target[s as usize].min(target[cur as usize]);
+                // Noise: a short run that turns sharply at both ends (a
+                // zigzag), or one or two edges with a loose end (a sharp
+                // edge between slivers, whose normals mean nothing). A
+                // longer run with loose ends is a real edge that fades out
+                // (the ONERA wing's root near the leading edge); junctions
+                // are real corners.
+                let weak = |v: u32| kink(v) || nb[&v].len() == 1;
+                let loose = nb[&s].len() == 1 || nb[&cur].len() == 1;
+                let noise = weak(s) && weak(cur) && (if loose { run.len() <= 2 } else { true });
+                if noise && cur != s && length < JAGGED_RUN * size && !run.iter().any(|e| protected.contains(e)) {
+                    drop.extend(run);
+                }
+            }
+        }
+        if drop.is_empty() {
+            break;
+        }
+        for e in drop {
+            if feat.remove(&e) {
+                dropped += 1;
+                if std::env::var("HCM_FEAT").is_ok() {
+                    eprintln!("FEAT dropped {:?} - {:?}", pos[e.0 as usize], pos[e.1 as usize]);
+                }
+            }
+        }
+    }
+    dropped
+}
+
 fn ek(a: u32, b: u32) -> (u32, u32) {
     if a < b {
         (a, b)
     } else {
         (b, a)
     }
+}
+
+/// Height below this fraction of the longest edge: a sliver, whose normal
+/// means nothing.
+const SLIVER: f64 = 0.01;
+
+fn is_sliver(p: &[[f64; 3]], t: [u32; 3]) -> bool {
+    let area2 = norm(tri_normal(p, t));
+    let longest = (0..3).map(|k| norm(sub(p[t[k] as usize], p[t[(k + 1) % 3] as usize]))).fold(0.0, f64::max);
+    // height = area2 / longest
+    area2 < SLIVER * longest * longest
 }
 
 fn tri_normal(p: &[[f64; 3]], t: [u32; 3]) -> [f64; 3] {
@@ -312,6 +443,9 @@ struct Work {
     fine_target: f64,
     fine_near: f64,
     sources: SizeSources,
+    /// The input is full of slivers (an iso-surface, a scan): their
+    /// normals are noise, so they get no say in the shape checks.
+    noisy: bool,
 }
 
 /// Size sources on a uniform grid of cells as large as the farthest any
@@ -384,6 +518,10 @@ pub struct RemeshStats {
     pub caps_removed: usize,
     /// Points of the result merged with another at the same place.
     pub points_merged: usize,
+    /// Input feature edges dropped as the zigzag of a jagged crease.
+    pub jagged_dropped: usize,
+    /// The input was full of slivers and got the noise-robust treatment.
+    pub noisy_input: bool,
     /// What the orientation fix on the input did.
     pub orient: crate::heal::OrientStats,
 }
@@ -481,7 +619,21 @@ pub fn remesh_parts(input: &TriSurface, parts: &[u32], settings: &RemeshSettings
             *x = l;
         }
     }
-    let vsize = curvature_sizes(&welded, &adj, &feat, &vtarget, settings.min_size_ratio * l);
+    let mut protected: HashSet<(u32, u32)> = HashSet::default();
+    for (&(a, b), e) in &adj.edges {
+        if e.n != 2 || welded_parts[e.t[0] as usize] != welded_parts[e.t[1] as usize] {
+            protected.insert((a, b));
+        }
+    }
+    let jagged = drop_jagged_features(&welded.points, &mut feat, &protected, &vtarget, settings.feature_angle_deg.to_radians());
+    // Noisy input (`RemeshSettings::noisy_input`) gets the noise-robust
+    // treatment; clean input is remeshed as before (those rules changed
+    // clean CAD walls a little, and not always for the better). The share
+    // of slivers does not tell the two apart: long thin triangles on flat
+    // faces are harmless (the Ahmed body's input has 11%, a blob from
+    // marching tetrahedra 0.6%).
+    let noisy = settings.noisy_input;
+    let vsize = curvature_sizes(&welded, &adj, &feat, &vtarget, settings.min_size_ratio * l, noisy);
 
     let mut w = Work {
         pos: welded.points.clone(),
@@ -498,6 +650,7 @@ pub fn remesh_parts(input: &TriSurface, parts: &[u32], settings: &RemeshSettings
         fine_near: settings.fine_near,
         sources: SizeSources::new(&settings.size_sources, settings.part_target.iter().copied().fold(l, f64::max)),
         in_tri_target: (0..welded.tris.len()).map(|t| settings.part_target.get(welded_parts[t] as usize).copied().unwrap_or(l)).collect(),
+        noisy,
     };
     if w.graded && settings.fine_near > 0.0 {
         let finest = settings.part_target.iter().copied().fold(f64::INFINITY, f64::min);
@@ -512,6 +665,24 @@ pub fn remesh_parts(input: &TriSurface, parts: &[u32], settings: &RemeshSettings
     }
     w.classify_vertices();
     w.mark_extra_corners(&adj, settings.feature_angle_deg.to_radians());
+    if std::env::var("HCM_FEAT").is_ok() {
+        let corners = w.kind.iter().filter(|k| matches!(k, Kind::Corner)).count();
+        let feats = w.kind.iter().filter(|k| matches!(k, Kind::Feature)).count();
+        let mut short = 0;
+        let mut min_angle = 180.0f64;
+        for t in &w.tris {
+            for k in 0..3 {
+                let p = w.pos[t[k] as usize];
+                let a = sub(w.pos[t[(k + 1) % 3] as usize], p);
+                let b = sub(w.pos[t[(k + 2) % 3] as usize], p);
+                min_angle = min_angle.min((dot(a, b) / (norm(a) * norm(b))).clamp(-1.0, 1.0).acos().to_degrees());
+                if norm(a) < 0.05 * l {
+                    short += 1;
+                }
+            }
+        }
+        eprintln!("FEAT input: {} points, {} triangles, {corners} corners, {feats} on features, {short} half-edges below 0.05 target, smallest angle {min_angle:.2} deg", w.pos.len(), w.tris.len());
+    }
 
     let check = std::env::var_os("HCM_RCHK").is_some();
     let defects = |w: &Work| {
@@ -529,7 +700,13 @@ pub fn remesh_parts(input: &TriSurface, parts: &[u32], settings: &RemeshSettings
     };
     for it in 0..settings.iterations {
         let mut last = if check { defects(&w) } else { (0, 0) };
+        let timing = std::env::var_os("HCM_RTIME").is_some();
+        let t_op = std::cell::Cell::new(std::time::Instant::now());
         let mut report = |w: &Work, op: &str| {
+            if timing {
+                eprintln!("HCM_RTIME iteration {it} {op}: {:.2?}, {} triangles", t_op.get().elapsed(), w.tris.len());
+                t_op.set(std::time::Instant::now());
+            }
             if check {
                 let d = defects(w);
                 if d != last {
@@ -618,6 +795,8 @@ pub fn remesh_parts(input: &TriSurface, parts: &[u32], settings: &RemeshSettings
         stats.caps_removed += crate::heal::remove_caps(&mut out, &mut out_parts);
     }
     stats.points_merged = merged;
+    stats.jagged_dropped = jagged;
+    stats.noisy_input = w.noisy;
     (out, out_parts, stats)
 }
 
@@ -887,8 +1066,12 @@ impl Work {
             let old = tri_normal(&self.pos, tri);
             let p = |k: u32| if k == u || k == v { target } else { self.pos[k as usize] };
             let new = cross(sub(p(tri[1]), p(tri[0])), sub(p(tri[2]), p(tri[0])));
-            // A triangle that is flat already has no say: refusing on its
-            // account would keep every defect next to it for good.
+            // A triangle that is flat already (or a sliver, whose normal is
+            // noise) has no say: refusing on its account would keep every
+            // defect next to it for good.
+            if self.noisy && is_sliver(&self.pos, tri) {
+                continue;
+            }
             let Some(o) = normalize(old) else { continue };
             let Some(n) = normalize(new) else { return None };
             if dot(o, n) < 0.5 {
@@ -1071,8 +1254,12 @@ impl Work {
                     }
                 }
             };
-            let before: Vec<Option<[f64; 3]>> =
-                adj.tris_of(v).iter().map(|&t| normalize(tri_normal(&self.pos, self.tris[t as usize]))).collect();
+            // Slivers count as flat: their normal is noise.
+            let before: Vec<Option<[f64; 3]>> = adj
+                .tris_of(v)
+                .iter()
+                .map(|&t| if self.noisy && is_sliver(&self.pos, self.tris[t as usize]) { None } else { normalize(tri_normal(&self.pos, self.tris[t as usize])) })
+                .collect();
             self.pos[v as usize] = target;
             let ok = adj.tris_of(v).iter().zip(&before).all(|(&t, b)| {
                 match (normalize(tri_normal(&self.pos, self.tris[t as usize])), b) {
@@ -1167,6 +1354,8 @@ impl Work {
         RemeshStats {
             caps_removed: 0,
             points_merged: 0,
+            jagged_dropped: 0,
+            noisy_input: false,
             n_verts: self.pos.len(),
             n_tris: self.tris.len(),
             n_feature_edges: self.feat.len(),
@@ -1193,12 +1382,20 @@ impl Work {
 /// files), clamped to `[min_ratio, 1] * target`
 /// and graded by `SIZE_GRADING`. Sharp edges are features and say nothing
 /// about curvature.
-fn curvature_sizes(s: &TriSurface, adj: &Adj, feat: &HashSet<(u32, u32)>, target: &[f64], floor: f64) -> Vec<f64> {
+/// Edges shorter than this fraction of the target do not count for the
+/// curvature (`curvature_sizes`).
+const MIN_CURVATURE_EDGE: f64 = 0.05;
+
+fn curvature_sizes(s: &TriSurface, adj: &Adj, feat: &HashSet<(u32, u32)>, target: &[f64], floor: f64, noisy: bool) -> Vec<f64> {
     let mut size = target.to_vec();
     let curvature = target.iter().any(|&t| floor < t);
     let p = |v: u32| s.points[v as usize];
-    // Angle-weighted vertex normals; vertices on sharp edges have none
-    // that means anything.
+    // Vertex normals, weighted by angle; vertices on sharp edges have none
+    // that means anything. On noisy input weighted by area instead and
+    // averaged over the one-ring: by angle, a sliver, with an angle of
+    // nearly 180 degrees at one corner, gave that vertex its own random
+    // normal, and the surface looked tightly bent at every sliver (dense
+    // patches of tiny triangles all over a smooth iso-surface).
     let mut on_feat = vec![false; s.points.len()];
     for &(a, b) in feat {
         on_feat[a as usize] = true;
@@ -1206,6 +1403,13 @@ fn curvature_sizes(s: &TriSurface, adj: &Adj, feat: &HashSet<(u32, u32)>, target
     }
     let mut vn = vec![[0.0; 3]; s.points.len()];
     for t in &s.tris {
+        if noisy {
+            let n = tri_normal(&s.points, *t);
+            for k in 0..3 {
+                vn[t[k] as usize] = add(vn[t[k] as usize], n);
+            }
+            continue;
+        }
         let Some(n) = normalize(tri_normal(&s.points, *t)) else { continue };
         for k in 0..3 {
             let o = p(t[k]);
@@ -1216,6 +1420,20 @@ fn curvature_sizes(s: &TriSurface, adj: &Adj, feat: &HashSet<(u32, u32)>, target
             vn[t[k] as usize] = add(vn[t[k] as usize], scale(n, ang));
         }
     }
+    if noisy {
+        let mut sum = vn.clone();
+        for (&(a, b), e) in &adj.edges {
+            // Not from points on sharp edges: their normal mixes both
+            // sides, and spread to the neighbours it made them look tightly
+            // bent (2.5 million triangles on the ONERA wing instead of
+            // 110,000).
+            if e.n == 2 && !on_feat[a as usize] && !on_feat[b as usize] {
+                sum[a as usize] = add(sum[a as usize], vn[b as usize]);
+                sum[b as usize] = add(sum[b as usize], vn[a as usize]);
+            }
+        }
+        vn = sum;
+    }
     for (&(a, b), e) in &adj.edges {
         if e.n != 2 || on_feat[a as usize] || on_feat[b as usize] {
             continue;
@@ -1225,6 +1443,12 @@ fn curvature_sizes(s: &TriSurface, adj: &Adj, feat: &HashSet<(u32, u32)>, target
         };
         let turn = dot(na, nb).clamp(-1.0, 1.0).acos();
         if turn < 1e-6 {
+            continue;
+        }
+        // An edge far below the target length says nothing about the bend
+        // at that scale: the curvature, turn over length, is the ratio of
+        // two noisy small numbers (slivers of an iso-surface).
+        if noisy && norm(sub(p(b), p(a))) < MIN_CURVATURE_EDGE * target[a as usize].min(target[b as usize]) {
             continue;
         }
         if !curvature {

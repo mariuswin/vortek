@@ -45,8 +45,8 @@ volume term in the quality pass, are the two ideas not tried yet.
 ## Open, roughly by payoff
 
 - **The stress test** (`examples/stress.rs`, `tools/stress.sh`, README
-  "Stress test"). Seed 1, 36 cases, smooth layers: 22 pass, 7 fail
-  `checkMesh`, 7 stop with an error. (First 18 before the layer-top
+  "Stress test"). Seed 1, 36 cases: 23 pass, 8 fail `checkMesh`, 5 stop
+  with an error (`--noisy-surface`: 22, 6, 8). (First 18 before the layer-top
   crossing test: 6 pass, 10 errors.) Fixed since: cells that did not
   close (the dual wound faces round tet edges by their own normal), and
   the concave-edge pyramids of L/T/star prisms (smooth layers). What is

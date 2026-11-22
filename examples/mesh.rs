@@ -1,6 +1,6 @@
 //! Mesh one closed surface, start to finish.
 //!
-//!     cargo run --release --example mesh -- <geometry> [first_layer_height] [--inside x,y,z] [--layers part,part] [--peel n] [--domain n] [--bare-coarsening n] [--tilt x] [--gap-tilt x] [--layer-offset face|node|smooth|auto] [--refine-from run [--refine-factor f]] [--yplus-from run --yplus y] [--out name] [--no-optimise]
+//!     cargo run --release --example mesh -- <geometry> [first_layer_height] [--inside x,y,z] [--layers part,part] [--peel n] [--domain n] [--bare-coarsening n] [--tilt x] [--gap-tilt x] [--layer-offset face|node|smooth|auto] [--noisy-surface] [--refine-from run [--refine-factor f]] [--yplus-from run --yplus y] [--out name] [--no-optimise]
 //!
 //! `<geometry>` is either a path to an STL file (ascii or binary, plain or
 //! gzipped) or the name of one of the reference geometries in
@@ -46,6 +46,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut tilt: Option<f64> = None;
     let mut gap_tilt: Option<f64> = None;
     let mut layer_offset: Option<layers::LayerOffset> = None;
+    let mut noisy_surface = false;
     let mut refine_from: Option<std::path::PathBuf> = None;
     let mut refine_factor = 2.0;
     let mut yplus_from: Option<std::path::PathBuf> = None;
@@ -66,6 +67,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             refine_factor = it.next().unwrap_or_default().parse()?;
         } else if a == "--tilt" {
             tilt = Some(it.next().unwrap_or_default().parse()?);
+        } else if a == "--noisy-surface" {
+            noisy_surface = true;
         } else if a == "--layer-offset" {
             layer_offset = Some(it.next().unwrap_or_default().parse::<layers::LayerOffset>()?);
         } else if a == "--gap-tilt" {
@@ -87,7 +90,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let Some(geometry) = args.first() else {
-        eprintln!("usage: mesh <stl file or reference name> [first_layer_height] [--inside x,y,z] [--layers part,part] [--peel n] [--domain n] [--bare-coarsening n] [--tilt x] [--gap-tilt x] [--layer-offset face|node|smooth|auto] [--refine-from run [--refine-factor f]] [--yplus-from run --yplus y] [--out name] [--no-optimise]");
+        eprintln!("usage: mesh <stl file or reference name> [first_layer_height] [--inside x,y,z] [--layers part,part] [--peel n] [--domain n] [--bare-coarsening n] [--tilt x] [--gap-tilt x] [--layer-offset face|node|smooth|auto] [--noisy-surface] [--refine-from run [--refine-factor f]] [--yplus-from run --yplus y] [--out name] [--no-optimise]");
         std::process::exit(2);
     };
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -183,6 +186,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Columns sliding along an unlayered part push it back: keep it fine
     // for a keep-out distance before it coarsens.
     remesh_settings.fine_near = sizing.keep_out;
+    remesh_settings.noisy_input = noisy_surface;
     if let Some(f) = &field {
         // Triangles as much smaller than the cells as elsewhere.
         let ratio = sizing.bare_surface_size / sizing.bare_cell;
@@ -200,13 +204,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "wall",
         t,
         format!(
-            "{} triangles, {:.0}% of edges within 20% of target, smallest angle {:.1} deg, {} folds, {} flat triangles and {} doubled points removed",
+            "{} triangles, {:.0}% of edges within 20% of target, smallest angle {:.1} deg, {} folds, {} flat triangles and {} doubled points removed, {} jagged feature edges dropped{}",
             rs.n_tris,
             100.0 * rs.frac_in_band,
             rs.min_angle_deg,
             rs.folds,
             rs.caps_removed,
-            rs.points_merged
+            rs.points_merged,
+            rs.jagged_dropped,
+            if rs.noisy_input { ", noisy input (full of slivers)" } else { "" }
         ),
     );
 

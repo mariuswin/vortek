@@ -210,8 +210,8 @@ rotated cubes, sharp wedges, L, T and star prisms, two bodies a small gap
 apart, a big sphere with a small one, thin slots, posts on plates, and
 melted blobs. `tools/stress.sh 6` meshes them six at a time with default
 settings, runs `checkMesh` on each, and writes a table to
-`tests/output/stress/summary.tsv`. Of 36 (seed 1), 22 pass, 7 are meshed
-but fail `checkMesh`, and 7 stop with an error; see `docs/HANDOFF.md` for
+`tests/output/stress/summary.tsv`. Of 36 (seed 1), 23 pass, 8 are meshed
+but fail `checkMesh`, and 5 stop with an error; see `docs/HANDOFF.md` for
 what fails and why. `STRESS_ARGS` passes options to every case and
 `STRESS_TAG` keeps such a run apart, to compare settings.
 

@@ -73,6 +73,25 @@ by single triangles in a zig-zag, and the layers grown from it fold. It
 only ever refines; coarsening flat regions below the wall cell size is a
 separate item.
 
+Noise in the input. Feature edges come in runs, split where they branch,
+end or turn sharply. Short runs that turn sharply at both ends (the zigzag
+of a jagged crease) or one or two edges with a loose end (a "sharp" edge
+between two slivers, whose normals are noise) are dropped before
+remeshing; real creases end at junctions or run long, and on all
+reference geometries nothing is dropped. Edges of zero length left at
+the end are merged, flat triangles swapped away. For surfaces full of
+slivers (scans, iso-surfaces) `--noisy-surface` goes further: slivers get
+no say in the shape checks of collapses and smoothing (their random
+normal vetoed every move near them, leaving dense folded patches), and
+the curvature comes from area-weighted, smoothed vertex normals, ignoring
+edges far below the target (weighted by angle, a sliver's corner of
+nearly 180 degrees gave its vertex a random normal). On a blob from
+marching tetrahedra the folds went from 364 to 3. It is not the default:
+on clean input it changes the remesh a little, sometimes for the worse
+(two slots, a star prism and the ONERA wing), and the share of slivers
+does not tell the inputs apart (11% on the clean Ahmed body, 0.6% on the
+blob).
+
 **3. Grow prism layers** (`layers`). Each wall vertex gets a direction to
 grow in. A plain average of the face normals goes wrong at corners, so we
 use the *most normal* direction (Aubry & Löhner): the one that the worst
