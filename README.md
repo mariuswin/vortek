@@ -317,12 +317,23 @@ On the sphere at Re = 100 (see `validation/sphere-re100`):
 
 ## Licence
 
-Dual licensed under either of
+Copyright (C) 2026 Marius Winkler.
 
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
-- MIT license ([LICENSE-MIT](LICENSE-MIT))
+This program is free software: you can redistribute it and/or modify it
+under the terms of the GNU General Public License as published by the Free
+Software Foundation, either version 3 of the License, or (at your option)
+any later version ([LICENSE](LICENSE)). It is distributed in the hope that
+it will be useful, but without any warranty; see the licence for details.
 
-at your option.
+The mesher stays under the GPL. A commercial edition is planned, with a
+tet mesher of its own in place of TetGen (so without its AGPL licence) and
+further features; it will be offered alongside, not instead. Commercial
+licences of this code, for uses the GPL does not allow, are available on
+request.
+
+Contributions are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md). They
+need a contributor licence agreement, so that the code can stay under one
+owner and be offered under both licences.
 
 The reference geometries mostly come from the OpenFOAM tutorials; see
 [tests/reference/geometries/README.md](tests/reference/geometries/README.md).
