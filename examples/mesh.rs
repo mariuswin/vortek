@@ -196,7 +196,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             t.swap(1, 2);
         }
     }
-    step("wall", t, format!("{} triangles, {:.0}% of edges within 20% of target", rs.n_tris, 100.0 * rs.frac_in_band));
+    step(
+        "wall",
+        t,
+        format!(
+            "{} triangles, {:.0}% of edges within 20% of target, smallest angle {:.1} deg, {} folds, {} flat triangles and {} doubled points removed",
+            rs.n_tris,
+            100.0 * rs.frac_in_band,
+            rs.min_angle_deg,
+            rs.folds,
+            rs.caps_removed,
+            rs.points_merged
+        ),
+    );
 
     // 2. Prism layers, on the chosen parts.
     let t = Instant::now();

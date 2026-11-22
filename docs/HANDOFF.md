@@ -59,9 +59,12 @@ volume term in the quality pass, are the two ideas not tried yet.
     border to a part without layers).
     All the errors left are of this kind: the posts on plates without a
     fillet, and the blobs. `HCM_LAYERBAD=1` prints the first invalid
-    prisms. What they are: (a) wall triangles of zero area where two
-    remeshed points coincide (the remesher now removes flat triangles from
-    its result, but not these), and (b) fan prisms on jagged creases: the
+    prisms. What they are: (a) wall triangles of zero area (the remesher
+    now removes flat triangles from its result and merges points that
+    coincide), (b) folded wall triangles: on the blobs the remesher leaves
+    59 to 364 folds and angles of 0 degrees (the `wall` line prints them),
+    because it keeps the zigzag of a jagged crease as feature edges and
+    cannot clean up between them, and (c) fan prisms on those creases: the
     marching-tetrahedra surfaces zigzag along a concave crease, the
     remesher keeps convex feature edges there, and fans in a concave
     corner twist. Tried and dropped: stopping the layers locally (the

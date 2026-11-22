@@ -122,6 +122,84 @@ pub fn weld_keep(surface: &TriSurface, tol: f64) -> (TriSurface, Vec<usize>) {
     (TriSurface { points, tris }, kept)
 }
 
+/// Merge the ends of edges shorter than `tol`, drop the triangles that
+/// collapse, and pairs of triangles that end up on the same three points.
+/// If that leaves an edge with more than two triangles, nothing is merged.
+/// Returns the surface, its parts, and how many points were merged away.
+fn merge_coincident(s: &TriSurface, parts: &[u32], tol: f64) -> (TriSurface, Vec<u32>, usize) {
+    let n = s.points.len();
+    let mut parent: Vec<u32> = (0..n as u32).collect();
+    fn root(p: &mut [u32], mut x: u32) -> u32 {
+        while p[x as usize] != x {
+            p[x as usize] = p[p[x as usize] as usize];
+            x = p[x as usize];
+        }
+        x
+    }
+    let mut merged = 0;
+    for t in &s.tris {
+        for k in 0..3 {
+            let (a, b) = (t[k], t[(k + 1) % 3]);
+            if norm(sub(s.points[a as usize], s.points[b as usize])) < tol {
+                let (ra, rb) = (root(&mut parent, a), root(&mut parent, b));
+                if ra != rb {
+                    parent[ra.max(rb) as usize] = ra.min(rb);
+                    merged += 1;
+                }
+            }
+        }
+    }
+    if merged == 0 {
+        return (s.clone(), parts.to_vec(), 0);
+    }
+    let mut tris = Vec::new();
+    let mut tparts = Vec::new();
+    let mut seen: HashMap<[u32; 3], usize> = HashMap::default();
+    let mut drop = Vec::new();
+    for (i, t) in s.tris.iter().enumerate() {
+        let r = t.map(|v| root(&mut parent, v));
+        if r[0] == r[1] || r[1] == r[2] || r[0] == r[2] {
+            continue;
+        }
+        let mut key = r;
+        key.sort_unstable();
+        if let Some(&j) = seen.get(&key) {
+            drop.push(j);
+            continue;
+        }
+        seen.insert(key, tris.len());
+        tris.push(r);
+        tparts.push(parts[i]);
+    }
+    drop.sort_unstable();
+    for j in drop.into_iter().rev() {
+        tris.remove(j);
+        tparts.remove(j);
+    }
+    let mut uses: HashMap<(u32, u32), u32> = HashMap::default();
+    for t in &tris {
+        for k in 0..3 {
+            *uses.entry(ek(t[k], t[(k + 1) % 3])).or_insert(0) += 1;
+        }
+    }
+    if uses.values().any(|&u| u > 2) {
+        return (s.clone(), parts.to_vec(), 0);
+    }
+    // Compact the points.
+    let mut new_id = vec![u32::MAX; n];
+    let mut points = Vec::new();
+    for t in &mut tris {
+        for v in t.iter_mut() {
+            if new_id[*v as usize] == u32::MAX {
+                new_id[*v as usize] = points.len() as u32;
+                points.push(s.points[*v as usize]);
+            }
+            *v = new_id[*v as usize];
+        }
+    }
+    (TriSurface { points, tris }, tparts, merged)
+}
+
 fn ek(a: u32, b: u32) -> (u32, u32) {
     if a < b {
         (a, b)
@@ -304,6 +382,8 @@ pub struct RemeshStats {
     pub folds: usize,
     /// Flat triangles removed from the result (`heal::remove_caps`).
     pub caps_removed: usize,
+    /// Points of the result merged with another at the same place.
+    pub points_merged: usize,
     /// What the orientation fix on the input did.
     pub orient: crate::heal::OrientStats,
 }
@@ -528,6 +608,16 @@ pub fn remesh_parts(input: &TriSurface, parts: &[u32], settings: &RemeshSettings
     // invalid at any height.
     let mut out = out;
     stats.caps_removed = crate::heal::remove_caps(&mut out, &mut out_parts);
+    // Edges of zero length can survive too (the collapse refuses edges whose
+    // triangles are already degenerate); merging their ends changes no
+    // geometry.
+    let (o2, p2, merged) = merge_coincident(&out, &out_parts, 1e-9 * bb.size());
+    if merged > 0 {
+        out = o2;
+        out_parts = p2;
+        stats.caps_removed += crate::heal::remove_caps(&mut out, &mut out_parts);
+    }
+    stats.points_merged = merged;
     (out, out_parts, stats)
 }
 
@@ -1076,6 +1166,7 @@ impl Work {
             .fold(0.0, f64::max);
         RemeshStats {
             caps_removed: 0,
+            points_merged: 0,
             n_verts: self.pos.len(),
             n_tris: self.tris.len(),
             n_feature_edges: self.feat.len(),
