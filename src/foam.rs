@@ -3,6 +3,8 @@
 //! `write_case` writes `constant/polyMesh/{points,faces,owner,neighbour,
 //! boundary}`, minimal `system/{controlDict,fvSchemes,fvSolution}` (what
 //! checkMesh needs) and an empty `case.foam` for ParaView.
+//! `write_cell_kind` adds `0/cellKind`, which kind of cell each one is,
+//! for colouring the mesh in ParaView.
 
 use crate::polymesh::{PatchKind, PolyMesh};
 use std::io::Write;
@@ -113,4 +115,27 @@ pub fn write_case(case: &Path, mesh: &PolyMesh) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// `0/cellKind`: 0 for the hexes of the core (the first `n_core` cells),
+/// 1 for the prism layers (the next `n_layer`), 2 for the polyhedra of the
+/// transition. A plain cell field, for colouring the mesh in ParaView;
+/// runs copy only `constant/polyMesh` and never see it.
+pub fn write_cell_kind(case: &Path, mesh: &PolyMesh, n_core: usize, n_layer: usize) -> std::io::Result<()> {
+    std::fs::create_dir_all(case.join("0"))?;
+    let mut w = create(&case.join("0/cellKind"))?;
+    writeln!(
+        w,
+        "FoamFile\n{{\n    version     2.0;\n    format      ascii;\n    class       volScalarField;\n    location    \"0\";\n    object      cellKind;\n}}\n"
+    )?;
+    writeln!(w, "// 0 hex core, 1 prism layers, 2 polyhedra\ndimensions [0 0 0 0 0 0 0];\n\ninternalField nonuniform List<scalar>\n{}\n(", mesh.n_cells)?;
+    for c in 0..mesh.n_cells {
+        let k = if c < n_core { 0 } else if c < n_core + n_layer { 1 } else { 2 };
+        writeln!(w, "{k}")?;
+    }
+    writeln!(w, ");\n\nboundaryField\n{{")?;
+    for p in &mesh.patches {
+        writeln!(w, "    {}\n    {{\n        type calculated;\n        value uniform 0;\n    }}", p.name)?;
+    }
+    writeln!(w, "}}")
 }

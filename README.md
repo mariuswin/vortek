@@ -5,7 +5,11 @@ plain hexahedra in the far field, layers of polygonal prisms on the walls,
 and a thin band of polyhedra that joins the two. The result is written as an
 OpenFOAM `polyMesh` and is meant to pass `checkMesh` without complaints.
 
-<!-- screenshot: a cut through the finished sphere mesh, layers + polyhedra + hexes -->
+![The Ahmed body in a wind tunnel, cut along its centre plane](docs/images/ahmed_hero.jpg)
+
+*The Ahmed body on its stilts, cut along the centre plane: prism layers
+(orange) on body and stilts, polyhedra (green) joining them to the hex core
+(blue), which is refined in steps towards the body and its wake.*
 
 **Status: beta.** It meshes closed surfaces, flow outside or inside them,
 end to end: under a minute for the reference geometries, about ten
@@ -128,16 +132,20 @@ Everything ends up in `tests/output/sphere/`:
 | `parts_y.png`, `parts_z.png` | cuts through the pieces before they are joined: hexes in blue, prism layers in red, the gap's tets in green |
 | `mesh_y.png`, `mesh_z.png` | the same cuts through the finished mesh |
 
-<!-- screenshot: parts_z.png next to mesh_z.png, zoomed in on the wall -->
+![A cut through the sphere mesh](docs/images/sphere.jpg)
 
 ### Look at it
 
-Open `tests/output/sphere/mesh/case.foam` in ParaView. Show the `wall`
-patch to see the polygonal wall, and use a *Clip* with *Crinkle clip*
+Open `tests/output/sphere/mesh/case.foam` in ParaView. Show the wall
+patch (named after the STL's solid, `ascii` for the sphere) to see the
+polygonal wall, and use a *Clip* with *Crinkle clip*
 switched on to see whole cells: the layer columns, the polyhedra and the
 hexes behind them.
 
-<!-- screenshot: ParaView, crinkle clip through the sphere mesh -->
+The field `cellKind` in `mesh/0` says which cell is what (0 hex, 1 layer,
+2 polyhedron); untick *Skip Zero Time* in ParaView's reader to colour by
+it. `tools/showcase.py` makes pictures like the ones here
+(`tools/readme_images.sh` has the commands).
 
 If you have OpenFOAM, check it:
 
@@ -189,7 +197,10 @@ are `wing`, `symmetry` and `farfield`. `--layers wing` puts prism layers on
 the wing only. Where the wing meets the symmetry plane its layers slide
 along the plane, and the plane's mesh moves aside to make room for them.
 
-<!-- screenshot: the wing root on the symmetry plane, layers sliding along it -->
+<img src="docs/images/onera_root.jpg" width="49%" alt="ONERA M6 wing root: the layers end on the symmetry plane"> <img src="docs/images/onera_section.jpg" width="49%" alt="ONERA M6 wing, section at half span">
+
+*Left: a cut across the chord at the wing root; the layers run down to the
+symmetry plane and end on it. Right: the section at half span.*
 
 Other options, all optional:
 
@@ -210,19 +221,31 @@ To see just what the remesher does with a surface:
 cargo run --release --example remesh_surface -- path/to/body.stl
 ```
 
-<!-- screenshot: remeshed simpleCar, sharp edges kept -->
+![The Ahmed body's wall at the slant edge](docs/images/ahmed_surface.jpg)
+
+*The Ahmed body's wall as the mesher leaves it: one polygon per remeshed
+vertex, and the 25 degree slant edge kept sharp.*
 
 ## How good are the meshes?
 
 On the reference geometries, with default settings:
 
-| geometry | cells | max non-orthogonality | max skewness | `checkMesh` |
-|---|---|---|---|---|
-| sphere | 210k | 50° | 2.6 | OK |
-| blob | 235k | 50° | 2.4 | OK |
-| simpleCar | 168k | 50° | 1.9 | OK |
-| cone | 182k | 51° | 2.6 | OK |
-| ONERA M6 in a box | 366k | 85° | 3.0 | OK |
+| geometry          | cells | max non-orthogonality | max skewness | `checkMesh` |
+|-------------------|-------|-----------------------|--------------|-------------|
+| sphere            | 210k  | 50°                   | 2.6          | OK          |
+| blob              | 235k  | 50°                   | 2.4          | OK          |
+| simpleCar         | 168k  | 50°                   | 1.9          | OK          |
+| cone              | 182k  | 51°                   | 2.6          | OK          |
+| ONERA M6 in a box | 366k  | 85°                   | 3.0          | OK          |
+
+<img src="docs/images/ahmed_rear.jpg" width="49%" alt="Ahmed body, rear: slant, base and the gap to the floor"> <img src="docs/images/ahmed_stilt.jpg" width="49%" alt="Ahmed body: a cut through a stilt and its fillet">
+
+<img src="docs/images/onera_te.jpg" width="49%" alt="ONERA M6 trailing edge: layers fanning round the sharp edge">
+
+*The Ahmed body's rear (slant, base and the gap to the floor) and a cut
+through a stilt, where the layers turn round the fillet into the body;
+the ONERA wing's trailing edge, with the layers fanning round the sharp
+edge.*
 
 The mean non-orthogonality (as `checkMesh` gives it) is 12–15°. A 2:1 step
 between hexes has about 15° (25° in a plain octree, as in snappyHexMesh;
@@ -255,14 +278,20 @@ and `validation/run-all.sh` meshes and runs all of them in a row, with a
 summary in `tests/output/run-all.log`.
 
 - `sphere-re100`: laminar flow round the sphere at Re = 100. Drag within
-  1.5% of the literature, recirculation bubble 25% short because the wake
-  is not refined.
+  1.5% of the literature; the recirculation bubble is 25% short on the
+  first mesh and 4% short after two rounds of refinement from the
+  solution.
 - `ahmed-body`: the Ahmed body (25 or 35 degree slant) on its stilts in a
   wind tunnel, k-omega SST at 40 m/s. Geometry from
-  `examples/ahmed_in_box.rs`. Not run yet.
+  `examples/ahmed_in_box.rs`. Refined from the solution down to the
+  floor, the body's drag at 25 degrees is 0.31 to 0.33 against 0.285
+  measured; a second round of refinement does not move it, so the rest is
+  the steady RANS model (results in its README).
 - `drivaer`: the DrivAer notchback of the AutoCFD workshop in a tunnel of
   our own (`examples/drivaer_in_box.rs`; the geometry is downloaded by
-  `tests/reference/geometries/fetch_drivaer.sh`). Not run yet.
+  `tests/reference/geometries/fetch_drivaer.sh`). Not run yet: its 11
+  million input triangles take the surface remesher hours (see
+  Limitations).
 
 ## Refinement from a solution
 
@@ -329,29 +358,30 @@ On the sphere at Re = 100 (see `validation/sphere-re100`):
 
 ## Layout
 
-| path | contents |
-|---|---|
-| `src/stl.rs`, `src/heal.rs` | STL reader, surface healing |
-| `src/remesh.rs` | isotropic surface remesher |
-| `src/layers.rs` | prism layer growth and compression |
-| `src/octree.rs`, `src/orthotree.rs` | linear octree, neighbours, 2:1 balance |
-| `src/classify.rs` | refinement, flood fill, carving the gap |
-| `src/settings.rs` | the user settings and everything derived from them |
-| `src/polymesh.rs` | the hex core as a polyMesh, and the mesh builder |
-| `src/tetfill.rs` | tet fill of the gap through TetGen |
-| `src/dual.rs` | polyhedra from tets and prisms, assembly into one mesh |
-| `src/optimize.rs` | quality optimisation |
-| `src/check.rs` | validity and quality checks, OpenFOAM style |
-| `src/foam.rs` | OpenFOAM writer |
-| `src/debug.rs` | PNG cuts and renders, VTK output |
-| `src/bvh.rs`, `src/geom.rs`, `src/inside.rs` | geometry helpers |
-| `src/bin/hexcoremesher.rs` | the command-line program: the whole pipeline |
-| `examples/` | `mesh` (the same program, writing to `tests/output/`), `remesh_surface`, `stress`, and the tunnel builders `wing_in_box`, `ahmed_in_box`, `drivaer_in_box` |
-| `validation/` | OpenFOAM cases with reference data |
-| `tools/snapshot.py` | ParaView screenshots of a mesh, from the command line |
-| `tools/stress.sh`, `examples/stress.rs` | stress test: awkward generated shapes, meshed and checked in bulk |
-| `tests/` | integration tests and the reference geometries |
-| `docs/DESIGN.md` | how it works and why |
+| path                                         | contents                                                                                                                                                   |
+|----------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `src/stl.rs`, `src/heal.rs`                  | STL reader, surface healing                                                                                                                                |
+| `src/remesh.rs`                              | isotropic surface remesher                                                                                                                                 |
+| `src/layers.rs`                              | prism layer growth and compression                                                                                                                         |
+| `src/octree.rs`, `src/orthotree.rs`          | linear octree, neighbours, 2:1 balance                                                                                                                     |
+| `src/classify.rs`                            | refinement, flood fill, carving the gap                                                                                                                    |
+| `src/settings.rs`                            | the user settings and everything derived from them                                                                                                         |
+| `src/polymesh.rs`                            | the hex core as a polyMesh, and the mesh builder                                                                                                           |
+| `src/tetfill.rs`                             | tet fill of the gap through TetGen                                                                                                                         |
+| `src/dual.rs`                                | polyhedra from tets and prisms, assembly into one mesh                                                                                                     |
+| `src/optimize.rs`                            | quality optimisation                                                                                                                                       |
+| `src/check.rs`                               | validity and quality checks, OpenFOAM style                                                                                                                |
+| `src/foam.rs`                                | OpenFOAM writer                                                                                                                                            |
+| `src/debug.rs`                               | PNG cuts and renders, VTK output                                                                                                                           |
+| `src/bvh.rs`, `src/geom.rs`, `src/inside.rs` | geometry helpers                                                                                                                                           |
+| `src/bin/hexcoremesher.rs`                   | the command-line program: the whole pipeline                                                                                                               |
+| `examples/`                                  | `mesh` (the same program, writing to `tests/output/`), `remesh_surface`, `stress`, and the tunnel builders `wing_in_box`, `ahmed_in_box`, `drivaer_in_box` |
+| `validation/`                                | OpenFOAM cases with reference data                                                                                                                         |
+| `tools/snapshot.py`                          | ParaView screenshots of a mesh, from the command line                                                                                                      |
+| `tools/showcase.py`, `tools/readme_images.sh` | presentation pictures (cuts coloured by kind of cell), and the ones in `docs/images` |
+| `tools/stress.sh`, `examples/stress.rs`      | stress test: awkward generated shapes, meshed and checked in bulk                                                                                          |
+| `tests/`                                     | integration tests and the reference geometries                                                                                                             |
+| `docs/DESIGN.md`                             | how it works and why                                                                                                                                       |
 
 ## Licence
 

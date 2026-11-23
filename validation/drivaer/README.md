@@ -26,4 +26,5 @@ Reference data (forces, surface pressures, wake planes from the Pininfarina
 tunnel) come with the AutoCFD case 2 material on https://autocfd.org; check
 the frontal area (2.16 m2 here) and the speed against it.
 
-Not run yet.
+Not run yet: an attempt stopped after eight hours, still in the surface
+remesher. The input needs reducing first (see the README's Limitations).

@@ -22,7 +22,9 @@
 //! folder given with `-o`:
 //!
 //! - `mesh/`       the OpenFOAM case (open `mesh/case.foam` in ParaView,
-//!                 or run `checkMesh` inside `mesh/`)
+//!                 or run `checkMesh` inside `mesh/`); the field
+//!                 `cellKind` says which cells are hexes (0), layers (1)
+//!                 and polyhedra (2)
 //! - `wall.png`    the remeshed wall
 //! - `parts_*.png` cuts through the pieces before they are joined: hex core
 //!                 blue, prism layers red, tets of the gap green
@@ -604,6 +606,7 @@ pub fn run(default_root: &Path) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     foam::write_case(&out.join("mesh"), &mesh)?;
+    foam::write_cell_kind(&out.join("mesh"), &mesh, drep.core_cells, drep.layer_cells)?;
 
     debug::render_surface_png(&out.join("wall.png"), &wall, [-1.0, -0.7, -0.5], 1200, 900)?;
     for (axis, tag) in [(1usize, "y"), (2, "z")] {
