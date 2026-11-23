@@ -1631,4 +1631,58 @@ mod tests {
             assert_eq!(out_parts[t] == 1, top, "triangle {t}");
         }
     }
+
+    #[test]
+    fn noise_features_go_real_ones_stay() {
+        let deg = 20f64.to_radians();
+        let target = vec![1.0; 40];
+        let none = HashSet::default();
+        // A zigzag of four short edges turning by 90 degrees: noise.
+        let mut pos: Vec<[f64; 3]> = vec![[0.0, 0.0, 0.0], [0.3, 0.0, 0.0], [0.3, 0.3, 0.0], [0.6, 0.3, 0.0], [0.6, 0.6, 0.0]];
+        let mut feat: HashSet<(u32, u32)> = [(0, 1), (1, 2), (2, 3), (3, 4)].into_iter().collect();
+        assert_eq!(drop_jagged_features(&pos, &mut feat, &none, &target, deg), 4);
+        assert!(feat.is_empty());
+        // A straight run of ten short edges with loose ends: a real edge
+        // that fades out (as at the ONERA wing's root). Stays.
+        pos = (0..11).map(|i| [0.3 * i as f64, 0.0, 0.0]).collect();
+        feat = (0..10).map(|i| (i, i + 1)).collect();
+        assert_eq!(drop_jagged_features(&pos, &mut feat, &none, &target, deg), 0);
+        // A single isolated sharp edge (two slivers): noise.
+        feat = [(0, 1)].into_iter().collect();
+        assert_eq!(drop_jagged_features(&pos, &mut feat, &none, &target, deg), 1);
+        // A cube corner: three short edges from a junction. Stays.
+        pos = vec![[0.0; 3], [0.3, 0.0, 0.0], [0.0, 0.3, 0.0], [0.0, 0.0, 0.3]];
+        feat = [(0, 1), (0, 2), (0, 3)].into_iter().collect();
+        assert_eq!(drop_jagged_features(&pos, &mut feat, &none, &target, deg), 0);
+        // Noise, but on a part border or open edge: stays.
+        pos = vec![[0.0, 0.0, 0.0], [0.3, 0.0, 0.0]];
+        feat = [(0, 1)].into_iter().collect();
+        let border: HashSet<(u32, u32)> = [(0, 1)].into_iter().collect();
+        assert_eq!(drop_jagged_features(&pos, &mut feat, &border, &target, deg), 0);
+    }
+
+    #[test]
+    fn coincident_points_merge_back_into_the_tetrahedron() {
+        // A tetrahedron with edge 0-1 split at a point 4 that sits on top
+        // of point 0: an edge of zero length between 0 and 4.
+        let points = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0]];
+        let tris = vec![[0, 2, 1], [0, 3, 2], [1, 2, 3], [0, 1, 3]];
+        let tet = TriSurface { points: points[..4].to_vec(), tris: tris.clone() };
+        assert_closed_manifold(&tet);
+        // Split 0-1 at 4 in both triangles that use it.
+        let split = TriSurface { points, tris: vec![[0, 2, 4], [4, 2, 1], [0, 3, 2], [1, 2, 3], [0, 4, 3], [4, 1, 3]] };
+        assert_closed_manifold(&split);
+        let (out, parts, merged) = merge_coincident(&split, &[7; 6], 1e-9);
+        assert_eq!(merged, 1);
+        assert_eq!(out.points.len(), 4);
+        assert_eq!(out.tris.len(), 4);
+        assert_eq!(parts, vec![7; 4]);
+        assert_closed_manifold(&out);
+        assert_eq!(euler(&out), 2);
+        // Nothing to merge: unchanged.
+        let (same, _, none) = merge_coincident(&tet, &[0; 4], 1e-9);
+        assert_eq!(none, 0);
+        assert_eq!(same.tris, tet.tris);
+    }
+
 }

@@ -532,11 +532,23 @@ pub fn tilt_level_steps(mesh: &mut PolyMesh, n_core: usize, tilt: f64) -> usize 
 /// and optimise again; up to three times. The union of two neighbouring
 /// cells is a closed polyhedron, and the failing face is gone with it.
 pub fn optimize(mesh: &mut PolyMesh, free: &[bool], mergeable: &[bool], max_rounds: usize) -> OptReport {
+    // All cores, or HCM_THREADS (several meshes at once, as tools/stress.sh runs them).
+    let threads = std::env::var("HCM_THREADS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1))
+        .max(1);
+    optimize_threads(mesh, free, mergeable, max_rounds, threads)
+}
+
+/// `optimize` on a given number of threads; the result does not depend on
+/// it.
+pub fn optimize_threads(mesh: &mut PolyMesh, free: &[bool], mergeable: &[bool], max_rounds: usize, threads: usize) -> OptReport {
     let mut free = free.to_vec();
     let mut mergeable = mergeable.to_vec();
     let mut rep = OptReport::default();
     for attempt in 0..3 {
-        let stuck = optimize_pass(mesh, &free, max_rounds, &mut rep, attempt == 0);
+        let stuck = optimize_pass(mesh, &free, max_rounds, &mut rep, attempt == 0, threads);
         let pairs: Vec<(u32, u32)> = stuck
             .into_iter()
             .filter(|&(o, n)| mergeable[o as usize] && mergeable[n as usize])
@@ -617,16 +629,10 @@ fn merge_cells(mesh: &mut PolyMesh, free: &mut Vec<bool>, mergeable: &mut Vec<bo
 
 /// One optimisation run; returns the cell pairs of internal faces whose
 /// pyramid test still fails.
-fn optimize_pass(mesh: &mut PolyMesh, free: &[bool], max_rounds: usize, rep: &mut OptReport, first: bool) -> Vec<(u32, u32)> {
+fn optimize_pass(mesh: &mut PolyMesh, free: &[bool], max_rounds: usize, rep: &mut OptReport, first: bool, threads: usize) -> Vec<(u32, u32)> {
     let nf = mesh.faces.len();
     let ni = mesh.neighbour.len();
     let mut st = State::new(mesh);
-    // All cores, or HCM_THREADS (several meshes at once, as tools/stress.sh runs them).
-    let threads = std::env::var("HCM_THREADS")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1))
-        .max(1);
 
     if first {
         let all_scores: Vec<f64> = (0..nf).map(|f| st.score(f)).collect();
@@ -752,4 +758,100 @@ fn optimize_pass(mesh: &mut PolyMesh, free: &[bool], max_rounds: usize, rep: &mu
         .filter(|&f| st.score_parts(f, None).0 > 0)
         .map(|f| (st.mesh.owner[f], st.mesh.neighbour[f]))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::polymesh::{Builder, PatchKind};
+
+    /// An n x n x n grid of unit hexes, the inner points pushed about
+    /// (pseudo-randomly, the same every time) so that faces score badly.
+    /// Returns the mesh and which points are free.
+    fn scrambled_grid(n: usize) -> (PolyMesh, Vec<bool>) {
+        let m = n + 1;
+        let id = |i: usize, j: usize, k: usize| ((i * m + j) * m + k) as u32;
+        let cell = |i: usize, j: usize, k: usize| ((i * n + j) * n + k) as u32;
+        let mut points = Vec::new();
+        let mut free = Vec::new();
+        let mut seed = 12345u64;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+        };
+        for i in 0..m {
+            for j in 0..m {
+                for k in 0..m {
+                    let inner = i > 0 && j > 0 && k > 0 && i < n && j < n && k < n;
+                    // A zigzag shear (faces tilted 40 degrees and more) and some noise.
+                    let zig = if (j + k) % 2 == 0 { 0.4 } else { -0.4 };
+                    let d = if inner { [zig + 0.2 * rnd(), 0.3 * rnd(), 0.3 * rnd()] } else { [0.0; 3] };
+                    points.push([i as f64 + d[0], j as f64 + d[1], k as f64 + d[2]]);
+                    free.push(inner);
+                }
+            }
+        }
+        let mut b = Builder::new(&[("all", PatchKind::Patch)]);
+        // Faces normal to x, y and z; each quad is wound to point along +axis.
+        for axis in 0..3 {
+            for a in 0..=n {
+                for u in 0..n {
+                    for v in 0..n {
+                        let at = |a: usize, u: usize, v: usize| match axis {
+                            0 => (a, u, v),
+                            1 => (v, a, u),
+                            _ => (u, v, a),
+                        };
+                        let p = |du: usize, dv: usize| {
+                            let (i, j, k) = at(a, u + du, v + dv);
+                            id(i, j, k)
+                        };
+                        let quad = vec![p(0, 0), p(1, 0), p(1, 1), p(0, 1)];
+                        let lo = (a > 0).then(|| {
+                            let (i, j, k) = at(a - 1, u, v);
+                            cell(i, j, k)
+                        });
+                        let hi = (a < n).then(|| {
+                            let (i, j, k) = at(a, u, v);
+                            cell(i, j, k)
+                        });
+                        match (lo, hi) {
+                            (Some(l), Some(h)) => b.internal(quad, l, h),
+                            (Some(l), None) => b.boundary(quad, l, 0),
+                            (None, Some(h)) => {
+                                let mut q = quad;
+                                q.reverse();
+                                b.boundary(q, h, 0)
+                            }
+                            (None, None) => unreachable!(),
+                        }
+                    }
+                }
+            }
+        }
+        (b.finish(points, n * n * n), free)
+    }
+
+    #[test]
+    fn grid_fixture_is_valid() {
+        let (mesh, _) = scrambled_grid(4);
+        let r = crate::check::check(&mesh);
+        assert!(r.is_ok(), "{r}");
+        assert!((r.total_volume - 64.0).abs() < 1e-9, "{}", r.total_volume);
+    }
+
+    #[test]
+    fn threads_do_not_change_the_result() {
+        let (mut one, free) = scrambled_grid(8);
+        let mut four = one.clone();
+        let mergeable = vec![false; one.n_cells];
+        let r1 = optimize_threads(&mut one, &free, &mergeable, 10, 1);
+        let r4 = optimize_threads(&mut four, &free, &mergeable, 10, 4);
+        assert!(r1.points_moved > 0, "nothing to do: {r1:?}");
+        assert!(r1.worst_after < r1.worst_before, "{r1:?}");
+        assert_eq!(r1.points_moved, r4.points_moved);
+        // Bit for bit.
+        assert_eq!(one.points, four.points);
+        assert!(crate::check::check(&four).is_ok());
+    }
 }

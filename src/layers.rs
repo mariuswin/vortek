@@ -1272,4 +1272,67 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn layer_offset_names() {
+        assert_eq!("face".parse::<LayerOffset>(), Ok(LayerOffset::Face));
+        assert_eq!("node".parse::<LayerOffset>(), Ok(LayerOffset::Node));
+        assert_eq!("smooth".parse::<LayerOffset>(), Ok(LayerOffset::Smooth));
+        assert_eq!("auto".parse::<LayerOffset>(), Ok(LayerOffset::Auto));
+        assert!("sideways".parse::<LayerOffset>().is_err());
+    }
+
+    #[test]
+    fn crossing_tops_are_found() {
+        // Two wall triangles far apart whose tops (given directly) cross:
+        // one flat at z = 0, one standing up through it.
+        let wall = TriSurface {
+            points: vec![[0.0; 3]; 6],
+            tris: vec![[0, 1, 2], [3, 4, 5]],
+        };
+        let flat = [[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [0.0, 1.0, 0.0]];
+        let up = [[0.0, 0.0, -1.0], [0.0, 0.5, 1.0], [0.0, -0.5, 1.0]];
+        let mut top: Vec<[f64; 3]> = flat.to_vec();
+        top.extend(up);
+        let mut hit = top_crossings(&wall, &[true, true], &top);
+        hit.sort_unstable();
+        assert_eq!(hit, vec![0, 1, 2, 3, 4, 5]);
+        // Lifted clear of the flat one: no crossing.
+        let clear: Vec<[f64; 3]> = flat.iter().copied().chain(up.iter().map(|p| [p[0], p[1], p[2] + 2.0])).collect();
+        assert!(top_crossings(&wall, &[true, true], &clear).is_empty());
+        // Only layered triangles count.
+        assert!(top_crossings(&wall, &[true, false], &top).is_empty());
+    }
+
+    #[test]
+    fn l_prism_smooth_layers_are_valid() {
+        // An L-shaped prism: a concave edge along its inner corner, where
+        // face offset crowds the columns. Smooth offset keeps them valid,
+        // and the top does not cross itself.
+        let l = [[0.0, 0.0], [2.0, 0.0], [2.0, 0.5], [0.5, 0.5], [0.5, 2.0], [0.0, 2.0]];
+        let mut points: Vec<[f64; 3]> = Vec::new();
+        for z in [0.0, 1.0] {
+            points.extend(l.iter().map(|p| [p[0], p[1], z]));
+        }
+        let mut tris: Vec<[u32; 3]> = Vec::new();
+        for k in 0..6u32 {
+            let (a, b) = (k, (k + 1) % 6);
+            tris.push([a, b, b + 6]);
+            tris.push([a, b + 6, a + 6]);
+        }
+        // Caps, split at the inner corner (3) into convex pieces.
+        for t in [[0u32, 1, 2], [0, 2, 3], [0, 3, 4], [0, 4, 5]] {
+            tris.push([t[0] + 6, t[1] + 6, t[2] + 6]);
+            tris.push([t[0], t[2], t[1]]);
+        }
+        let (wall, _) = remesh(&TriSurface { points, tris }, &RemeshSettings::new(0.08));
+        for offset in [LayerOffset::Smooth, LayerOffset::Face, LayerOffset::Node] {
+            let spec = LayerSpec { first_height: 0.01, layers: 5, growth: 1.2, offset };
+            let (layers, rep) = grow(&wall, &spec);
+            assert_eq!(rep.n_bad_prisms, 0, "{offset:?}: {rep}");
+            assert_eq!(rep.n_top_crossings, 0, "{offset:?}: {rep}");
+            assert!(crate::check::check(&layer_mesh(&layers)).is_ok(), "{offset:?}");
+        }
+    }
+
 }

@@ -1404,4 +1404,28 @@ mod tests {
         assert!(fans(&[(1, 2), (1, 3)]).is_none());
         assert!(fans(&[(1, 3), (2, 3)]).is_none());
     }
+
+    #[test]
+    fn open_cells_sees_a_face_wound_the_wrong_way() {
+        // One unit cube, every face pointing out of it.
+        use crate::polymesh::{Builder, PatchKind};
+        let pts: Vec<[f64; 3]> = (0..8).map(|i| [(i & 1) as f64, ((i >> 1) & 1) as f64, ((i >> 2) & 1) as f64]).collect();
+        let quads = [[0u32, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]];
+        let build = |flip: usize| {
+            let mut b = Builder::new(&[("all", PatchKind::Patch)]);
+            for (i, q) in quads.iter().enumerate() {
+                let mut q = q.to_vec();
+                if i == flip {
+                    q.reverse();
+                }
+                b.boundary(q, 0, 0);
+            }
+            b.finish(pts.clone(), 1)
+        };
+        assert!(open_cells(&build(usize::MAX)).is_empty());
+        // Each edge of the flipped face is still used twice, but both
+        // times in the same direction: counting alone would miss it.
+        assert_eq!(open_cells(&build(2)), vec![0]);
+    }
+
 }
