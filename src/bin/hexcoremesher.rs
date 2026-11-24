@@ -175,7 +175,7 @@ pub fn run(default_root: &Path) -> Result<(), Box<dyn std::error::Error>> {
     // Settings: one number from the user, the rest derived.
     let (mut input, mut loaded) = stl::read_stl_file(&path)?;
     let body_bb = input.bbox().ok_or("the STL file has no triangles")?;
-    let first: f64 = args.get(1).map(|s| s.parse()).transpose()?.unwrap_or(body_bb.size() / 250.0);
+    let first_arg: Option<f64> = args.get(1).map(|s| s.parse()).transpose()?;
     // Flow round the body: a box round it becomes part of the surface, and
     // the space between the two is meshed like any other inside.
     let n_body_parts = loaded.part_names.len();
@@ -203,13 +203,29 @@ pub fn run(default_root: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let (size, centre) = (bb.size(), bb.center());
     // A cube just round the surface: everything outside it is solid anyway.
     let domain = Aabb::from_center_size(centre, [1.02 * size; 3]);
-    // The point the fluid is flooded from.
+    // The point the fluid is flooded from, and its distance to the wall:
+    // a lower bound on how thick the fluid is.
     let material_point = match inside {
         Some(p) => p,
-        None => hexcoremesher::inside::find_fluid_point(&input, 4000).ok_or(
-            "found no point inside the surface: it is probably not closed (or the fluid is very thin; give a point with --inside)",
-        )?,
+        None => hexcoremesher::inside::find_fluid_point(&input, 4000)
+            .ok_or("found no point inside the surface: it is probably not closed (or the fluid is very thin; give a point with --inside)")?
+            .0,
     };
+    let clearance = TriangleBvh::build(&input)
+        .closest_point(material_point)
+        .map_or(f64::INFINITY, |h| h.dist2.sqrt());
+    // The default layer stack grows about seven times the first layer
+    // height, from every wall at once. In fluid thinner than the body
+    // that would fill it, so clamp the default accordingly.
+    let mut first = first_arg.unwrap_or(body_bb.size() / 250.0);
+    if first_arg.is_none() {
+        let fits = clearance / 20.0;
+        if first > fits {
+            first = fits;
+            println!("fluid only {clearance:.3e} from the wall there; first layer {first:.3e} instead of {:.3e}",
+                body_bb.size() / 250.0);
+        }
+    }
     let mut settings = MeshSettings::new(first);
     if let Some(p) = peel {
         settings.advanced.peel_layers = p;

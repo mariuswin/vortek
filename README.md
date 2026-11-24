@@ -172,11 +172,21 @@ up with holes here as well.
 ### Your own geometry
 
 Give it a path instead of a name, and optionally the first layer height
-(otherwise it uses 1/250 of the body size):
+(otherwise it uses 1/250 of the body size, but never more than a
+twentieth of how far the fluid point it finds is from the wall, so the
+layers fit even in a thin body):
 
 ```
 cargo run --release --example mesh -- path/to/body.stl 0.001
 ```
+
+That one number sizes everything else: with the default growth of 1.2 the
+layer stack tops out at about twice it, the octree is refined until its
+cells next to the wall are about the size of the top layer times two, and the
+coarsest cells are a sixteenth of the domain. So a smaller first layer
+height means smaller cells everywhere, not just thinner layers; there is
+no separate cell size to give. The mesher prints the sizes it derived
+from it before it starts.
 
 The surface has to be closed, and the flow is inside it: a duct, a
 manifold, a tunnel or box around a model. The mesher finds a point in the
@@ -212,6 +222,7 @@ Other options, all optional:
 
 | option | what it does |
 |---|---|
+| `first_layer_height` (the number after the file) | the one size that everything is derived from (see above) |
 | `--layers a,b` | prism layers only on these parts (default: all) |
 | `--bare-coarsening n` | walls without layers `n` octree levels coarser |
 | `--outside x,y,z x,y,z` | flow round the body, in a box with these two corners; its six sides become patches `box_xmin` .. `box_zmax` |
@@ -355,6 +366,18 @@ On the sphere at Re = 100 (see `validation/sphere-re100`):
 - The gap is filled by TetGen, called as an external program. TetGen is
   AGPL licensed, so it is never linked into this crate; replacing it with
   our own tet mesher is planned.
+- In a body thinner than its own extent (an extruded profile, a thin
+  plate meshed inside) the hex core may not fit at all: the mesh then
+  consists of layers and transition polyhedra only, and is coarser and
+  less regular than usual. The mesher scales the layers down so they fit,
+  but the core is sized by octree levels and can only be small enough or
+  absent.
+
+  <img src="docs/images/thin_interior.png" width="49%" alt="A thin extruded profile meshed inside: the interior is too thin for hexes">
+
+  *A thin extruded profile, meshed inside: the whole interior is layers
+  and polyhedra, no hex core in the middle.*
+
 - Layers get thinner where they do not fit, but never fewer, and they
   cannot stop part-way along a wall: where they cannot be made valid at
   all (sharp concave junctions on uneven surfaces), the mesher fails.

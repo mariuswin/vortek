@@ -111,8 +111,9 @@ impl InsideOracle {
 /// same points every time). In a surface with pieces nested in each other
 /// (a box round a body) "inside" counts crossings, so it is the space
 /// between them. `None` if no sample was clearly inside: the surface is
-/// not closed, or the fluid is too thin to hit.
-pub fn find_fluid_point(surface: &crate::stl::TriSurface, samples: usize) -> Option<[f64; 3]> {
+/// not closed, or the fluid is too thin to hit. Returns the point and its
+/// distance to the wall, a lower bound on how thick the fluid is.
+pub fn find_fluid_point(surface: &crate::stl::TriSurface, samples: usize) -> Option<([f64; 3], f64)> {
     let oracle = InsideOracle::from_surface(surface);
     let bb = surface.bbox()?;
     let mut seed = 0x2545_F491_4F6C_DD1Du64;
@@ -133,7 +134,7 @@ pub fn find_fluid_point(surface: &crate::stl::TriSurface, samples: usize) -> Opt
             best = Some((p, d));
         }
     }
-    best.map(|(p, _)| p)
+    best.map(|(p, d)| (p, d.sqrt()))
 }
 
 /// Turn every connected piece of a closed surface so that its normals point
