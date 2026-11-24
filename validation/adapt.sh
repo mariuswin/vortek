@@ -7,7 +7,7 @@
 #
 # The mesh arguments are the ones the first mesh was made with, e.g.
 #     validation/adapt.sh validation/sphere-re100 tests/output/sphere-re100 \
-#         tests/output/sphere-re100-refined  sphere --domain 20
+#         tests/output/sphere-re100-refined  sphere --outside 20
 # REFINE_FACTOR (default 2) sets how many times more cells to aim for, and
 # YPLUS, if set, also sizes the layers for that y+ from the run's wall shear.
 # Needs cargo and TetGen for the mesh and OpenFOAM for the rest.

@@ -48,10 +48,11 @@ pub struct GapBoundary {
 }
 
 /// The gap's boundary for TetGen. Hole points mark the enclosed regions
-/// that must stay empty: in external flow (`internal == false`) the inside
-/// of every body, in internal flow every connected piece of the hex core.
-/// Whatever is outside the boundary altogether TetGen removes by itself.
-pub fn gap_boundary(core: &PolyMesh, layers: &Layers, layer_mesh: &PolyMesh, internal: bool) -> GapBoundary {
+/// that must stay empty: every connected piece of the hex core, and the
+/// inside of every piece of the wall (a body floating in the fluid encloses
+/// one). Whatever is outside the boundary altogether TetGen removes by
+/// itself, and a hole point that lands there does no harm.
+pub fn gap_boundary(core: &PolyMesh, layers: &Layers, layer_mesh: &PolyMesh) -> GapBoundary {
     let mut b = GapBoundary {
         points: Vec::new(),
         source: Vec::new(),
@@ -105,7 +106,7 @@ pub fn gap_boundary(core: &PolyMesh, layers: &Layers, layer_mesh: &PolyMesh, int
         b.marker.push(MARK_WALL);
     }
 
-    if internal {
+    {
         // The core is enclosed by the gap: one hole per connected piece of
         // it, at the centre of one of its cells.
         let n = core.n_cells;
@@ -128,7 +129,6 @@ pub fn gap_boundary(core: &PolyMesh, layers: &Layers, layer_mesh: &PolyMesh, int
                 b.holes.push(centres[c]);
             }
         }
-        return b;
     }
 
     // One hole per connected piece of the wall, inside the body. A vertex

@@ -106,6 +106,100 @@ impl InsideOracle {
     }
 }
 
+/// A point in the fluid of a closed surface: inside it, as far from the
+/// wall as `samples` pseudo-random points in its bounding box can find (the
+/// same points every time). In a surface with pieces nested in each other
+/// (a box round a body) "inside" counts crossings, so it is the space
+/// between them. `None` if no sample was clearly inside: the surface is
+/// not closed, or the fluid is too thin to hit.
+pub fn find_fluid_point(surface: &crate::stl::TriSurface, samples: usize) -> Option<[f64; 3]> {
+    let oracle = InsideOracle::from_surface(surface);
+    let bb = surface.bbox()?;
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let mut rnd = || {
+        seed ^= seed >> 12;
+        seed ^= seed << 25;
+        seed ^= seed >> 27;
+        (seed.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let mut best: Option<([f64; 3], f64)> = None;
+    for _ in 0..samples {
+        let p = [0, 1, 2].map(|i| bb.min[i] + (0.02 + 0.96 * rnd()) * (bb.max[i] - bb.min[i]));
+        if oracle.classify(p) != Side::Inside {
+            continue;
+        }
+        let d = oracle.bvh().closest_point(p).map_or(0.0, |h| h.dist2);
+        if best.map_or(true, |(_, b)| d > b) {
+            best = Some((p, d));
+        }
+    }
+    best.map(|(p, _)| p)
+}
+
+/// Turn every connected piece of a closed surface so that its normals point
+/// into the fluid (where `InsideOracle` says inside: inside an outer
+/// surface, outside the bodies within it). Layers grow along the normals.
+/// Each piece is decided at its largest triangles, from a point just off
+/// them. Returns how many pieces were turned.
+pub fn orient_into_fluid(s: &mut crate::stl::TriSurface) -> usize {
+    use crate::geom::{add, cross, norm, scale, sub};
+    let oracle = InsideOracle::from_surface(s);
+    let n = s.points.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
+    for t in &s.tris {
+        for k in 1..3 {
+            let (a, b) = (find(&mut parent, t[0] as usize), find(&mut parent, t[k] as usize));
+            parent[a] = b;
+        }
+    }
+    let mut pieces: crate::HashMap<usize, Vec<usize>> = crate::HashMap::default();
+    for (i, t) in s.tris.iter().enumerate() {
+        pieces.entry(find(&mut parent, t[0] as usize)).or_default().push(i);
+    }
+    let mut keys: Vec<usize> = pieces.keys().copied().collect();
+    keys.sort_unstable();
+    let mut turned = 0;
+    for k in keys {
+        let mut tris = pieces[&k].clone();
+        let area = |t: usize| {
+            let [a, b, c] = s.triangle(t);
+            norm(cross(sub(b, a), sub(c, a)))
+        };
+        tris.sort_by(|&x, &y| area(y).partial_cmp(&area(x)).unwrap());
+        // Votes from the largest few triangles; ambiguous ones abstain.
+        let (mut into, mut away) = (0, 0);
+        for &t in tris.iter().take(7) {
+            let [a, b, c] = s.triangle(t);
+            let nrm = cross(sub(b, a), sub(c, a));
+            let l = norm(nrm);
+            if l == 0.0 {
+                continue;
+            }
+            let centre = scale(add(add(a, b), c), 1.0 / 3.0);
+            let off = 0.05 * l.sqrt();
+            match oracle.classify(add(centre, scale(nrm, off / l))) {
+                Side::Inside => into += 1,
+                Side::Outside => away += 1,
+                Side::Ambiguous => {}
+            }
+        }
+        if away > into {
+            for &t in &pieces[&k] {
+                s.tris[t].swap(1, 2);
+            }
+            turned += 1;
+        }
+    }
+    turned
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

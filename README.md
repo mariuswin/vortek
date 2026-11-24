@@ -178,16 +178,22 @@ Give it a path instead of a name, and optionally the first layer height
 cargo run --release --example mesh -- path/to/body.stl 0.001
 ```
 
-The surface has to be closed. The body is placed in the middle of a cube
-four times its size, and the flow is outside it. If the surface has a hole,
-the flood fill finds its way inside and the mesher stops with a message
-about a leak rather than producing something wrong.
+The surface has to be closed, and the flow is inside it: a duct, a
+manifold, a tunnel or box around a model. The mesher finds a point in the
+fluid itself, by sampling and ray casting. Bodies inside an outer surface
+are fine: the fluid is what lies inside the outer surface and outside
+them. If the surface has a hole, the flood fill finds its way outside and
+the mesher stops with a message about a leak rather than producing
+something wrong.
 
-For a flow *inside* a surface, a duct or a box around a model, say where
-the fluid is:
+For flow *round* a body, ask for a box around it (`--outside`, below):
 
 ```
-cargo run --release --example mesh -- onera_m6_box 0.005 --inside 1.9,0.5,1.5 --layers wing
+cargo run --release --example mesh -- path/to/body.stl 0.001 --outside 4
+```
+
+```
+cargo run --release --example mesh -- onera_m6_box 0.005 --layers wing
 ```
 
 `onera_m6_box` is the ONERA M6 wing stitched into a box, built by
@@ -208,7 +214,9 @@ Other options, all optional:
 |---|---|
 | `--layers a,b` | prism layers only on these parts (default: all) |
 | `--bare-coarsening n` | walls without layers `n` octree levels coarser |
-| `--domain f` | external flow: the domain cube `f` times the body (default 4) |
+| `--outside x,y,z x,y,z` | flow round the body, in a box with these two corners; its six sides become patches `box_xmin` .. `box_zmax` |
+| `--outside f` | the same in a cube `f` times the body size |
+| `--inside x,y,z` | a point in the fluid, by hand (the mesher finds one itself by default) |
 | `--layer-offset face\|node\|smooth` | how the layer columns are sized at bends (default `face`; `smooth` helps at concave edges, see DESIGN.md) |
 | `--noisy-surface` | for scanned or iso-surface STLs full of slivers |
 | `--tilt x`, `--gap-tilt x` | tilt of hex faces at level steps and towards the polyhedra |
@@ -305,7 +313,7 @@ mesh again:
 
 ```sh
 validation/export-fields.sh tests/output/sphere-re100       # C, V, grad(U) as text
-cargo run --release --example mesh -- sphere --domain 20 --refine-from tests/output/sphere-re100
+cargo run --release --example mesh -- sphere --outside 20 --refine-from tests/output/sphere-re100
 ```
 
 `validation/adapt.sh` does a whole round in one go (export, mesh, run;

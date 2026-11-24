@@ -3,9 +3,9 @@
 # Mesh those first (tests/output/<name>):
 #
 #   cargo run --release --example mesh -- sphere
-#   cargo run --release --example mesh -- onera_m6_box 0.005 --inside 1.9,0.5,1.5 --layers wing
+#   cargo run --release --example mesh -- onera_m6_box 0.005 --layers wing
 #   cargo run --release --example ahmed_in_box
-#   cargo run --release --example mesh -- ahmed25_box 0.002 --inside 3,0,0.7 --layers body,stilts --bare-coarsening 3
+#   cargo run --release --example mesh -- ahmed25_box 0.002 --layers body,stilts --bare-coarsening 3
 #
 # then run this from the repository root. Needs ParaView (pvbatch) and
 # ImageMagick (magick). Pictures are rendered at 2400x1350 and scaled down,

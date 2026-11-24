@@ -8,7 +8,7 @@ few details to check against the drawing).
 
 ```sh
 cargo run --release --example ahmed_in_box
-cargo run --release --example mesh -- ahmed25_box 0.002 --inside 3,0,0.7 --layers body,stilts --bare-coarsening 3
+cargo run --release --example mesh -- ahmed25_box 0.002 --layers body,stilts --bare-coarsening 3
 validation/ahmed-body/Allrun 25
 ```
 

@@ -15,7 +15,7 @@
 //! repository) with solids `car`, `floor`, `inlet`, `outlet` and `walls`.
 //! Mesh as internal flow, layers on the car:
 //!
-//!     cargo run --release --example mesh -- drivaer_box 0.004 --inside 15,0,3 --layers car
+//!     cargo run --release --example mesh -- drivaer_box 0.004 --layers car
 
 use hexcoremesher::heal;
 use hexcoremesher::remesh::{weld, weld_keep};

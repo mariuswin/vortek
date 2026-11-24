@@ -2,7 +2,7 @@
 # The Ahmed body (25 or 35 degree slant) in its tunnel at 40 m/s, k-omega
 # SST with wall functions, on a mesh from
 #     cargo run --release --example ahmed_in_box
-#     cargo run --release --example mesh -- ahmed25_box 0.002 --inside 3,0,0.7 --layers body,stilts --bare-coarsening 3
+#     cargo run --release --example mesh -- ahmed25_box 0.002 --layers body,stilts --bare-coarsening 3
 # Usage: Allrun [25|35]. Runs in parallel in tests/output/ahmed<angle>-run
 # (NP=... to choose).
 angle="${1:-25}"

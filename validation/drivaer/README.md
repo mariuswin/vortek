@@ -8,7 +8,7 @@ Munich's terms); `fetch_drivaer.sh` downloads it.
 ```sh
 tests/reference/geometries/fetch_drivaer.sh
 cargo run --release --example drivaer_in_box
-cargo run --release --example mesh -- drivaer_box 0.004 --inside 15,0,3 --layers car --bare-coarsening 3
+cargo run --release --example mesh -- drivaer_box 0.004 --layers car --bare-coarsening 3
 validation/drivaer/Allrun
 ```
 

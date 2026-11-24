@@ -3,7 +3,7 @@
 # functions, on a mesh from
 #     tests/reference/geometries/fetch_drivaer.sh
 #     cargo run --release --example drivaer_in_box
-#     cargo run --release --example mesh -- drivaer_box 0.004 --inside 15,0,3 --layers car --bare-coarsening 3
+#     cargo run --release --example mesh -- drivaer_box 0.004 --layers car --bare-coarsening 3
 # Runs in parallel in tests/output/drivaer-run (NP=... to choose).
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../.." && pwd)"

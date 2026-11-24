@@ -5,13 +5,13 @@ A first check of the whole chain on a real solve: steady laminar flow
 and axisymmetric and well documented.
 
 ```sh
-cargo run --release --example mesh -- sphere --domain 20
+cargo run --release --example mesh -- sphere --outside 20
 validation/sphere-re100/Allrun
 ```
 
 What to open in ParaView:
 
-- the mesh: `tests/output/sphere_domain20/mesh/case.foam`
+- the mesh: `tests/output/sphere/mesh/case.foam`
 - the solution: `tests/output/sphere-re100/case.foam` (log in
   `log.simpleFoam` next to it; a few minutes on six cores)
 
@@ -39,8 +39,8 @@ main README), once and twice:
 
 ```sh
 validation/export-fields.sh tests/output/sphere-re100
-cargo run --release --example mesh -- sphere --domain 20 --refine-from tests/output/sphere-re100
-../run-case.sh . ../../tests/output/sphere_domain20_refined/mesh ../../tests/output/sphere-re100-refined
+cargo run --release --example mesh -- sphere --outside 20 --refine-from tests/output/sphere-re100
+../run-case.sh . ../../tests/output/sphere_refined/mesh ../../tests/output/sphere-re100-refined
 ```
 
 On the default mesh drag is within 1.5% and the recirculation bubble 25%

@@ -16,7 +16,7 @@
 //! layers on the stilts the body's layers would have to slide down them,
 //! and at 30 mm across and 50 mm high they are too small for that.)
 //!
-//!     cargo run --release --example mesh -- ahmed25_box 0.002 --inside 3,0,0.7 --layers body,stilts --bare-coarsening 3
+//!     cargo run --release --example mesh -- ahmed25_box 0.002 --layers body,stilts --bare-coarsening 3
 //!
 //! The front corners are where the two edge roundings meet (the usual CAD
 //! model), and the stilts stand 202 and 672 mm behind the nose, 163.5 mm
