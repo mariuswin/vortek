@@ -54,7 +54,7 @@ options:
       --layers A,B          prism layers only on these parts (STL solids)
       --domain F            external flow: domain cube F times the body (4)
       --bare-coarsening N   walls without layers N octree levels coarser
-      --layer-offset M      face, node or smooth (default smooth)
+      --layer-offset M      face, node or smooth (default face)
       --noisy-surface       for scanned or iso-surface STLs full of slivers
       --tilt X              tilt of hex faces at level steps (0.25)
       --gap-tilt X          tilt of hex faces towards the polyhedra (0.4)

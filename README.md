@@ -209,7 +209,7 @@ Other options, all optional:
 | `--layers a,b` | prism layers only on these parts (default: all) |
 | `--bare-coarsening n` | walls without layers `n` octree levels coarser |
 | `--domain f` | external flow: the domain cube `f` times the body (default 4) |
-| `--layer-offset face\|node\|smooth` | how the layer columns are sized at bends (default `smooth`, see DESIGN.md) |
+| `--layer-offset face\|node\|smooth` | how the layer columns are sized at bends (default `face`; `smooth` helps at concave edges, see DESIGN.md) |
 | `--noisy-surface` | for scanned or iso-surface STLs full of slivers |
 | `--tilt x`, `--gap-tilt x` | tilt of hex faces at level steps and towards the polyhedra |
 | `--refine-from run`, `--yplus-from run --yplus y` | refine or size layers from a first solution (below) |
@@ -264,8 +264,9 @@ rotated cubes, sharp wedges, L, T and star prisms, two bodies a small gap
 apart, a big sphere with a small one, thin slots, posts on plates, and
 melted blobs. `tools/stress.sh 6` meshes them six at a time with default
 settings, runs `checkMesh` on each, and writes a table to
-`tests/output/stress/summary.tsv`. Of 36 (seed 1), 23 pass, 8 are meshed
-but fail `checkMesh`, and 5 stop with an error; see `docs/HANDOFF.md` for
+`tests/output/stress/summary.tsv`. Of 36 (seed 1), 20 pass, 12 are meshed
+but fail `checkMesh`, and 4 stop with an error (with `--layer-offset
+smooth`, 23, 8 and 5: it fixes the concave edges of L and T prisms); see `docs/HANDOFF.md` for
 what fails and why. `STRESS_ARGS` passes options to every case and
 `STRESS_TAG` keeps such a run apart, to compare settings.
 

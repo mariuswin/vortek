@@ -115,10 +115,16 @@ is its full height above every adjacent face (what is described above),
 *node* offset makes every column the stack height long, a little thinner
 over bends, and *smooth* is face offset with the top of the layers
 smoothed (Taubin) near concave edges, so the columns spread apart instead
-of crowding into the corner. Smooth is the default. On 36 stress shapes
-it meshed 22 cleanly against 19 for face offset and 19 for node offset
-(node offset alone barely helped); it removes the failed face pyramids
-at the concave edges of L, T and star prisms (11 to 28 each, then 0).
+of crowding into the corner. Face offset is the default. On 36 stress
+shapes smooth meshed 22 cleanly against 19 for face offset and 19 for node
+offset (node offset alone barely helped); it removes the failed face
+pyramids at the concave edges of L, T and star prisms (11 to 28 each,
+then 0). But on the Ahmed body at 25 degrees with a 2 mm first layer,
+smooth layers together with the hex-face tilt gave one polyhedron next
+to a stilt fillet that fails the face-pyramid test (16 faces, 117
+degrees); each alone, or the 35 degree body, or a 2.1 mm first layer,
+mesh cleanly. A fragile spot rather than a fault, but on the case people
+try first, so smooth stays an option until that junction is robust.
 Smoothing everywhere was worse: over convex edges the columns fan out,
 and smoothing bends the fans (the cone's worst angle went from 50 to 62
 degrees). Smoothing the top again after each compression round also
