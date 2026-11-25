@@ -16,4 +16,4 @@ jobs:
       - name: Test
         run: cargo test --release
       - name: Mesh the car
-        run: ./target/release/hexcoremesher tests/reference/geometries/simpleCar.stl.gz -o car
+        run: ./target/release/hexcoremesher tests/reference/geometries/simpleCar.stl.gz --outside 4 -o car

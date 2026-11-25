@@ -2,7 +2,7 @@
 # The pictures in docs/images, from the meshes of the reference cases.
 # Mesh those first (tests/output/<name>):
 #
-#   cargo run --release --example mesh -- sphere
+#   cargo run --release --example mesh -- sphere --outside 4
 #   cargo run --release --example mesh -- onera_m6_box 0.005 --layers wing
 #   cargo run --release --example ahmed_in_box
 #   cargo run --release --example mesh -- ahmed25_box 0.002 --layers body,stilts --bare-coarsening 3

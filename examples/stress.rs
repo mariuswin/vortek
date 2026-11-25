@@ -5,7 +5,7 @@
 //! Writes `count` closed STL files (default 40) to `tests/output/stress/`,
 //! cycling through the families below with parameters drawn from `seed`
 //! (default 1); the same seed gives the same files. Each is about one unit
-//! across, meant to be meshed as external flow with default settings, so
+//! across, meant to be meshed as external flow (`--outside 4`), so
 //! the first layer is 1/250 of the body and the layer stack a few times
 //! that. `tools/stress.sh` meshes them all and checks the results.
 //!

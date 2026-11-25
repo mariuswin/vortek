@@ -9,7 +9,7 @@ short list of what to do next, most useful first.
 - `cargo test --release` (needs TetGen for the end-to-end test).
 - Mesh the five reference cases and run `checkMesh` (and `checkMesh
   -allGeometry`) in each `tests/output/<name>/mesh`:
-  `simpleCar`, `sphere`, `blob`, `cone`, and
+  `simpleCar`, `sphere`, `blob` and `cone`, each with `--outside 4`, and
   `onera_m6_box 0.005 --layers wing`. All five pass the
   standard checks today; keep it that way. The example prints max/mean
   non-orthogonality, skewness and where the bad faces are.

@@ -86,7 +86,7 @@ found it says so and skips itself; everything else runs without it.
 ### Mesh the sphere
 
 ```
-cargo run --release --example mesh -- sphere
+cargo run --release --example mesh -- sphere --outside 4
 ```
 
 `sphere` is one of the reference geometries in `tests/reference/geometries`.
