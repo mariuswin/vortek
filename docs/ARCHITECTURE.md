@@ -29,7 +29,7 @@ OpenFOAM fork.
 | Decision | Why |
 |---|---|
 | **One language: Rust** | The mesher is Rust. One Cargo workspace lets the client, server and CLI share the case model and the mesher. The client also compiles to WebAssembly. |
-| **foamer's Go code is ported, not wrapped** | It is about 4,000 lines, mostly string templates and a filename parser that is being replaced. What carries over is the OpenFOAM knowledge, not the code. |
+| **foamer's Go code is ported, not wrapped** | It is about 4,000 lines, mostly string templates and a filename parser that is being replaced. What carries over is the OpenFOAM knowledge, not the code. An earlier Rust version of foamer exists, but the Go code is a later port of it with fixes added (AMI through `createPatch`, MRF repairs, gap and curvature refinement), so Go is the reference. |
 | **A case file replaces filename conventions** | Patch types and boundary values encoded in STL names were ambiguous (substring matching, accidental multi-region cases). Names stay names; settings live in `case.toml`. |
 | **Client: egui + wgpu** | Immediate-mode UI with one code base for native and browser (WebGPU, with WebGL2 fallback). The 3D viewport is a plain wgpu render pass, and the licence is permissive. It is not a web app wrapped in a desktop shell: in the browser it draws into a single canvas. |
 | **OpenFOAM ESI (openfoam.com) only** | Both predecessor tools and all validation runs use ESI (v2606). The Foundation release renamed files and replaced solvers with modules. |
@@ -284,8 +284,6 @@ hosted editions.
 
 ## Open questions
 
-- foamer's history mentions an earlier Rust version of it. If that code still exists, parts of it
-  may be a closer starting point than the Go code.
 - Default inlet turbulence. The Ahmed values (k = 0.06, omega = 45) were guesses. A default derived
   from an intensity and a length scale based on the geometry is needed.
 - The minimum ESI OpenFOAM version to support.

@@ -4,3 +4,5 @@
 /foamerGo/
 # Agent session transcripts.
 .agent-shell/
+/autofoam-rs/
+*.zip
