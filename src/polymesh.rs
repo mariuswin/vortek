@@ -17,10 +17,25 @@ use crate::octree::{Cell, Octree};
 use crate::orthotree::{opposite, FaceNeighbour, Orthotree, FACE_DIRS};
 use crate::HashMap;
 
+/// The OpenFOAM type of a patch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PatchKind {
     Patch,
     Wall,
+    /// A symmetry plane (OpenFOAM's `symmetry`, which also takes patches
+    /// that are not quite flat).
+    Symmetry,
+}
+
+impl PatchKind {
+    /// The name OpenFOAM gives the type.
+    pub fn openfoam_type(self) -> &'static str {
+        match self {
+            PatchKind::Patch => "patch",
+            PatchKind::Wall => "wall",
+            PatchKind::Symmetry => "symmetry",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -27,7 +27,7 @@ reference-case list in `HANDOFF.md`.
   boundary on octree root faces; the new one remeshes a box surface and
   fills the gap next to it with tets. The bad faces are probably at the
   box walls or where the auto-chosen `bare_coarsening` (about 1/16 of the
-  box's smallest side, `src/bin/hexcoremesher.rs`) steps down; find them
+  box's smallest side, `pipeline::plan_in`) steps down; find them
   with `HCM_LBAD=1`. The README quality table still shows the old numbers.
 - **The stress numbers in the README and HANDOFF** (20/12/4 of 36) were
   measured before `--outside`; rerun `tools/stress.sh 4` to refresh them.
@@ -63,15 +63,17 @@ iterations; the numbers are in DESIGN.md):
   must be replaced by an own tet mesher before any commercial edition
   (licence decision below).
 - `refine.rs` reads OpenFOAM's text output (`postProcess` exports via
-  `validation/export-fields.sh`). In an integrated suite the solver's
-  fields should be passed in memory; keep the indicator logic (|grad U| h,
-  bisection on the cell-count factor), drop the file parsing.
+  `validation/export-fields.sh`). Done: the fields can now be passed in
+  memory (`CellSamples`, `WallShear::from_faces`); the text readers stay
+  for the command line.
 - `debug.rs` PNG cuts, `tools/snapshot.py`, `tools/showcase.py`: developer
   and marketing tools, not product.
-- `src/bin/hexcoremesher.rs` is a long `run()` function with all
-  diagnostics printing (`HCM_*` environment switches). For a suite, turn
-  the pipeline into a library call with a settings struct and a report
-  struct; the CLI should become thin.
+- Done: the pipeline is a library call, `pipeline::mesh` (input, options,
+  observer in; mesh and reports out), and the command line a thin layer
+  over it. Its output is unchanged, byte for byte, on the five reference
+  cases. Not done yet: errors with locations for layers that cannot be
+  made valid (the layer report has counts, not places), and a warning
+  when the surface holds several separate fluid regions.
 - `fan.rs`'s `taper` and the `LayerOffset::Auto` variant: Auto never beat
   Face in the stress test; Node barely helped. Face and Smooth are the
   two worth keeping.
@@ -147,8 +149,8 @@ iterations; the numbers are in DESIGN.md):
 - **Several fluid regions:** the flood fill starts from one point, so in
   an STL with several disconnected fluid volumes only the one containing
   the chosen point is meshed, silently.
-- **Patch types are guessed** (layered parts become `wall`, the rest
-  `patch`); OpenFOAM cases need the floor and the like retyped to `wall`
+- **Patch types are guessed** on the command line (layered parts become
+  `wall`, the rest `patch`; the library takes them per part); OpenFOAM cases need the floor and the like retyped to `wall`
   for wall functions (`validation/run-case.sh` does it for the Ahmed
   floor).
 - **`check::check` reports "edge used 4 times, orientation sum 0"** as an

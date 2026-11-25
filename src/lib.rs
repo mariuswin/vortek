@@ -26,6 +26,7 @@ pub mod layers;
 pub mod tetfill;
 pub mod dual;
 pub mod optimize;
+pub mod pipeline;
 
 /// Hash map with a fixed hasher. The standard one seeds its hasher randomly
 /// per process, so iterating over it visits entries in a different order on

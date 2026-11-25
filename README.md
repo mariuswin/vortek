@@ -357,8 +357,9 @@ On the sphere at Re = 100 (see `validation/sphere-re100`):
 - Closed surfaces only, with the flow either outside or inside them. An
   open model on a symmetry plane has to be stitched into a box first (as
   `examples/wing_in_box.rs` does for the ONERA M6 wing).
-- Patch types are guessed: parts with layers become `wall`, the others
-  `patch`. Change them in `constant/polyMesh/boundary` as needed.
+- The command line guesses patch types: parts with layers become `wall`,
+  the others `patch`. Change them in `constant/polyMesh/boundary` as
+  needed. Called as a library, the mesher takes them per part (see below).
 - Walls without layers can be made coarser (`--bare-coarsening 3`, eight
   times), but only by whole octree levels and for all of them alike; there
   is no sizing per part or region yet. In a tight box (the ONERA wing) the
@@ -388,6 +389,38 @@ On the sphere at Re = 100 (see `validation/sphere-re100`):
 - The domain is a cube around the body. The quality pass runs on all
   cores (`HCM_THREADS` limits it), everything else on one.
 
+## Using it from Rust
+
+The command line is a thin layer over one library call. `pipeline::mesh`
+takes the surface with its parts and the options, and returns the mesh,
+the derived sizes, the reports of each step and the quality numbers;
+`foam::write_case` writes it. Progress, the printed report and
+cancelling go through an `Observer`; `pipeline::Print` prints what the
+command line prints.
+
+```rust
+use hexcoremesher::pipeline::{self, MeshInput, Outside, Print};
+use hexcoremesher::polymesh::PatchKind;
+use hexcoremesher::{foam, stl};
+
+let (surface, loaded) = stl::read_stl_file("body.stl")?;
+let mut input = MeshInput::new("body", surface, loaded);
+input.outside = Some(Outside::Factor(4.0));
+input.options.first_layer_height = Some(0.001);
+input.patch_kinds = vec![("box_ymin".into(), PatchKind::Symmetry)];
+let done = pipeline::mesh(input, "work/tetgen".as_ref(), &mut Print)?;
+foam::write_case("body/mesh".as_ref(), &done.mesh)?;
+```
+
+Patch types can be given per part (`patch`, `wall`, `symmetry`); parts
+not named are guessed as on the command line. Refinement and y+ sizing
+from a first solution take the cells and wall shear in memory
+(`refine::CellSamples`, `refine::WallShear::from_faces`), so a caller
+that already has the fields need not export them as text.
+`pipeline::plan` gives the settings and derived sizes for a bounding box
+without meshing, quickly and without touching files, for showing them
+while someone types the first layer height.
+
 ## Layout
 
 | path                                         | contents                                                                                                                                                   |
@@ -406,7 +439,8 @@ On the sphere at Re = 100 (see `validation/sphere-re100`):
 | `src/foam.rs`                                | OpenFOAM writer                                                                                                                                            |
 | `src/debug.rs`                               | PNG cuts and renders, VTK output                                                                                                                           |
 | `src/bvh.rs`, `src/geom.rs`, `src/inside.rs` | geometry helpers                                                                                                                                           |
-| `src/bin/hexcoremesher.rs`                   | the command-line program: the whole pipeline                                                                                                               |
+| `src/pipeline.rs`                            | the whole pipeline as one call (`pipeline::mesh`), and the sizes it would use without meshing (`pipeline::plan`)                                          |
+| `src/bin/hexcoremesher.rs`                   | the command-line program: options, reading the STL, writing the case                                                                                       |
 | `examples/`                                  | `mesh` (the same program, writing to `tests/output/`), `remesh_surface`, `stress`, and the tunnel builders `wing_in_box`, `ahmed_in_box`, `drivaer_in_box` |
 | `validation/`                                | OpenFOAM cases with reference data                                                                                                                         |
 | `tools/snapshot.py`                          | ParaView screenshots of a mesh, from the command line                                                                                                      |

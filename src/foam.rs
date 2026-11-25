@@ -74,10 +74,7 @@ pub fn write_case(case: &Path, mesh: &PolyMesh) -> std::io::Result<()> {
     header(&mut w, "polyBoundaryMesh", "boundary", None)?;
     writeln!(w, "{}\n(", mesh.patches.len())?;
     for p in &mesh.patches {
-        let kind = match p.kind {
-            PatchKind::Patch => "patch",
-            PatchKind::Wall => "wall",
-        };
+        let kind = p.kind.openfoam_type();
         writeln!(
             w,
             "    {}\n    {{\n        type            {kind};\n        nFaces          {};\n        startFace       {};\n    }}",
@@ -135,7 +132,12 @@ pub fn write_cell_kind(case: &Path, mesh: &PolyMesh, n_core: usize, n_layer: usi
     }
     writeln!(w, ");\n\nboundaryField\n{{")?;
     for p in &mesh.patches {
-        writeln!(w, "    {}\n    {{\n        type calculated;\n        value uniform 0;\n    }}", p.name)?;
+        // A constraint patch needs the field type of the same name.
+        if p.kind == PatchKind::Symmetry {
+            writeln!(w, "    {}\n    {{\n        type symmetry;\n    }}", p.name)?;
+        } else {
+            writeln!(w, "    {}\n    {{\n        type calculated;\n        value uniform 0;\n    }}", p.name)?;
+        }
     }
     writeln!(w, "}}")
 }

@@ -119,23 +119,20 @@ impl std::fmt::Display for RefineReport {
     }
 }
 
-impl SizeField {
-    /// From the exported fields of `run` (latest time that has them), for
-    /// an octree with this root cube and finest level. Cells grow in
-    /// number by about `factor`; no target goes below `min_size`.
-    ///
-    /// `refinable(point, size)` says whether the hex core can be refined at
-    /// a cell of the old mesh: not where it is carved away next to the walls
-    /// for layers and transition. Cells for which it is false take no part.
-    pub fn from_run(
-        run: &Path,
-        origin: [f64; 3],
-        root_size: f64,
-        max_level: u32,
-        min_size: f64,
-        factor: f64,
-        refinable: impl Fn([f64; 3], f64) -> bool,
-    ) -> Result<SizeField, FieldError> {
+/// The cells of a first run's mesh, as much as refinement needs of them:
+/// centre, volume and the magnitude of the velocity gradient.
+#[derive(Clone, Debug, Default)]
+pub struct CellSamples {
+    pub centres: Vec<[f64; 3]>,
+    pub volumes: Vec<f64>,
+    /// `|grad U|` per cell (the Frobenius norm of the gradient tensor).
+    pub grad_u: Vec<f64>,
+}
+
+impl CellSamples {
+    /// From the exported fields of `run`, the latest time that has `C`, `V`
+    /// and `grad(U)` (`validation/export-fields.sh` writes them).
+    pub fn from_run(run: &Path) -> Result<CellSamples, FieldError> {
         let time = latest_time_with_fields(run).ok_or_else(|| {
             FieldError::Format(format!("{}: no time directory with C, V and grad(U); run validation/export-fields.sh on it first", run.display()))
         })?;
@@ -146,9 +143,51 @@ impl SizeField {
         if c.len() != 3 * n || g.len() != 9 * n {
             return Err(FieldError::Format("C, V and grad(U) have different lengths".into()));
         }
-        let grad: Vec<f64> = (0..n).map(|i| g[9 * i..9 * i + 9].iter().map(|x| x * x).sum::<f64>().sqrt()).collect();
-        let h: Vec<f64> = v.iter().map(|&x| x.max(0.0).cbrt()).collect();
-        let usable: Vec<bool> = (0..n).map(|i| h[i] > 2.0 * min_size && refinable([c[3 * i], c[3 * i + 1], c[3 * i + 2]], h[i])).collect();
+        Ok(CellSamples {
+            centres: (0..n).map(|i| [c[3 * i], c[3 * i + 1], c[3 * i + 2]]).collect(),
+            volumes: v,
+            grad_u: (0..n).map(|i| g[9 * i..9 * i + 9].iter().map(|x| x * x).sum::<f64>().sqrt()).collect(),
+        })
+    }
+}
+
+impl SizeField {
+    /// From the exported fields of `run`; see [`SizeField::from_samples`].
+    pub fn from_run(
+        run: &Path,
+        origin: [f64; 3],
+        root_size: f64,
+        max_level: u32,
+        min_size: f64,
+        factor: f64,
+        refinable: impl Fn([f64; 3], f64) -> bool,
+    ) -> Result<SizeField, FieldError> {
+        SizeField::from_samples(&CellSamples::from_run(run)?, origin, root_size, max_level, min_size, factor, refinable)
+    }
+
+    /// From the cells of a first run, for an octree with this root cube and
+    /// finest level. Cells grow in number by about `factor`; no target goes
+    /// below `min_size`.
+    ///
+    /// `refinable(point, size)` says whether the hex core can be refined at
+    /// a cell of the old mesh: not where it is carved away next to the walls
+    /// for layers and transition. Cells for which it is false take no part.
+    pub fn from_samples(
+        cells: &CellSamples,
+        origin: [f64; 3],
+        root_size: f64,
+        max_level: u32,
+        min_size: f64,
+        factor: f64,
+        refinable: impl Fn([f64; 3], f64) -> bool,
+    ) -> Result<SizeField, FieldError> {
+        let n = cells.volumes.len();
+        if cells.centres.len() != n || cells.grad_u.len() != n {
+            return Err(FieldError::Format("cell centres, volumes and velocity gradients differ in number".into()));
+        }
+        let grad = &cells.grad_u;
+        let h: Vec<f64> = cells.volumes.iter().map(|&x| x.max(0.0).cbrt()).collect();
+        let usable: Vec<bool> = (0..n).map(|i| h[i] > 2.0 * min_size && refinable(cells.centres[i], h[i])).collect();
         // Cells for a given eps: each cell becomes (h / target)^3 cells,
         // at least the one it is. Cells hardly bigger than the finest hex,
         // and cells next to the walls, where the core is carved away for
@@ -184,7 +223,7 @@ impl SizeField {
                 continue;
             }
             report.refined_samples += 1;
-            let p = [c[3 * i], c[3 * i + 1], c[3 * i + 2]];
+            let p = cells.centres[i];
             sources.push((p, t));
             for (l, map) in levels.iter_mut().enumerate() {
                 let Some(key) = key_at(origin, root_size, l as u32, p) else { break };
@@ -270,6 +309,7 @@ pub fn read_nu(run: &Path) -> Option<f64> {
 /// first layer height from a target y+: `u_tau = sqrt(|tau_w|)` at the
 /// wall face centres (OpenFOAM's `wallShearStress` is kinematic), looked
 /// up by nearest face.
+#[derive(Clone, Debug)]
 pub struct WallShear {
     points: Vec<[f64; 3]>,
     u_tau: Vec<f64>,
@@ -297,19 +337,26 @@ impl WallShear {
             }
         }
         let mut points = Vec::new();
-        let mut u_tau = Vec::new();
+        let mut shear = Vec::new();
         for w in &walls {
             let (Some(c), Some(t)) = (read_patch_values(&time.join("C"), w, 3)?, read_patch_values(&time.join("wallShearStress"), w, 3)?) else {
                 continue;
             };
             for i in 0..c.len() / 3 {
                 points.push([c[3 * i], c[3 * i + 1], c[3 * i + 2]]);
-                u_tau.push((t[3 * i] * t[3 * i] + t[3 * i + 1] * t[3 * i + 1] + t[3 * i + 2] * t[3 * i + 2]).sqrt().sqrt());
+                shear.push([t[3 * i], t[3 * i + 1], t[3 * i + 2]]);
             }
         }
         if points.is_empty() {
             return Err(FieldError::Format(format!("{}: no wall shear stress on any wall", run.display())));
         }
+        Ok(WallShear::from_faces(points, &shear, nu))
+    }
+
+    /// From the centres of wall faces, the kinematic wall shear stress on
+    /// each (OpenFOAM's `wallShearStress`), and the kinematic viscosity.
+    pub fn from_faces(points: Vec<[f64; 3]>, shear: &[[f64; 3]], nu: f64) -> WallShear {
+        let u_tau = shear.iter().map(|t| (t[0] * t[0] + t[1] * t[1] + t[2] * t[2]).sqrt().sqrt()).collect();
         let mut lo = [f64::INFINITY; 3];
         let mut hi = [f64::NEG_INFINITY; 3];
         for p in &points {
@@ -325,7 +372,7 @@ impl WallShear {
         for (i, p) in points.iter().enumerate() {
             grid.entry(p.map(|x| (x / cell).floor() as i64)).or_default().push(i as u32);
         }
-        Ok(WallShear { points, u_tau, grid, cell, nu })
+        WallShear { points, u_tau, grid, cell, nu }
     }
 
     /// Friction velocity at the wall face nearest to `p`.
