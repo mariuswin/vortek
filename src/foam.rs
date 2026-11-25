@@ -2,7 +2,8 @@
 //!
 //! `write_case` writes `constant/polyMesh/{points,faces,owner,neighbour,
 //! boundary}`, minimal `system/{controlDict,fvSchemes,fvSolution}` (what
-//! checkMesh needs) and an empty `case.foam` for ParaView.
+//! checkMesh needs) and an empty `case.foam` for ParaView; `write_poly_mesh`
+//! writes the mesh alone, for a case set up by someone else.
 //! `write_cell_kind` adds `0/cellKind`, which kind of cell each one is,
 //! for colouring the mesh in ParaView.
 
@@ -25,9 +26,15 @@ fn create(path: &Path) -> std::io::Result<std::io::BufWriter<std::fs::File>> {
 }
 
 pub fn write_case(case: &Path, mesh: &PolyMesh) -> std::io::Result<()> {
-    let dir = case.join("constant/polyMesh");
-    std::fs::create_dir_all(&dir)?;
+    write_poly_mesh(&case.join("constant/polyMesh"), mesh)?;
     std::fs::create_dir_all(case.join("system"))?;
+    write_system_files(case)
+}
+
+/// The mesh alone: `points`, `faces`, `owner`, `neighbour` and `boundary`
+/// in `dir` (a case's `constant/polyMesh`), nothing else.
+pub fn write_poly_mesh(dir: &Path, mesh: &PolyMesh) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
 
     let note = format!(
         "nPoints:{} nCells:{} nFaces:{} nInternalFaces:{}",
@@ -82,7 +89,10 @@ pub fn write_case(case: &Path, mesh: &PolyMesh) -> std::io::Result<()> {
         )?;
     }
     writeln!(w, ")")?;
+    w.flush()
+}
 
+fn write_system_files(case: &Path) -> std::io::Result<()> {
     // Minimal system files so checkMesh and paraFoam run; never overwrite
     // what a user put there.
     let system: [(&str, &str); 3] = [
