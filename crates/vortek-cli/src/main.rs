@@ -176,6 +176,10 @@ fn check(dir: &Path) -> Result<()> {
         options.growth = g;
     }
     options.max_cell_size = case.mesh.max_cell_size.map(|l| l.0);
+    if let Some(n) = case.mesh.bare_coarsening {
+        options.advanced.bare_coarsening = n;
+        options.auto_bare_coarsening = false;
+    }
     let plan = pipeline::plan(&bounds, outside.as_ref(), &options, None).map_err(|e| fail(e.to_string()))?;
     println!(
         "geometry {:.4} m across; first layer {:.3e} m\n{}",

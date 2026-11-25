@@ -44,6 +44,17 @@ over (`manual`) or switched off (`removed`). The full design
   `C`, `V` and `grad(U)` from the run (write them with a function object),
   pass them to the mesher (`pipeline::Refinement`), mesh, set up, run.
   The same for sizing the first layer from y+.
+- **Start a new mesh from the old solution.** Measured on the sphere at
+  Re = 100 (34k-cell solution mapped onto a 62k-cell mesh with
+  `mapFields -consistent`, which handles the polyhedral meshes): 137
+  iterations from scratch, 124 from the mapped solution, a third less
+  linear-solver work, the same drag. A modest gain where the solution
+  converges quickly anyway; it should pay more where the start from
+  uniform flow is long (turbulent, separated flow), and it belongs in the
+  refinement loop. Plan: on re-meshing, keep the latest result aside
+  (`.vortek/previous`) instead of deleting it, map it at the start of the
+  next run (`mapFieldsPar` for large meshes), and skip that when the
+  patches or the physics changed.
 - **Forces and other reports** from the case (`report = ["forces"]` on a
   boundary), with reference values derived from the geometry.
 - **Results:** read fields (binary as written), extract surfaces and cuts

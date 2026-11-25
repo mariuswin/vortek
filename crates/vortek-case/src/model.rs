@@ -282,6 +282,11 @@ pub struct Mesh {
     pub layers_on: Option<Vec<String>>,
     /// The largest cell.
     pub max_cell_size: Option<Length>,
+    /// Octree levels by which walls without layers (a tunnel floor and
+    /// sides) are coarser than walls with layers: 3 makes their cells eight
+    /// times larger. Default: none for flow inside the geometry; for flow
+    /// round it, as coarse as the box allows.
+    pub bare_coarsening: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]

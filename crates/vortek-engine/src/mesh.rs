@@ -72,6 +72,10 @@ pub fn mesh(project: &Project, observer: &mut dyn Observer) -> Result<MeshSummar
         options.growth = g;
     }
     options.max_cell_size = case.mesh.max_cell_size.map(|l| l.0);
+    if let Some(n) = case.mesh.bare_coarsening {
+        options.advanced.bare_coarsening = n;
+        options.auto_bare_coarsening = false;
+    }
 
     input.layer_parts = match &case.mesh.layers_on {
         Some(patterns) => {
