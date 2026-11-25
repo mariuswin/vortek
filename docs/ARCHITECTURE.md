@@ -236,19 +236,31 @@ with resource limits. OpenFOAM's system operations are disabled by default.
 
 ## Mesher integration
 
-The mesher's pipeline currently lives in its command-line program. Vortek needs it as a library
-call, which belongs in the mesher's own repository:
+The mesher is a library with one entry point, `hexcoremesher::pipeline` (in the mesher's own
+repository); its command line is a thin layer over it.
 
-- **One library call:** settings, parts and domain in; a mesh and a report out. Each part has a
-  name, whether it gets layers and a patch type; the domain is either inside the surface or a box
-  around it.
-- **A progress observer and cancellation.**
-- **Structured errors** with locations, so the client can show them in 3D: a leak in the surface,
-  layers that cannot be made valid, several disconnected fluid regions (today only the one holding
-  the fluid point is meshed).
-- **Refinement input in memory:** a target size, or `grad U` per cell, from the previous run's
-  fields as Vortek reads them, instead of exported text files. The indicator logic stays as it is.
-- **Patch types from the caller** instead of guessed ones.
+- **`pipeline::mesh(input, workdir, observer)`:** the surface with its parts, the domain (inside
+  the surface, or a box around it) and the options go in. The mesh, the derived sizes, the report
+  of each step and the quality numbers come out.
+- **An `Observer`** sees each step start and end, gets the report lines the command line prints,
+  and can cancel between steps.
+- **Patch types per part** (`patch`, `wall`, `symmetry`) from the caller. Parts not named are
+  guessed.
+- **Refinement and y+ input in memory:** per cell of the previous run, its centre, volume and
+  `|grad U|`, and the wall shear stress per wall face, as Vortek reads them from the run. The
+  indicator logic stays in the mesher.
+- **`pipeline::plan`:** the settings and derived sizes for a bounding box without meshing. It
+  touches no files, threads or processes, so the client can call it on every keystroke, in the
+  browser too.
+- **Errors:** a `MeshError` enum. A leak in the surface carries the point the flood fill escaped
+  to.
+
+Still missing in the mesher:
+
+- errors with locations for layers that cannot be made valid (its layer report has counts, not
+  places);
+- a warning when the surface holds several separate fluid regions (only the one holding the fluid
+  point is meshed).
 
 In the product the mesher still runs as a child process, because it calls TetGen as an external
 program and is beta software. An own tet mesher will replace TetGen in both the open-source and the
