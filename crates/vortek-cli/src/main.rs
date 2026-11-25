@@ -1,0 +1,269 @@
+//! `vortek`: a case from the command line.
+//!
+//!     vortek init <dir> <stl...> [--around F]   start a case
+//!     vortek check [dir]                        read case.toml, show the sizes
+//!     vortek mesh [dir]                         mesh the geometry
+//!     vortek setup [dir] [--force]              write the OpenFOAM set-up
+//!     vortek run [dir]                          run the solver
+//!     vortek all [dir] [--force]                mesh, set up and run
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+use clap::{Parser, Subcommand};
+use hexcoremesher::pipeline::{self, Options, Outside, Print};
+use vortek_case::{Around, Boundary};
+use vortek_engine::{EngineError, Progress, Project, WriteReport, geometry, mesh, run, setup};
+
+#[derive(Parser)]
+#[command(name = "vortek", version, about = "CFD on OpenFOAM: mesh, set up and run a case described in its case.toml")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Start a case: a folder with the geometry and a case.toml to fill in.
+    Init {
+        dir: PathBuf,
+        /// STL files (plain or gzipped); they are copied into the case.
+        #[arg(required = true)]
+        geometry: Vec<PathBuf>,
+        /// Flow round the geometry, in a box this many times its size.
+        #[arg(long)]
+        around: Option<f64>,
+    },
+    /// Read case.toml, list the patches and the sizes the mesher derives.
+    Check {
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+    },
+    /// Mesh the geometry into constant/polyMesh.
+    Mesh {
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+    },
+    /// Write fields, physics and numerics for the mesh.
+    Setup {
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+        /// Also replace files that were changed by hand.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Run the solver.
+    Run {
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+    },
+    /// Mesh, set up and run.
+    All {
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+        /// Also replace files that were changed by hand.
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+fn main() -> ExitCode {
+    let result = match Cli::parse().command {
+        Command::Init { dir, geometry, around } => init(&dir, &geometry, around),
+        Command::Check { dir } => check(&dir),
+        Command::Mesh { dir } => do_mesh(&dir),
+        Command::Setup { dir, force } => do_setup(&dir, force),
+        Command::Run { dir } => do_run(&dir),
+        Command::All { dir, force } => do_mesh(&dir).and_then(|()| do_setup(&dir, force)).and_then(|()| do_run(&dir)),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+type Result<T> = std::result::Result<T, EngineError>;
+
+fn fail(m: impl Into<String>) -> EngineError {
+    EngineError::Message(m.into())
+}
+
+fn init(dir: &Path, files: &[PathBuf], around: Option<f64>) -> Result<()> {
+    if dir.join(vortek_engine::CASE_FILE).exists() {
+        return Err(fail(format!("{} already has a case.toml", dir.display())));
+    }
+    let geo = dir.join("geometry");
+    std::fs::create_dir_all(&geo).map_err(|e| fail(format!("{}: {e}", geo.display())))?;
+    let mut paths = Vec::new();
+    let mut parts = Vec::new();
+    for f in files {
+        let name = f.file_name().ok_or_else(|| fail(format!("{} is not a file", f.display())))?;
+        parts.extend(geometry::parts_in_file(f)?);
+        std::fs::copy(f, geo.join(name)).map_err(|e| fail(format!("{}: {e}", f.display())))?;
+        paths.push(format!("\"geometry/{}\"", name.to_string_lossy()));
+    }
+    let mut t = String::from(
+        "# A Vortek case. Values take units (\"40 m/s\", \"2 mm\"); plain numbers are SI.\n\
+         # Every solid of an STL file is a patch; a file with one solid gives a patch\n\
+         # named after the file.\n\n",
+    );
+    t += &format!("[geometry]\nfiles = [{}]\n\n", paths.join(", "));
+    if let Some(f) = around {
+        t += &format!(
+            "[domain]\n# Flow round the geometry, in a box {f} times its size, its sides the patches\n# box_xmin ... box_zmax.\naround = {{ factor = {f} }}\n\n"
+        );
+    }
+    t += "[mesh]\n# first_layer_height = \"1 mm\"      # default: 1/250 of the geometry\n\n";
+    t += "[physics]\ntime = \"steady\"                     # or \"transient\" (then end_time in [run])\nturbulence = \"kOmegaSST\"            # or \"laminar\", \"kEpsilon\"\nfluid = \"air\"                       # or \"water\", or { density = ..., viscosity = ... }\n\n";
+    t += "# One table per patch, or per pattern such as \"box_*\". Types: wall, slip,\n# symmetry, velocity-inlet, pressure-outlet, freestream.\n";
+    if around.is_some() {
+        t += "[boundary.box_xmin]\ntype = \"velocity-inlet\"\nvelocity = \"(10 0 0) m/s\"\n\n[boundary.box_xmax]\ntype = \"pressure-outlet\"\n\n[boundary.\"box_*\"]\ntype = \"slip\"\n\n";
+    }
+    for p in &parts {
+        t += &format!("[boundary.{}]\ntype = \"wall\"\n\n", toml_key(p));
+    }
+    t += "[run]\niterations = 1000\n";
+    let path = dir.join(vortek_engine::CASE_FILE);
+    std::fs::write(&path, t).map_err(|e| fail(format!("{}: {e}", path.display())))?;
+    println!("wrote {} with the patches {}", path.display(), parts.join(", "));
+    if around.is_none() {
+        println!("the flow is inside the geometry: set the inlets and outlets in case.toml");
+    }
+    Ok(())
+}
+
+/// A key as TOML wants it: bare if it can be, quoted if not.
+fn toml_key(k: &str) -> String {
+    if !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        k.to_owned()
+    } else {
+        format!("\"{}\"", k.replace('\\', "\\\\").replace('"', "\\\""))
+    }
+}
+
+fn check(dir: &Path) -> Result<()> {
+    let project = Project::open(dir)?;
+    let case = project.case();
+    for p in case.problems() {
+        println!("problem: {p}");
+    }
+    let g = geometry::load(&project)?;
+    let mut parts = g.part_names.clone();
+    if case.domain.around.is_some() {
+        parts.extend(vortek_engine::mesh::BOX_SIDES.iter().map(|s| (*s).to_owned()));
+    }
+    println!("patches:");
+    for p in &parts {
+        match case.boundary_for(p) {
+            Some((key, b)) => println!("  {p:<20} {} (from [boundary.{key}])", describe(b)),
+            None => println!("  {p:<20} no boundary condition yet"),
+        }
+    }
+    let bounds = g.surface.bbox().ok_or_else(|| fail("the geometry has no triangles"))?;
+    let outside = case.domain.around.as_ref().map(|a| match a {
+        Around::Factor(f) => Outside::Factor(*f),
+        Around::Box { min, max } => Outside::Corners(min.0, max.0),
+    });
+    let mut options = Options { first_layer_height: case.mesh.first_layer_height.map(|l| l.0), ..Options::default() };
+    if let Some(n) = case.mesh.layers {
+        options.layers = n;
+    }
+    if let Some(g) = case.mesh.layer_growth {
+        options.growth = g;
+    }
+    options.max_cell_size = case.mesh.max_cell_size.map(|l| l.0);
+    let plan = pipeline::plan(&bounds, outside.as_ref(), &options, None).map_err(|e| fail(e.to_string()))?;
+    println!(
+        "geometry {:.4} m across; first layer {:.3e} m\n{}",
+        bounds.size(),
+        plan.settings.first_layer_height,
+        plan.sizing
+    );
+    Ok(())
+}
+
+fn describe(b: &Boundary) -> String {
+    match b {
+        Boundary::Wall => "wall".into(),
+        Boundary::Slip => "slip".into(),
+        Boundary::Symmetry => "symmetry".into(),
+        Boundary::VelocityInlet { inflow, .. } => format!("velocity-inlet, {inflow:?}"),
+        Boundary::PressureOutlet { pressure } => format!("pressure-outlet, {pressure} Pa"),
+        Boundary::Freestream { velocity, .. } => format!("freestream, {velocity:?} m/s"),
+    }
+}
+
+fn do_mesh(dir: &Path) -> Result<()> {
+    let project = Project::open(dir)?;
+    let started = Instant::now();
+    let m = mesh(&project, &mut Print)?;
+    println!(
+        "\nmesh: {} cells ({} hex, {} layer, {} polyhedra), non-orthogonality max {:.1} deg, skewness max {:.2}{}",
+        m.cells,
+        m.hexes,
+        m.layer_cells,
+        m.polyhedra,
+        m.max_non_ortho_deg,
+        m.max_skewness,
+        if m.bad_pyramids > 0 { format!(", {} failed face pyramids", m.bad_pyramids) } else { String::new() }
+    );
+    let patches: Vec<String> = m.patches.iter().map(|(n, k)| format!("{n} ({k})")).collect();
+    println!("patches: {}", patches.join(", "));
+    if !m.removed_results.is_empty() {
+        println!("removed the results of the old mesh: {}", m.removed_results.join(", "));
+    }
+    println!("written to {} in {:.1?}", project.path("constant/polyMesh").display(), started.elapsed());
+    Ok(())
+}
+
+fn do_setup(dir: &Path, force: bool) -> Result<()> {
+    let project = Project::open(dir)?;
+    let r: WriteReport = setup(&project, force)?;
+    let list = |what: &str, files: &[String]| {
+        if !files.is_empty() {
+            println!("{what}: {}", files.join(", "));
+        }
+    };
+    list("written", &r.written);
+    list("unchanged", &r.unchanged);
+    list("handed over in case.toml, left alone", &r.manual);
+    list("removed in case.toml, not written", &r.removed);
+    if !r.kept.is_empty() {
+        println!("changed by hand, kept as they are: {}", r.kept.join(", "));
+        println!(
+            "  (vortek setup --force replaces them; to keep a change through every set-up, put it in\n   [openfoam.overrides.\"<file>\"] in case.toml, e.g. \"relaxationFactors/equations/U\" = \"0.5\")"
+        );
+    }
+    Ok(())
+}
+
+fn do_run(dir: &Path) -> Result<()> {
+    let project = Project::open(dir)?;
+    let mut last_print: Option<Instant> = None;
+    let mut shown = String::new();
+    let mut show = |p: &Progress| {
+        if last_print.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+            return;
+        }
+        last_print = Some(Instant::now());
+        shown = line(p);
+        println!("{shown}");
+    };
+    let r = run(&project, &mut show)?;
+    // The last step, unless it was the last one shown.
+    if line(&r.last) != shown {
+        println!("{}", line(&r.last));
+    }
+    println!("{} finished on {} process(es); log: {}", r.solver, r.processes, r.log.display());
+    Ok(())
+}
+
+/// `time 120  Ux 1.2e-3  p 4.5e-2 ...`
+fn line(p: &Progress) -> String {
+    let res: Vec<String> = p.residuals.iter().map(|(f, r)| format!("{f} {r:.2e}")).collect();
+    format!("time {:<8} {}", p.time, res.join("  "))
+}

@@ -6,13 +6,40 @@ out, from a small native client (also in the browser) and a command line.
 Early development. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) describes
 the design and the decisions behind it.
 
+## Trying it
+
+```
+cargo build --release
+vortek init mycase body.stl --around 4     # a folder with the geometry and a case.toml
+# fill in case.toml: boundary conditions, fluid, first layer height
+vortek check mycase                        # patches, conditions, the sizes the mesher derives
+vortek all mycase                          # mesh, set up, run
+```
+
+`vortek mesh`, `vortek setup` and `vortek run` do the steps one by one.
+Meshing needs TetGen on the `PATH`. Running needs OpenFOAM (ESI,
+openfoam.com): its solvers on the `PATH`, or the `openfoam` launcher.
+The case folder is a plain OpenFOAM case; open `case.foam` in ParaView.
+
+Files Vortek generated and you changed by hand are kept as they are
+(`vortek setup --force` replaces them). To make a change that lasts
+through every set-up, put it in `case.toml`:
+
+```toml
+[openfoam.overrides."system/fvSolution"]
+"relaxationFactors/equations/U" = "0.7"
+```
+
 ## Layout
 
 | path | contents |
 |---|---|
-| `crates/vortek-foam` | OpenFOAM input and output; so far a lossless dictionary parser and editor |
+| `crates/vortek-foam` | OpenFOAM input and output: a lossless dictionary parser and editor, a dictionary writer, the patch list of a mesh |
 | `crates/vortek-case` | the case model: `case.toml` read and edited without losing comments, values with units, boundary conditions in physical terms |
+| `crates/vortek-engine` | the pipeline: geometry, meshing through the poly-hexcore mesher, the OpenFOAM set-up, keeping hand edits, running the solver |
+| `crates/vortek-cli` | the `vortek` command |
 | `docs/ARCHITECTURE.md` | the design |
+| `docs/TODO.md` | what is planned next |
 
 ## Building
 

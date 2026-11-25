@@ -614,12 +614,12 @@ impl Case {
     }
 }
 
-pub(crate) fn is_pattern(key: &str) -> bool {
+pub fn is_pattern(key: &str) -> bool {
     key.contains(['*', '?'])
 }
 
-/// `*` matches any run of characters, `?` any one.
-pub(crate) fn glob(pattern: &str, text: &str) -> bool {
+/// Does `pattern` match `text`? `*` matches any run of characters, `?` any one.
+pub fn glob(pattern: &str, text: &str) -> bool {
     let (p, t): (Vec<char>, Vec<char>) = (pattern.chars().collect(), text.chars().collect());
     // Classic backtracking over the last `*`.
     let (mut i, mut j, mut star, mut mark) = (0, 0, None, 0);

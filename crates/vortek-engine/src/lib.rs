@@ -1,0 +1,114 @@
+//! The Vortek pipeline: a case folder with a `case.toml` and its geometry
+//! goes in; a mesh, an OpenFOAM set-up and a run come out.
+//!
+//! - [`mesh()`]: the geometry meshed with the poly-hexcore mesher, written
+//!   to `constant/polyMesh`.
+//! - [`setup()`]: fields, physics and numerics for the mesh's patches,
+//!   from the case's physics and boundary conditions.
+//! - [`run()`]: the solver, through the OpenFOAM installation found.
+//!
+//! The generated files are plain OpenFOAM and run without Vortek. Files
+//! edited by hand are kept: see [`tracking`].
+
+pub mod geometry;
+pub mod mesh;
+pub mod physics;
+pub mod run;
+pub mod tracking;
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+pub use mesh::{MeshSummary, mesh};
+pub use run::{Progress, RunReport, run};
+pub use tracking::WriteReport;
+use vortek_case::{Case, CaseError, CaseFile};
+
+/// The name of the case file in a case folder.
+pub const CASE_FILE: &str = "case.toml";
+
+#[derive(Debug)]
+pub enum EngineError {
+    /// `case.toml` is missing or not valid.
+    Case {
+        path: PathBuf,
+        error: CaseError,
+    },
+    Io {
+        path: PathBuf,
+        error: std::io::Error,
+    },
+    /// Anything else, said in words.
+    Message(String),
+}
+
+impl fmt::Display for EngineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EngineError::Case { path, error } => write!(f, "{}: {error}", path.display()),
+            EngineError::Io { path, error } => write!(f, "{}: {error}", path.display()),
+            EngineError::Message(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for EngineError {}
+
+pub(crate) fn io(path: &Path) -> impl FnOnce(std::io::Error) -> EngineError + '_ {
+    move |error| EngineError::Io { path: path.to_owned(), error }
+}
+
+pub(crate) fn message(m: impl Into<String>) -> EngineError {
+    EngineError::Message(m.into())
+}
+
+/// A case folder and its `case.toml`.
+#[derive(Clone, Debug)]
+pub struct Project {
+    pub dir: PathBuf,
+    pub file: CaseFile,
+}
+
+impl Project {
+    pub fn open(dir: impl AsRef<Path>) -> Result<Project, EngineError> {
+        let dir = dir.as_ref().to_owned();
+        let path = dir.join(CASE_FILE);
+        let text = std::fs::read_to_string(&path).map_err(io(&path))?;
+        let file = CaseFile::parse(&text).map_err(|error| EngineError::Case { path, error })?;
+        Ok(Project { dir, file })
+    }
+
+    pub fn case(&self) -> &Case {
+        self.file.case()
+    }
+
+    /// The folder's name.
+    pub fn name(&self) -> String {
+        let dir = std::fs::canonicalize(&self.dir).unwrap_or_else(|_| self.dir.clone());
+        dir.file_name().map_or_else(|| "case".into(), |n| n.to_string_lossy().into_owned())
+    }
+
+    pub fn path(&self, relative: impl AsRef<Path>) -> PathBuf {
+        self.dir.join(relative)
+    }
+}
+
+/// Fields, physics and numerics for the case's mesh, written to the case
+/// folder; files edited by hand are kept unless `force`.
+pub fn setup(project: &Project, force: bool) -> Result<WriteReport, EngineError> {
+    let boundary = project.path("constant/polyMesh/boundary");
+    let text = std::fs::read_to_string(&boundary)
+        .map_err(|_| message(format!("no mesh in {}: mesh the case first", project.dir.display())))?;
+    let patches =
+        vortek_foam::boundary::read_boundary(&text).map_err(|e| message(format!("{}: {e}", boundary.display())))?;
+    let geometry = geometry::load(project)?;
+    let bounds = geometry.surface.bbox().ok_or_else(|| message("the geometry has no triangles"))?;
+    let files = physics::files(project.case(), &patches, &bounds)?;
+    let report = tracking::write_files(&project.dir, &files, &project.case().openfoam, force)?;
+    // ParaView opens a case through an empty marker file.
+    let marker = project.path("case.foam");
+    if !marker.exists() {
+        std::fs::write(&marker, "").map_err(io(&marker))?;
+    }
+    Ok(report)
+}

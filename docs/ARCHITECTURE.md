@@ -54,19 +54,16 @@ typing is instant in the browser too.
 
 ## Components
 
-The crates of this workspace. `vortek-foam` (its dictionary part) and `vortek-case` exist; the rest
-are planned.
+The crates of this workspace:
 
 | Crate | Contents |
 |---|---|
-| `vortek-foam` | OpenFOAM input and output: a lossless dictionary parser and editor (built), dictionary writer, readers for `polyMesh` and fields, the case generator (the foamer port). |
+| `vortek-foam` | OpenFOAM input and output: a lossless dictionary parser and editor, a dictionary writer, the patch list of a mesh (built). Readers for `polyMesh` and fields are planned. |
 | `vortek-case` | The case model: `case.toml`, validation, units, the high-level boundary conditions. Saving keeps the user's comments and layout (built). |
-| `vortek-physics` | Templates that turn the case model into OpenFOAM fields, schemes and solution settings. |
-| `vortek-engine` | Pipeline stages, caching, the generation manifest and edit tracking, the command and event protocol. |
-| `vortek-run` | Running jobs: local processes, containers, later remote machines. Log parsing and residuals. |
-| `vortek-server` | `vortek serve`: the engine behind a WebSocket, single user. This is the self-hosted mode. |
-| `vortek-client` | The egui application, native and WebAssembly. |
-| `vortek-cli` | The `vortek` command. |
+| `vortek-engine` | The pipeline (built): geometry, meshing through the mesher library, the physics template (incompressible, one region) that turns the case model into OpenFOAM files, keeping hand edits, running the solver with live residuals. Planned: stage caching, the command and event protocol. The physics template may become a crate of its own when there are several. |
+| `vortek-cli` | The `vortek` command (built): `init`, `check`, `mesh`, `setup`, `run`, `all`. |
+| `vortek-server` | `vortek serve`: the engine behind a WebSocket, single user. This is the self-hosted mode (planned). |
+| `vortek-client` | The egui application, native and WebAssembly (planned). |
 
 Separate repositories:
 
@@ -104,7 +101,7 @@ report = ["forces"]
 ```
 
 - **Boundary conditions are high level** ("velocity inlet", "pressure outlet", "wall", "slip").
-  `vortek-physics` turns them into the per-field OpenFOAM conditions.
+  The physics template turns them into the per-field OpenFOAM conditions.
 - **Values carry units.** foamer's unit parsing survives as value syntax (`"10 l/min"`,
   `"0.3 m3/h"`, `"20 C"`).
 - **Vortek never deletes or moves the user's geometry files.**
@@ -136,7 +133,14 @@ patches made during meshing (region interfaces, AMI pairs) do not exist in the i
 
 ## Manual edits
 
-Experts may edit any generated file, and those edits must survive. The mechanism:
+Experts may edit any generated file, and those edits must survive.
+
+**Built so far (the simple version):** Vortek keeps a hash of every file it wrote. A file changed
+since is kept as it is and reported (`vortek setup --force` replaces it). Overrides in `case.toml`
+are applied on every set-up, and files can be handed over (`manual`) or switched off (`removed`).
+The rest of the design below is planned ([TODO.md](TODO.md)).
+
+The full mechanism:
 
 1. **Record what was written.** Every generation writes `.vortek/manifest` with each generated
    file's path and the hash of its content. It also keeps a copy of that content as the reference.

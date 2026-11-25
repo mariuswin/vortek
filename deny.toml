@@ -26,3 +26,9 @@ multiple-versions = "warn"
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+
+# The mesher is GPL in its own repository, and owned by Vortek's author,
+# who uses it here under the owner's rights.
+[[licenses.exceptions]]
+name = "hexcoremesher"
+allow = ["GPL-3.0-or-later"]
