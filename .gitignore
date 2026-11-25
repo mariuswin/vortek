@@ -1,0 +1,6 @@
+/target
+# Sibling projects with their own repositories.
+/hexcoremesher/
+/foamerGo/
+# Agent session transcripts.
+.agent-shell/
