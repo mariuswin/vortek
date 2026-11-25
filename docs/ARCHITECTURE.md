@@ -54,12 +54,13 @@ typing is instant in the browser too.
 
 ## Components
 
-Planned crates in this workspace. Only `vortek-foam` exists so far.
+The crates of this workspace. `vortek-foam` (its dictionary part) and `vortek-case` exist; the rest
+are planned.
 
 | Crate | Contents |
 |---|---|
 | `vortek-foam` | OpenFOAM input and output: a lossless dictionary parser and editor (built), dictionary writer, readers for `polyMesh` and fields, the case generator (the foamer port). |
-| `vortek-case` | The case model: `case.toml`, validation, units, the high-level boundary conditions. Saving keeps the user's comments and layout. |
+| `vortek-case` | The case model: `case.toml`, validation, units, the high-level boundary conditions. Saving keeps the user's comments and layout (built). |
 | `vortek-physics` | Templates that turn the case model into OpenFOAM fields, schemes and solution settings. |
 | `vortek-engine` | Pipeline stages, caching, the generation manifest and edit tracking, the command and event protocol. |
 | `vortek-run` | Running jobs: local processes, containers, later remote machines. Log parsing and residuals. |

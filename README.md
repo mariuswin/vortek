@@ -11,6 +11,7 @@ the design and the decisions behind it.
 | path | contents |
 |---|---|
 | `crates/vortek-foam` | OpenFOAM input and output; so far a lossless dictionary parser and editor |
+| `crates/vortek-case` | the case model: `case.toml` read and edited without losing comments, values with units, boundary conditions in physical terms |
 | `docs/ARCHITECTURE.md` | the design |
 
 ## Building
