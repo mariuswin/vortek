@@ -44,6 +44,18 @@ volume term in the quality pass, are the two ideas not tried yet.
 
 ## Open, roughly by payoff
 
+- **Refinement from a solution fails on the Ahmed body** (found through
+  Vortek, which passes the run's fields in memory at full precision): a
+  492k-cell mesh (`ahmed25_box 0.002 --layers body,stilts
+  --bare-coarsening 3`), its k-omega SST solution after 3000 iterations,
+  refined by factors 1.8, 2 and 2.5, stops in TetGen with "the input
+  surface mesh contains self-intersections"; 2.2 meshes at 98.5 degrees
+  non-orthogonality; 1.5 gives 632k cells at 68.3 degrees and passes
+  checkMesh. The same solution exported as ascii (`--refine-from`, six
+  digits) gets through at 2 (695k cells, 3 failed face pyramids), so the
+  outcome turns on small differences in the size field. Probably where
+  the refined core meets the layer top or the coarse floor.
+
 - **The stress test** (`examples/stress.rs`, `tools/stress.sh`, README
   "Stress test"). Seed 1, 36 cases: 20 pass, 12 fail `checkMesh`, 4 stop
   with an error (`--layer-offset smooth`: 23, 8, 5; with
