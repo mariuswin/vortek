@@ -22,7 +22,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 pub use mesh::{MeshSummary, mesh};
-pub use run::{Progress, RunReport, run};
+pub use run::{Progress, RunReport, run, run_with};
 pub use tracking::WriteReport;
 use vortek_case::{Case, CaseError, CaseFile};
 

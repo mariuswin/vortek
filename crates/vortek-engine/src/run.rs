@@ -13,6 +13,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use vortek_foam::dict::Document;
 
@@ -108,6 +109,7 @@ pub(crate) fn run_logged(
     application: &str,
     args: &[&str],
     append: bool,
+    cancel: Option<&AtomicBool>,
     mut each_line: impl FnMut(&str),
 ) -> Result<PathBuf, EngineError> {
     let log_path = dir.join(format!("log.{log_name}"));
@@ -137,6 +139,11 @@ pub(crate) fn run_logged(
             let line = line.map_err(io(&log_path))?;
             writeln!(log, "{line}").map_err(io(&log_path))?;
             each_line(&line);
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(message(format!("{application} stopped")));
+            }
         }
     }
     let status = child.wait().map_err(|e| message(format!("{application}: {e}")))?;
@@ -182,6 +189,11 @@ pub(crate) fn read_dict(path: &Path) -> Result<Document, EngineError> {
 
 /// Runs the case's solver on its set-up; `progress` sees every time step.
 pub fn run(project: &Project, progress: &mut dyn FnMut(&Progress)) -> Result<RunReport, EngineError> {
+    run_with(project, progress, &AtomicBool::new(false))
+}
+
+/// [`run`], stopped (the solver killed) when `cancel` is set.
+pub fn run_with(project: &Project, progress: &mut dyn FnMut(&Progress), cancel: &AtomicBool) -> Result<RunReport, EngineError> {
     let dir = &project.dir;
     if !dir.join("constant/polyMesh/boundary").is_file() {
         return Err(message("no mesh: mesh the case first"));
@@ -220,12 +232,12 @@ pub fn run(project: &Project, progress: &mut dyn FnMut(&Progress)) -> Result<Run
         };
         if processes > 1 {
             if resumed_from.is_none() {
-                run_logged(&launcher, dir, "decomposePar", "decomposePar", &["-force"], false, |_| {})?;
+                run_logged(&launcher, dir, "decomposePar", "decomposePar", &["-force"], false, Some(cancel), |_| {})?;
             }
             let np = processes.to_string();
             let args = ["-np", &np, &solver, "-parallel"];
-            let log = run_logged(&launcher, dir, &solver, "mpirun", &args, resumed_from.is_some(), &mut each_line)?;
-            run_logged(&launcher, dir, "reconstructPar", "reconstructPar", &["-latestTime"], false, |_| {})?;
+            let log = run_logged(&launcher, dir, &solver, "mpirun", &args, resumed_from.is_some(), Some(cancel), &mut each_line)?;
+            run_logged(&launcher, dir, "reconstructPar", "reconstructPar", &["-latestTime"], false, Some(cancel), |_| {})?;
             // The results are whole again; the pieces are only in the way.
             if let Ok(entries) = std::fs::read_dir(dir) {
                 for e in entries.flatten() {
@@ -236,7 +248,7 @@ pub fn run(project: &Project, progress: &mut dyn FnMut(&Progress)) -> Result<Run
             }
             log
         } else {
-            run_logged(&launcher, dir, &solver, &solver, &[], resumed_from.is_some(), &mut each_line)?
+            run_logged(&launcher, dir, &solver, &solver, &[], resumed_from.is_some(), Some(cancel), &mut each_line)?
         }
     };
     // The last step ends with the solver, not with a new step.

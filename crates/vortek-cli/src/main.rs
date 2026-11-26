@@ -14,8 +14,8 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
-use hexcoremesher::pipeline::{self, Options, Outside, Print};
-use vortek_case::{Around, Boundary};
+use hexcoremesher::pipeline::Print;
+use vortek_case::Boundary;
 use vortek_engine::{EngineError, Progress, Project, WriteReport, geometry, mesh, run, setup};
 
 #[derive(Parser)]
@@ -193,23 +193,7 @@ fn check(dir: &Path) -> Result<()> {
         }
     }
     let bounds = g.surface.bbox().ok_or_else(|| fail("the geometry has no triangles"))?;
-    let outside = case.domain.around.as_ref().map(|a| match a {
-        Around::Factor(f) => Outside::Factor(*f),
-        Around::Box { min, max } => Outside::Corners(min.0, max.0),
-    });
-    let mut options = Options { first_layer_height: case.mesh.first_layer_height.map(|l| l.0), ..Options::default() };
-    if let Some(n) = case.mesh.layers {
-        options.layers = n;
-    }
-    if let Some(g) = case.mesh.layer_growth {
-        options.growth = g;
-    }
-    options.max_cell_size = case.mesh.max_cell_size.map(|l| l.0);
-    if let Some(n) = case.mesh.bare_coarsening {
-        options.advanced.bare_coarsening = n;
-        options.auto_bare_coarsening = false;
-    }
-    let plan = pipeline::plan(&bounds, outside.as_ref(), &options, None).map_err(|e| fail(e.to_string()))?;
+    let plan = vortek_engine::mesh::plan(case, &bounds)?;
     println!(
         "geometry {:.4} m across; first layer {:.3e} m\n{}",
         bounds.size(),

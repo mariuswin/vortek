@@ -208,6 +208,21 @@ fn force_reports() {
 }
 
 #[test]
+fn set_table_changes_values_that_belong_together() {
+    let mut f = CaseFile::parse(AHMED).unwrap();
+    // A wall becomes an inlet: type and velocity in one step.
+    f.set_table(&["boundary", "floor"], &[("type", "velocity-inlet".into()), ("velocity", "3 m/s".into())]).unwrap();
+    assert!(matches!(f.case().boundaries["floor"], Boundary::VelocityInlet { inflow: Inflow::Speed(3.0), .. }));
+    // An inlet without velocity is refused, and nothing changes.
+    let before = f.to_string();
+    assert!(f.set_table(&["boundary", "floor"], &[("type", "velocity-inlet".into())]).is_err());
+    assert_eq!(f.to_string(), before);
+    // A new table for a part that only a pattern covered.
+    f.set_table(&["boundary", "body"], &[("type", "slip".into())]).unwrap();
+    assert_eq!(f.case().boundary_for("body"), Some(("body", &Boundary::Slip)));
+}
+
+#[test]
 fn globs() {
     assert!(glob("*", ""));
     assert!(glob("box_*", "box_xmin"));

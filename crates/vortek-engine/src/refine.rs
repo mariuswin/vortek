@@ -169,7 +169,7 @@ pub fn refine(
     } else {
         "(writeCellCentres writeCellVolumes grad(U))"
     };
-    run_logged(&launcher, dir, "export", &solver, &["-postProcess", "-latestTime", "-funcs", funcs], false, |_| {})?;
+    run_logged(&launcher, dir, "export", &solver, &["-postProcess", "-latestTime", "-funcs", funcs], false, None, |_| {})?;
 
     // 2. Read it.
     let t = dir.join(&time);
@@ -196,6 +196,7 @@ pub fn refine(
             "mapFields",
             &[PREVIOUS, "-consistent", "-sourceTime", "latestTime"],
             false,
+            None,
             |_| {},
         )?;
         let fields: Vec<String> = std::fs::read_dir(dir.join("0"))

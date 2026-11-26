@@ -46,6 +46,28 @@ fn kind_of(boundary: &Boundary) -> PatchKind {
     }
 }
 
+/// The settings and derived sizes the mesher will use for the case's
+/// geometry, which has these bounds: quick, without meshing.
+pub fn plan(case: &vortek_case::Case, bounds: &hexcoremesher::Aabb) -> Result<pipeline::Plan, EngineError> {
+    let outside = case.domain.around.as_ref().map(|a| match a {
+        Around::Factor(f) => Outside::Factor(*f),
+        Around::Box { min, max } => Outside::Corners(min.0, max.0),
+    });
+    let mut options = pipeline::Options { first_layer_height: case.mesh.first_layer_height.map(|l| l.0), ..Default::default() };
+    if let Some(n) = case.mesh.layers {
+        options.layers = n;
+    }
+    if let Some(g) = case.mesh.layer_growth {
+        options.growth = g;
+    }
+    options.max_cell_size = case.mesh.max_cell_size.map(|l| l.0);
+    if let Some(n) = case.mesh.bare_coarsening {
+        options.advanced.bare_coarsening = n;
+        options.auto_bare_coarsening = false;
+    }
+    pipeline::plan(bounds, outside.as_ref(), &options, None).map_err(|e| message(e.to_string()))
+}
+
 pub fn mesh(project: &Project, observer: &mut dyn Observer) -> Result<MeshSummary, EngineError> {
     mesh_with(project, observer, None, None)
 }

@@ -134,6 +134,32 @@ impl CaseFile {
         })
     }
 
+    /// Replaces the table at `keys` by one with `entries`, in one step, so
+    /// that values that only make sense together (a boundary's type and
+    /// its velocity) change together. Comments in front of the table stay.
+    pub fn set_table(&mut self, keys: &[&str], entries: &[(&str, Value)]) -> Result<(), CaseError> {
+        let Some((last, parents)) = keys.split_last() else {
+            return Err(CaseError { message: "no keys given".into(), line: None, column: None });
+        };
+        self.change(|doc| {
+            let parent = table_at(doc.as_table_mut(), parents)?;
+            let mut table = match parent.get(last).and_then(Item::as_table) {
+                Some(old) => {
+                    let mut t = old.clone();
+                    t.clear();
+                    t
+                }
+                None => Table::new(),
+            };
+            table.set_implicit(false);
+            for (k, v) in entries {
+                table.insert(k, Item::Value(v.clone()));
+            }
+            parent.insert(last, Item::Table(table));
+            Ok(())
+        })
+    }
+
     /// Removes a value or table by its keys; returns whether it was there.
     pub fn remove_value(&mut self, keys: &[&str]) -> Result<bool, CaseError> {
         let mut found = false;
