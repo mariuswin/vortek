@@ -40,25 +40,18 @@ over (`manual`) or switched off (`removed`). The full design
   what changed.
 - **Run the mesher in a child process** (a hidden `vortek` subcommand),
   for crash isolation and cancelling; today it runs inside `vortek`.
-- **Refinement from a solution as one command** (`vortek refine`): read
-  `C`, `V` and `grad(U)` from the run (write them with a function object),
-  pass them to the mesher (`pipeline::Refinement`), mesh, set up, run.
-  The same for sizing the first layer from y+.
-- **Start a new mesh from the old solution.** Measured on the sphere at
-  Re = 100 (34k-cell solution mapped onto a 62k-cell mesh with
-  `mapFields -consistent`, which handles the polyhedral meshes): 137
-  iterations from scratch, 124 from the mapped solution, a third less
-  linear-solver work, the same drag. A modest gain where the solution
-  converges quickly anyway; it should pay more where the start from
-  uniform flow is long (turbulent, separated flow), and it belongs in the
-  refinement loop. Plan: on re-meshing, keep the latest result aside
-  (`.vortek/previous`) instead of deleting it, map it at the start of the
-  next run (`mapFieldsPar` for large meshes), and skip that when the
-  patches or the physics changed.
-- **Forces and other reports** from the case (`report = ["forces"]` on a
-  boundary), with reference values derived from the geometry.
-- **Results:** read fields (binary as written), extract surfaces and cuts
-  for the client, force coefficients and residuals as series.
+- **Refinement:** `vortek refine` does one round (export, mesh, set up,
+  map, run). Left: several rounds in one go, stopping when the forces
+  stop changing.
+- **Mapping on any re-mesh**, not only in `vortek refine`: keep the last
+  result aside instead of deleting it, map it at the start of the next run
+  (`mapFieldsPar` for large meshes), and skip that when the patches or the
+  physics changed. Measured on the sphere: 137 iterations from scratch,
+  124 from the mapped solution, a third less linear-solver work, the same
+  drag.
+- **More reports:** probes, y+ per patch, flow rates through patches.
+- **Results for the client:** fields are read (ascii and binary); left is
+  extracting surfaces and cuts, and residual histories as series.
 
 ## Physics
 
