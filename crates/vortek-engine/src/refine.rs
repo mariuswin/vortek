@@ -169,7 +169,16 @@ pub fn refine(
     } else {
         "(writeCellCentres writeCellVolumes grad(U))"
     };
-    run_logged(&launcher, dir, "export", &solver, &["-postProcess", "-latestTime", "-funcs", funcs], false, None, |_| {})?;
+    run_logged(
+        &launcher,
+        dir,
+        "export",
+        &solver,
+        &["-postProcess", "-latestTime", "-funcs", funcs],
+        false,
+        None,
+        |_| {},
+    )?;
 
     // 2. Read it.
     let t = dir.join(&time);

@@ -53,7 +53,8 @@ pub fn plan(case: &vortek_case::Case, bounds: &hexcoremesher::Aabb) -> Result<pi
         Around::Factor(f) => Outside::Factor(*f),
         Around::Box { min, max } => Outside::Corners(min.0, max.0),
     });
-    let mut options = pipeline::Options { first_layer_height: case.mesh.first_layer_height.map(|l| l.0), ..Default::default() };
+    let mut options =
+        pipeline::Options { first_layer_height: case.mesh.first_layer_height.map(|l| l.0), ..Default::default() };
     if let Some(n) = case.mesh.layers {
         options.layers = n;
     }

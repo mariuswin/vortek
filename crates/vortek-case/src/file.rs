@@ -63,6 +63,24 @@ impl CaseFile {
         &self.case
     }
 
+    /// A value as written in the file, by its keys from the top: a string's
+    /// content (`2 mm`), anything else as TOML (`5`, `[1, 0, 0]`).
+    pub fn raw_value(&self, keys: &[&str]) -> Option<String> {
+        let mut item = self.doc.as_item();
+        for k in keys {
+            item = item.get(k)?;
+        }
+        match item.as_value()? {
+            Value::String(s) => Some(s.value().clone()),
+            v => {
+                // Without the spacing and comment around it.
+                let mut v = v.clone();
+                v.decor_mut().clear();
+                Some(v.to_string().trim().to_owned())
+            }
+        }
+    }
+
     /// Sets an override of a generated OpenFOAM file.
     pub fn set_override(&mut self, file: &str, path: &str, value: &Override) -> Result<(), CaseError> {
         let item = match value {

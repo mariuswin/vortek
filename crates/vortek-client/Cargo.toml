@@ -1,0 +1,29 @@
+[package]
+name = "vortek-client"
+description = "Vortek Studio: the graphical client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "vortek-studio"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+vortek-case = { path = "../vortek-case" }
+vortek-engine = { path = "../vortek-engine" }
+vortek-foam = { path = "../vortek-foam" }
+hexcoremesher = { path = "../../hexcoremesher" }
+eframe = { version = "0.33.3", default-features = false, features = ["wgpu", "wayland", "x11", "default_fonts", "accesskit"] }
+egui_plot = "0.34.1"
+glam = "0.34.3"
+toml_edit = "0.25"
+
+[dev-dependencies]
+egui_kittest = { version = "0.33.3", features = ["wgpu", "snapshot", "eframe"] }

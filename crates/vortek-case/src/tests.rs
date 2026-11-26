@@ -223,6 +223,18 @@ fn set_table_changes_values_that_belong_together() {
 }
 
 #[test]
+fn raw_values_as_written() {
+    let f = CaseFile::parse(AHMED).unwrap();
+    assert_eq!(f.raw_value(&["mesh", "first_layer_height"]).as_deref(), Some("2 mm"));
+    assert_eq!(f.raw_value(&["run", "iterations"]).as_deref(), Some("3000"));
+    let commented = CaseFile::parse("[mesh]\nlayers = 7   # more\n").unwrap();
+    assert_eq!(commented.raw_value(&["mesh", "layers"]).as_deref(), Some("7"));
+    assert_eq!(f.raw_value(&["boundary", "inlet", "turbulence", "intensity"]).as_deref(), Some("0.5 %"));
+    assert_eq!(f.raw_value(&["boundary", "tunnel_*", "type"]).as_deref(), Some("slip"));
+    assert_eq!(f.raw_value(&["mesh", "missing"]), None);
+}
+
+#[test]
 fn globs() {
     assert!(glob("*", ""));
     assert!(glob("box_*", "box_xmin"));

@@ -102,6 +102,7 @@ fn command(launcher: &Launcher, dir: &Path, application: &str, args: &[&str]) ->
 }
 
 /// Runs an application to its end, its output into `log.<name>`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_logged(
     launcher: &Launcher,
     dir: &Path,
@@ -182,6 +183,30 @@ impl Watch {
     }
 }
 
+/// The time steps and residuals in the output of a solver, such as its
+/// log of an earlier run.
+pub fn residual_history(output: &str) -> Vec<Progress> {
+    let mut w = Watch::default();
+    let mut all: Vec<Progress> = output.lines().filter_map(|l| w.line(l)).collect();
+    if !w.current.time.is_empty() {
+        all.push(w.current);
+    }
+    // A run that went on after an interruption repeats the steps after its
+    // last saved time: the later ones count.
+    let mut steps: Vec<Progress> = Vec::with_capacity(all.len());
+    for p in all {
+        let t = p.time.parse::<f64>().ok();
+        while let (Some(t), Some(last)) = (t, steps.last().and_then(|l| l.time.parse::<f64>().ok())) {
+            if last < t {
+                break;
+            }
+            steps.pop();
+        }
+        steps.push(p);
+    }
+    steps
+}
+
 pub(crate) fn read_dict(path: &Path) -> Result<Document, EngineError> {
     let text = std::fs::read_to_string(path).map_err(io(path))?;
     Document::parse(&text).map_err(|e| message(format!("{}: {e}", path.display())))
@@ -193,7 +218,11 @@ pub fn run(project: &Project, progress: &mut dyn FnMut(&Progress)) -> Result<Run
 }
 
 /// [`run`], stopped (the solver killed) when `cancel` is set.
-pub fn run_with(project: &Project, progress: &mut dyn FnMut(&Progress), cancel: &AtomicBool) -> Result<RunReport, EngineError> {
+pub fn run_with(
+    project: &Project,
+    progress: &mut dyn FnMut(&Progress),
+    cancel: &AtomicBool,
+) -> Result<RunReport, EngineError> {
     let dir = &project.dir;
     if !dir.join("constant/polyMesh/boundary").is_file() {
         return Err(message("no mesh: mesh the case first"));
@@ -236,8 +265,26 @@ pub fn run_with(project: &Project, progress: &mut dyn FnMut(&Progress), cancel: 
             }
             let np = processes.to_string();
             let args = ["-np", &np, &solver, "-parallel"];
-            let log = run_logged(&launcher, dir, &solver, "mpirun", &args, resumed_from.is_some(), Some(cancel), &mut each_line)?;
-            run_logged(&launcher, dir, "reconstructPar", "reconstructPar", &["-latestTime"], false, Some(cancel), |_| {})?;
+            let log = run_logged(
+                &launcher,
+                dir,
+                &solver,
+                "mpirun",
+                &args,
+                resumed_from.is_some(),
+                Some(cancel),
+                &mut each_line,
+            )?;
+            run_logged(
+                &launcher,
+                dir,
+                "reconstructPar",
+                "reconstructPar",
+                &["-latestTime"],
+                false,
+                Some(cancel),
+                |_| {},
+            )?;
             // The results are whole again; the pieces are only in the way.
             if let Ok(entries) = std::fs::read_dir(dir) {
                 for e in entries.flatten() {
@@ -263,6 +310,15 @@ pub fn run_with(project: &Project, progress: &mut dyn FnMut(&Progress), cancel: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_restart_replaces_the_steps_it_repeats() {
+        let log = "Time = 1\nGAMG:  Solving for p, Initial residual = 1, Final residual = 0.1, No Iterations 2\nTime = 2\nGAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.1, No Iterations 2\nTime = 3\nGAMG:  Solving for p, Initial residual = 0.4, Final residual = 0.1, No Iterations 2\nTime = 2\nGAMG:  Solving for p, Initial residual = 0.45, Final residual = 0.1, No Iterations 2\nTime = 3\nGAMG:  Solving for p, Initial residual = 0.3, Final residual = 0.1, No Iterations 2\n";
+        let steps = residual_history(log);
+        let times: Vec<&str> = steps.iter().map(|s| s.time.as_str()).collect();
+        assert_eq!(times, ["1", "2", "3"]);
+        assert_eq!(steps[2].residuals, [("p".to_owned(), 0.3)]);
+    }
 
     #[test]
     fn residuals_by_time_step() {
