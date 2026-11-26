@@ -140,11 +140,32 @@ fn set_aside(project: &Project, time: &str) -> Result<(), EngineError> {
     }
     for e in std::fs::read_dir(dir).map_err(io(dir))?.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        if name.starts_with("log.") {
+        // OpenFOAM's logs; not those of whoever called Vortek.
+        if name.starts_with("log.") && !name.starts_with("log.vortek") {
             move_into(&e.path(), &prev.join(&name))?;
         }
     }
     Ok(())
+}
+
+/// Puts the old result back where it was, after a round that failed.
+fn restore(project: &Project, time: &str) -> Result<(), EngineError> {
+    let dir = &project.dir;
+    let prev = project.path(PREVIOUS);
+    let poly = dir.join("constant/polyMesh");
+    if poly.exists() {
+        std::fs::remove_dir_all(&poly).map_err(io(&poly))?;
+    }
+    move_into(&prev.join("constant/polyMesh"), &poly)?;
+    move_into(&prev.join(time), &dir.join(time))?;
+    move_into(&prev.join("postProcessing"), &dir.join("postProcessing"))?;
+    for e in std::fs::read_dir(&prev).map_err(io(&prev))?.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with("log.") {
+            move_into(&e.path(), &dir.join(&name))?;
+        }
+    }
+    std::fs::remove_dir_all(&prev).map_err(io(&prev))
 }
 
 /// One round of refinement; the case is then ready to run.
@@ -193,7 +214,14 @@ pub fn refine(
     // 3. Keep the old result, 4. mesh and set up again.
     set_aside(project, &time)?;
     let refinement = Refinement { cells, factor: options.factor, source };
-    let mesh = mesh_with(project, observer, Some(refinement), yplus)?;
+    let mesh = match mesh_with(project, observer, Some(refinement), yplus) {
+        Ok(m) => m,
+        Err(e) => {
+            // The case stays as it was: old mesh, old solution.
+            restore(project, &time)?;
+            return Err(message(format!("{e}\nthe refined mesh failed; the case is as it was before")));
+        }
+    };
     let setup = setup(project, false)?;
 
     // 5. Start from the old solution.
