@@ -19,7 +19,8 @@ use vortek_case::{Boundary, Case, Inflow, TimeMode, Turbulence};
 use vortek_foam::boundary::Patch;
 use vortek_foam::write::{Dict, foam_file, num, vector};
 
-use crate::{EngineError, message};
+use crate::geometry::Geometry;
+use crate::{EngineError, forces, message};
 
 const CMU: f64 = 0.09;
 
@@ -46,6 +47,8 @@ struct Reference {
     intensity: f64,
     length: f64,
     speed: f64,
+    /// The direction of the flow, where the case gives it as a vector.
+    flow: Option<[f64; 3]>,
 }
 
 fn reference(case: &Case, bounds: &Aabb) -> Reference {
@@ -98,6 +101,12 @@ fn reference(case: &Case, bounds: &Aabb) -> Reference {
         intensity,
         length,
         speed,
+        flow: freestream.or_else(|| {
+            inlets.iter().find_map(|(i, _)| match i {
+                Inflow::Velocity(v) => Some(*v),
+                _ => None,
+            })
+        }),
     }
 }
 
@@ -111,9 +120,11 @@ fn turbulence_fields(t: Turbulence) -> &'static [&'static str] {
 }
 
 /// Every file of the set-up, by path in the case folder.
-pub fn files(case: &Case, patches: &[Patch], bounds: &Aabb) -> Result<BTreeMap<String, String>, EngineError> {
+pub fn files(case: &Case, patches: &[Patch], geometry: &Geometry) -> Result<BTreeMap<String, String>, EngineError> {
+    let bounds = &geometry.surface.bbox().ok_or_else(|| message("the geometry has no triangles"))?;
     let bcs = boundary_conditions(case, patches)?;
     let r = reference(case, bounds);
+    let reports = forces::references(case, patches, geometry, r.flow, r.speed)?;
     let rho = case.physics.fluid.density;
     let turbulent = case.physics.turbulence != Turbulence::Laminar;
     let turb = turbulence_fields(case.physics.turbulence);
@@ -297,7 +308,12 @@ pub fn files(case: &Case, patches: &[Patch], bounds: &Aabb) -> Result<BTreeMap<S
     );
     out.insert(
         "system/controlDict".into(),
-        foam_file("dictionary", "system", "controlDict", &control(case, steady, &solved, &bcs, bounds, r.speed)),
+        foam_file(
+            "dictionary",
+            "system",
+            "controlDict",
+            &control(case, steady, &solved, &bcs, bounds, r.speed, &reports),
+        ),
     );
     let mut decompose = Dict::new();
     decompose.set("numberOfSubdomains", processes(case).to_string()).set("method", "scotch");
@@ -432,6 +448,7 @@ fn control(
     bcs: &[(&Patch, Option<Bc>)],
     bounds: &Aabb,
     speed: f64,
+    reports: &[(String, forces::Reference)],
 ) -> Dict {
     let mut d = Dict::new();
     if steady {
@@ -480,6 +497,9 @@ fn control(
             .set("libs", "(fieldFunctionObjects)")
             .set("writeControl", "writeTime");
     }
+    for (name, r) in reports {
+        *functions.dict(forces::function_name(name)) = forces::function_object(r);
+    }
     d
 }
 
@@ -493,10 +513,22 @@ mod tests {
         Patch { name: name.into(), kind: kind.into(), n_faces: n, start_face: 0 }
     }
 
+    /// A box of the given size as the one part `body`.
+    pub(crate) fn box_geometry(size: [f64; 3]) -> Geometry {
+        let points: Vec<[f64; 3]> =
+            (0..8).map(|i| [0, 1, 2].map(|k| if i & (1 << k) == 0 { 0.0 } else { size[k] })).collect();
+        let quads = [[0, 4, 6, 2], [1, 3, 7, 5], [0, 1, 5, 4], [2, 6, 7, 3], [0, 2, 3, 1], [4, 5, 7, 6]];
+        let tris: Vec<[u32; 3]> = quads.iter().flat_map(|q| [[q[0], q[1], q[2]], [q[0], q[2], q[3]]]).collect();
+        Geometry {
+            parts: vec![0; tris.len()],
+            surface: hexcoremesher::stl::TriSurface { points, tris },
+            part_names: vec!["body".into()],
+        }
+    }
+
     fn generate(case_toml: &str, patches: &[Patch]) -> BTreeMap<String, Document> {
         let case = CaseFile::parse(case_toml).unwrap();
-        let bounds = Aabb::new([0.0; 3], [1.0, 0.5, 0.25]);
-        files(case.case(), patches, &bounds)
+        files(case.case(), patches, &box_geometry([1.0, 0.5, 0.25]))
             .unwrap_or_else(|e| panic!("{e}"))
             .into_iter()
             .map(|(k, v)| (k, Document::parse(&v).unwrap_or_else(|e| panic!("{e}\n{v}"))))
@@ -595,9 +627,33 @@ mod tests {
     }
 
     #[test]
+    fn force_reports_with_derived_and_given_reference_values() {
+        let toml = format!(
+            "{TUNNEL}[forces.drag]\npatches = [\"body\"]\n[forces.given]\npatches = [\"b*\"]\nreference_area = \"2 m2\"\nreference_length = 3\ncentre = [1, 2, 3]\n"
+        );
+        let patches = [patch("body", "wall", 10), patch("box_xmin", "patch", 4), patch("box_xmax", "patch", 4)];
+        let f = generate(&toml, &patches);
+        let v = |p: &str| value(&f, "system/controlDict", p);
+        assert_eq!(v("functions/forces_drag/type"), "forceCoeffs");
+        assert_eq!(v("functions/forces_drag/patches"), "(body)");
+        assert_eq!(v("functions/forces_drag/dragDir"), "(1 0 0)");
+        assert_eq!(v("functions/forces_drag/liftDir"), "(0 0 1)");
+        assert_eq!(v("functions/forces_drag/pitchAxis"), "(0 1 0)");
+        assert_eq!(v("functions/forces_drag/magUInf"), "40");
+        assert_eq!(v("functions/forces_drag/lRef"), "1");
+        assert_eq!(v("functions/forces_drag/CofR"), "(0.5 0.25 0.125)");
+        // The box's frontal area, 0.5 x 0.25, to the grid's accuracy.
+        let a: f64 = v("functions/forces_drag/Aref").parse().unwrap();
+        assert!((a - 0.125).abs() < 1e-3, "{a}");
+        assert_eq!(v("functions/forces_given/patches"), "(body box_xmin box_xmax)");
+        assert_eq!(v("functions/forces_given/Aref"), "2");
+        assert_eq!(v("functions/forces_given/CofR"), "(1 2 3)");
+    }
+
+    #[test]
     fn missing_and_misfitting_conditions_are_named() {
         let case = CaseFile::parse("[boundary.body]\ntype = \"wall\"\n").unwrap();
-        let bounds = Aabb::new([0.0; 3], [1.0; 3]);
+        let bounds = box_geometry([1.0; 3]);
         let e = files(
             case.case(),
             &[patch("body", "wall", 4), patch("inlet", "patch", 4), patch("domain", "patch", 0)],

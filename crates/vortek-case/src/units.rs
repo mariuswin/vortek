@@ -24,6 +24,7 @@ const fn dims(m: i8, l: i8, t: i8, k: i8) -> Dims {
 impl Dims {
     pub const NONE: Dims = dims(0, 0, 0, 0);
     pub const LENGTH: Dims = dims(0, 1, 0, 0);
+    pub const AREA: Dims = dims(0, 2, 0, 0);
     pub const TIME: Dims = dims(0, 0, 1, 0);
     pub const MASS: Dims = dims(1, 0, 0, 0);
     pub const TEMPERATURE: Dims = dims(0, 0, 0, 1);
@@ -49,6 +50,7 @@ impl Dims {
         Some(match self {
             Dims::NONE => "a plain number",
             Dims::LENGTH => "a length",
+            Dims::AREA => "an area",
             Dims::TIME => "a time",
             Dims::MASS => "a mass",
             Dims::TEMPERATURE => "a temperature",

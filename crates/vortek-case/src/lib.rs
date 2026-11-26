@@ -13,8 +13,8 @@ mod file;
 
 pub use file::{CaseError, CaseFile};
 pub use model::{
-    Around, Boundary, Case, Domain, FileMode, Fluid, Geometry, GeometryFile, Inflow, InletTurbulence, Mesh, Mesher,
-    OpenFoam, Override, Physics, Run, TimeMode, Turbulence,
+    Around, Boundary, Case, Direction, Domain, FileMode, Fluid, Forces, Geometry, GeometryFile, Inflow,
+    InletTurbulence, Mesh, Mesher, OpenFoam, Override, Physics, Run, TimeMode, Turbulence,
 };
 
 #[cfg(test)]

@@ -78,6 +78,11 @@ quantity!(
     Dims::DYNAMIC_VISCOSITY
 );
 quantity!(
+    /// In m^2.
+    Area,
+    Dims::AREA
+);
+quantity!(
     /// A plain number; `"5 %"` is 0.05.
     Fraction,
     Dims::NONE
@@ -170,6 +175,9 @@ pub struct Case {
     pub boundaries: IndexMap<String, Boundary>,
     #[serde(default)]
     pub run: Run,
+    /// Force reports by name: drag, lift and moment on groups of patches.
+    #[serde(default)]
+    pub forces: IndexMap<String, Forces>,
     #[serde(default)]
     pub openfoam: OpenFoam,
 }
@@ -515,6 +523,38 @@ impl<'de> Deserialize<'de> for Boundary {
     }
 }
 
+/// A direction; normalised when read.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Direction(pub [f64; 3]);
+
+impl<'de> Deserialize<'de> for Direction {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = vector(d, Dims::NONE)?;
+        let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        if n == 0.0 || !n.is_finite() {
+            return Err(de::Error::custom("a direction cannot be zero"));
+        }
+        Ok(Direction(v.map(|x| x / n)))
+    }
+}
+
+/// Forces and their coefficients on a group of patches. What is not given
+/// is derived: the drag direction from the free stream or the inlet
+/// velocity, lift upwards (z) across it, the reference area as the
+/// frontal area of the patches' geometry, the reference length as its
+/// extent along the flow, the centre of moments as the middle of it.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Forces {
+    /// Patch names or patterns.
+    pub patches: Vec<String>,
+    pub reference_area: Option<Area>,
+    pub reference_length: Option<Length>,
+    pub centre: Option<Point>,
+    pub drag_direction: Option<Direction>,
+    pub lift_direction: Option<Direction>,
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Run {
@@ -609,6 +649,11 @@ impl Case {
                 out.push("a transient case takes `end_time`, not `iterations`".to_owned());
             }
             _ => {}
+        }
+        for (name, f) in &self.forces {
+            if f.patches.is_empty() {
+                out.push(format!("[forces.{name}] names no patches"));
+            }
         }
         if let Some(Around::Box { min, max }) = &self.domain.around
             && (0..3).any(|i| min.0[i] >= max.0[i])

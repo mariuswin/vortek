@@ -5,6 +5,7 @@
 //!     vortek mesh [dir]                         mesh the geometry
 //!     vortek setup [dir] [--force]              write the OpenFOAM set-up
 //!     vortek run [dir]                          run the solver
+//!     vortek report [dir]                       the force reports of the run
 //!     vortek all [dir] [--force]                mesh, set up and run
 
 use std::path::{Path, PathBuf};
@@ -58,6 +59,11 @@ enum Command {
         #[arg(default_value = ".")]
         dir: PathBuf,
     },
+    /// Show the force reports of the latest run.
+    Report {
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+    },
     /// Mesh, set up and run.
     All {
         #[arg(default_value = ".")]
@@ -75,6 +81,7 @@ fn main() -> ExitCode {
         Command::Mesh { dir } => do_mesh(&dir),
         Command::Setup { dir, force } => do_setup(&dir, force),
         Command::Run { dir } => do_run(&dir),
+        Command::Report { dir } => Project::open(&dir).map(|p| report(&p)),
         Command::All { dir, force } => do_mesh(&dir).and_then(|()| do_setup(&dir, force)).and_then(|()| do_run(&dir)),
     };
     match result {
@@ -236,6 +243,7 @@ fn do_setup(dir: &Path, force: bool) -> Result<()> {
     list("unchanged", &r.unchanged);
     list("handed over in case.toml, left alone", &r.manual);
     list("removed in case.toml, not written", &r.removed);
+    list("the initial fields changed; removed the old results", &r.stale_results_removed);
     if !r.kept.is_empty() {
         println!("changed by hand, kept as they are: {}", r.kept.join(", "));
         println!(
@@ -257,12 +265,18 @@ fn do_run(dir: &Path) -> Result<()> {
         shown = line(p);
         println!("{shown}");
     };
+    if let Some(t) = vortek_engine::run::latest_time(&project.dir)
+        .or_else(|| vortek_engine::run::latest_time(&project.path("processor0")))
+    {
+        println!("going on from the saved time {t}");
+    }
     let r = run(&project, &mut show)?;
     // The last step, unless it was the last one shown.
     if line(&r.last) != shown {
         println!("{}", line(&r.last));
     }
     println!("{} finished on {} process(es); log: {}", r.solver, r.processes, r.log.display());
+    report(&project);
     Ok(())
 }
 
@@ -270,4 +284,18 @@ fn do_run(dir: &Path) -> Result<()> {
 fn line(p: &Progress) -> String {
     let res: Vec<String> = p.residuals.iter().map(|(f, r)| format!("{f} {r:.2e}")).collect();
     format!("time {:<8} {}", p.time, res.join("  "))
+}
+
+/// The force reports: drag and lift now, and over the last third.
+fn report(project: &Project) {
+    let all = vortek_engine::forces::summaries(project);
+    if all.is_empty() && !project.case().forces.is_empty() {
+        println!("no force results yet: run the case first");
+    }
+    for f in all {
+        println!(
+            "forces {}: Cd {:.4} (mean over the last third of {} iterations {:.4}, from {:.4} to {:.4}), Cl {:.4} (mean {:.4})",
+            f.name, f.cd, f.iterations, f.cd_mean, f.cd_range.0, f.cd_range.1, f.cl, f.cl_mean
+        );
+    }
 }

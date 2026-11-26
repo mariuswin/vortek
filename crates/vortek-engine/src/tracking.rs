@@ -40,6 +40,8 @@ pub struct WriteReport {
     pub manual: Vec<String>,
     /// Marked removed in `case.toml`, not written.
     pub removed: Vec<String>,
+    /// Result folders removed because the initial fields changed.
+    pub stale_results_removed: Vec<String>,
 }
 
 /// 64-bit FNV-1a: stable across versions and platforms, unlike the

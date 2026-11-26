@@ -190,6 +190,24 @@ fn set_value_keeps_comments_and_refuses_nonsense() {
 }
 
 #[test]
+fn force_reports() {
+    let c = case(
+        "[forces.drag]\npatches = [\"body\", \"stilts\"]\nreference_area = \"0.112 m2\"\nlift_direction = [0, 0, 2]\n\n[forces.body]\npatches = [\"body\"]\n",
+    );
+    let keys: Vec<&str> = c.forces.keys().map(String::as_str).collect();
+    assert_eq!(keys, ["drag", "body"]);
+    let d = &c.forces["drag"];
+    assert_eq!(d.reference_area.unwrap().0, 0.112);
+    assert_eq!(d.lift_direction.unwrap().0, [0.0, 0.0, 1.0]);
+    assert!(c.forces["body"].reference_area.is_none());
+    let e = error("[forces.drag]\npatches = [\"body\"]\nreference_area = \"0.1 m\"\n");
+    assert!(e.message.contains("an area (m^2) is needed"), "{e}");
+    assert!(
+        error("[forces.drag]\npatches = [\"body\"]\nlift_direction = [0, 0, 0]\n").message.contains("cannot be zero")
+    );
+}
+
+#[test]
 fn globs() {
     assert!(glob("*", ""));
     assert!(glob("box_*", "box_xmin"));

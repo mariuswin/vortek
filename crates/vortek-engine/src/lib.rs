@@ -10,6 +10,7 @@
 //! The generated files are plain OpenFOAM and run without Vortek. Files
 //! edited by hand are kept: see [`tracking`].
 
+pub mod forces;
 pub mod geometry;
 pub mod mesh;
 pub mod physics;
@@ -102,9 +103,13 @@ pub fn setup(project: &Project, force: bool) -> Result<WriteReport, EngineError>
     let patches =
         vortek_foam::boundary::read_boundary(&text).map_err(|e| message(format!("{}: {e}", boundary.display())))?;
     let geometry = geometry::load(project)?;
-    let bounds = geometry.surface.bbox().ok_or_else(|| message("the geometry has no triangles"))?;
-    let files = physics::files(project.case(), &patches, &bounds)?;
-    let report = tracking::write_files(&project.dir, &files, &project.case().openfoam, force)?;
+    let files = physics::files(project.case(), &patches, &geometry)?;
+    let mut report = tracking::write_files(&project.dir, &files, &project.case().openfoam, force)?;
+    // Results start from the initial fields: when those change, carrying on
+    // from the latest time would quietly keep the old ones.
+    if report.written.iter().any(|f| f.starts_with("0/")) {
+        report.stale_results_removed = mesh::remove_results(project)?;
+    }
     // ParaView opens a case through an empty marker file.
     let marker = project.path("case.foam");
     if !marker.exists() {

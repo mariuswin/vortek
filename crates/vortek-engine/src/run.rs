@@ -44,6 +44,23 @@ pub struct RunReport {
     pub log: PathBuf,
     /// The last time step's progress.
     pub last: Progress,
+    /// The saved time an interrupted run went on from.
+    pub resumed_from: Option<String>,
+}
+
+/// The latest time folder after 0 in `dir`, by name.
+pub fn latest_time(dir: &Path) -> Option<String> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    entries
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let t: f64 = name.parse().ok()?;
+            (t > 0.0).then_some((t, name))
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, name)| name)
 }
 
 fn on_path(program: &str) -> bool {
@@ -90,10 +107,17 @@ fn run_logged(
     log_name: &str,
     application: &str,
     args: &[&str],
+    append: bool,
     mut each_line: impl FnMut(&str),
 ) -> Result<PathBuf, EngineError> {
     let log_path = dir.join(format!("log.{log_name}"));
-    let mut log = std::fs::File::create(&log_path).map_err(io(&log_path))?;
+    let mut log = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(append)
+        .truncate(!append)
+        .open(&log_path)
+        .map_err(io(&log_path))?;
     let mut child = command(launcher, dir, application, args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -174,6 +198,16 @@ pub fn run(project: &Project, progress: &mut dyn FnMut(&Progress)) -> Result<Run
         .unwrap_or(1)
         .max(1);
     let launcher = launcher(&solver)?;
+    // An interrupted run goes on from its last saved time: in the
+    // processor folders if it ran in parallel (they are removed when the
+    // mesh or the initial fields change), else in the case folder.
+    let resumed_from = if processes > 1 {
+        let complete = (0..processes).all(|i| dir.join(format!("processor{i}")).is_dir())
+            && !dir.join(format!("processor{processes}")).exists();
+        if complete { latest_time(&dir.join("processor0")) } else { None }
+    } else {
+        latest_time(dir)
+    };
 
     let mut watch = Watch::default();
     let mut last = Progress::default();
@@ -185,11 +219,13 @@ pub fn run(project: &Project, progress: &mut dyn FnMut(&Progress)) -> Result<Run
             }
         };
         if processes > 1 {
-            run_logged(&launcher, dir, "decomposePar", "decomposePar", &["-force"], |_| {})?;
+            if resumed_from.is_none() {
+                run_logged(&launcher, dir, "decomposePar", "decomposePar", &["-force"], false, |_| {})?;
+            }
             let np = processes.to_string();
-            let log =
-                run_logged(&launcher, dir, &solver, "mpirun", &["-np", &np, &solver, "-parallel"], &mut each_line)?;
-            run_logged(&launcher, dir, "reconstructPar", "reconstructPar", &["-latestTime"], |_| {})?;
+            let args = ["-np", &np, &solver, "-parallel"];
+            let log = run_logged(&launcher, dir, &solver, "mpirun", &args, resumed_from.is_some(), &mut each_line)?;
+            run_logged(&launcher, dir, "reconstructPar", "reconstructPar", &["-latestTime"], false, |_| {})?;
             // The results are whole again; the pieces are only in the way.
             if let Ok(entries) = std::fs::read_dir(dir) {
                 for e in entries.flatten() {
@@ -200,7 +236,7 @@ pub fn run(project: &Project, progress: &mut dyn FnMut(&Progress)) -> Result<Run
             }
             log
         } else {
-            run_logged(&launcher, dir, &solver, &solver, &[], &mut each_line)?
+            run_logged(&launcher, dir, &solver, &solver, &[], resumed_from.is_some(), &mut each_line)?
         }
     };
     // The last step ends with the solver, not with a new step.
@@ -209,7 +245,7 @@ pub fn run(project: &Project, progress: &mut dyn FnMut(&Progress)) -> Result<Run
         progress(&done);
         last = done;
     }
-    Ok(RunReport { solver, processes, log, last })
+    Ok(RunReport { solver, processes, log, last, resumed_from })
 }
 
 #[cfg(test)]

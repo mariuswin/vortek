@@ -119,7 +119,7 @@ pub fn mesh(project: &Project, observer: &mut dyn Observer) -> Result<MeshSummar
 
 /// Removes time folders after 0 and the processor folders: results of a
 /// mesh that is gone.
-fn remove_results(project: &Project) -> Result<Vec<String>, EngineError> {
+pub(crate) fn remove_results(project: &Project) -> Result<Vec<String>, EngineError> {
     let mut removed = Vec::new();
     let Ok(entries) = std::fs::read_dir(&project.dir) else { return Ok(removed) };
     for entry in entries.flatten() {
