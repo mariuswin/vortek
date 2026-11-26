@@ -76,6 +76,14 @@ over (`manual`) or switched off (`removed`). The full design
 
 ## Mesher (in its own repository)
 
+- Refinement from a solution is fragile on the Ahmed body (492k-cell
+  k-omega SST solution, 3000 iterations): factors 1.8, 2 and 2.5 stop in
+  TetGen ("the input surface mesh contains self-intersections"), 2.2
+  meshes at 98.5 degrees non-orthogonality, 1.5 gives 632k cells at 68.3
+  degrees and passes checkMesh. The same solution exported as ascii (six
+  digits) refines differently enough to get through at 2 (695k cells,
+  3 failed face pyramids). The gap boundary needs a look where the
+  refined core meets the layer top or the coarse bare walls.
 - Errors with the places where layers cannot be made valid.
 - A warning when the surface holds several separate fluid regions.
 - The own tet mesher in place of TetGen.
