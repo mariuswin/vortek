@@ -17,6 +17,10 @@ vortek all mycase                          # mesh, set up, run
 ```
 
 `vortek mesh`, `vortek setup` and `vortek run` do the steps one by one.
+`vortek refine` makes the mesh finer where the solution needs it, starts
+from the old solution mapped onto the new mesh, and runs again (`--yplus
+50` also sizes the first layer from the wall shear). Drag and lift come
+from `[forces.<name>]` tables in `case.toml`; `vortek report` shows them.
 Meshing needs TetGen on the `PATH`. Running needs OpenFOAM (ESI,
 openfoam.com): its solvers on the `PATH`, or the `openfoam` launcher.
 The case folder is a plain OpenFOAM case; open `case.foam` in ParaView.

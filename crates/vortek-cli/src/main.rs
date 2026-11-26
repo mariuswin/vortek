@@ -5,6 +5,7 @@
 //!     vortek mesh [dir]                         mesh the geometry
 //!     vortek setup [dir] [--force]              write the OpenFOAM set-up
 //!     vortek run [dir]                          run the solver
+//!     vortek refine [dir] [--factor F]          refine from the solution, map it, run
 //!     vortek report [dir]                       the force reports of the run
 //!     vortek all [dir] [--force]                mesh, set up and run
 
@@ -59,6 +60,24 @@ enum Command {
         #[arg(default_value = ".")]
         dir: PathBuf,
     },
+    /// Refine the mesh from the solution, start from the old solution
+    /// mapped onto the new mesh, and run again.
+    Refine {
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+        /// How many times more cells to aim for.
+        #[arg(long, default_value_t = 2.0)]
+        factor: f64,
+        /// Also size the first layer for this y+ from the wall shear.
+        #[arg(long)]
+        yplus: Option<f64>,
+        /// Start from uniform flow instead of the old solution.
+        #[arg(long)]
+        no_map: bool,
+        /// Stop before running.
+        #[arg(long)]
+        no_run: bool,
+    },
     /// Show the force reports of the latest run.
     Report {
         #[arg(default_value = ".")]
@@ -81,6 +100,9 @@ fn main() -> ExitCode {
         Command::Mesh { dir } => do_mesh(&dir),
         Command::Setup { dir, force } => do_setup(&dir, force),
         Command::Run { dir } => do_run(&dir),
+        Command::Refine { dir, factor, yplus, no_map, no_run } => {
+            do_refine(&dir, factor, yplus, !no_map).and_then(|()| if no_run { Ok(()) } else { do_run(&dir) })
+        }
         Command::Report { dir } => Project::open(&dir).map(|p| report(&p)),
         Command::All { dir, force } => do_mesh(&dir).and_then(|()| do_setup(&dir, force)).and_then(|()| do_run(&dir)),
     };
@@ -228,6 +250,26 @@ fn do_mesh(dir: &Path) -> Result<()> {
         println!("removed the results of the old mesh: {}", m.removed_results.join(", "));
     }
     println!("written to {} in {:.1?}", project.path("constant/polyMesh").display(), started.elapsed());
+    Ok(())
+}
+
+fn do_refine(dir: &Path, factor: f64, yplus: Option<f64>, map: bool) -> Result<()> {
+    let project = Project::open(dir)?;
+    let options = vortek_engine::refine::RefineOptions { factor, yplus, map };
+    let r = vortek_engine::refine::refine(&project, &options, &mut Print)?;
+    println!(
+        "\nrefined from the solution at {}: {} cells before, {} now; non-orthogonality max {:.1} deg",
+        r.from_time, r.cells_before, r.mesh.cells, r.mesh.max_non_ortho_deg
+    );
+    println!(
+        "{}; the old result is in {}",
+        if r.mapped {
+            "the old solution is mapped onto the new mesh as the start"
+        } else {
+            "starting from uniform flow"
+        },
+        project.path(vortek_engine::refine::PREVIOUS).display()
+    );
     Ok(())
 }
 

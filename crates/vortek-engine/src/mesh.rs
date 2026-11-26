@@ -10,7 +10,7 @@
 //! A new mesh makes earlier results meaningless, so they are removed.
 
 use hexcoremesher::foam;
-use hexcoremesher::pipeline::{self, MeshInput, Observer, Outside};
+use hexcoremesher::pipeline::{self, MeshInput, Observer, Outside, Refinement, YPlusSizing};
 use hexcoremesher::polymesh::PatchKind;
 use hexcoremesher::stl::LoadStats;
 use vortek_case::model::glob;
@@ -47,6 +47,17 @@ fn kind_of(boundary: &Boundary) -> PatchKind {
 }
 
 pub fn mesh(project: &Project, observer: &mut dyn Observer) -> Result<MeshSummary, EngineError> {
+    mesh_with(project, observer, None, None)
+}
+
+/// [`mesh`], refined from a first solution and with layers sized for a
+/// y+ from its wall shear, where given.
+pub fn mesh_with(
+    project: &Project,
+    observer: &mut dyn Observer,
+    refinement: Option<Refinement>,
+    yplus: Option<YPlusSizing>,
+) -> Result<MeshSummary, EngineError> {
     let case = project.case();
     if case.mesh.mesher == Mesher::Snappy {
         return Err(message("meshing with snappyHexMesh is not supported yet; use mesher = \"hexcore\""));
@@ -89,6 +100,8 @@ pub fn mesh(project: &Project, observer: &mut dyn Observer) -> Result<MeshSummar
             Some(parts.iter().filter(|n| matches!(case.boundary_for(n), Some((_, Boundary::Wall)))).cloned().collect())
         }
     };
+    input.refinement = refinement;
+    input.yplus = yplus;
     input.patch_kinds =
         parts.iter().filter_map(|n| case.boundary_for(n).map(|(_, b)| (n.clone(), kind_of(b)))).collect();
 

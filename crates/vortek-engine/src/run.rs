@@ -101,7 +101,7 @@ fn command(launcher: &Launcher, dir: &Path, application: &str, args: &[&str]) ->
 }
 
 /// Runs an application to its end, its output into `log.<name>`.
-fn run_logged(
+pub(crate) fn run_logged(
     launcher: &Launcher,
     dir: &Path,
     log_name: &str,
@@ -175,7 +175,7 @@ impl Watch {
     }
 }
 
-fn read_dict(path: &Path) -> Result<Document, EngineError> {
+pub(crate) fn read_dict(path: &Path) -> Result<Document, EngineError> {
     let text = std::fs::read_to_string(path).map_err(io(path))?;
     Document::parse(&text).map_err(|e| message(format!("{}: {e}", path.display())))
 }

@@ -124,12 +124,20 @@ impl<'a> Reader<'a> {
                 let numeric = c.is_ascii_digit()
                     || ((c == b'-' || c == b'+' || c == b'.')
                         && self.b.get(self.pos + 1).is_some_and(u8::is_ascii_digit));
+                // Balanced parentheses belong to the word: `grad(U)`.
+                let mut depth = 0usize;
                 while let Some(&c) = self.b.get(self.pos) {
                     if c.is_ascii_whitespace()
-                        || matches!(c, b'{' | b'}' | b'[' | b']' | b';' | b'"' | b')')
+                        || matches!(c, b'{' | b'}' | b'[' | b']' | b';' | b'"')
                         || (c == b'(' && numeric)
                     {
                         break;
+                    }
+                    match c {
+                        b'(' => depth += 1,
+                        b')' if depth == 0 => break,
+                        b')' => depth -= 1,
+                        _ => {}
                     }
                     self.pos += 1;
                 }
@@ -198,7 +206,13 @@ impl<'a> Reader<'a> {
             .ok_or_else(|| FieldError(format!("unknown list type {}", String::from_utf8_lossy(kind))))?;
         let count = self.number()? as usize;
         let mut v = Vec::with_capacity(count * n);
+        let mark = self.pos;
         match self.next() {
+            // An empty list may come without brackets: `List<vector> 0;`.
+            Tok::Punct(b';') if count == 0 => {
+                self.pos = mark;
+                return Ok((Values::List(v), n));
+            }
             Tok::Punct(b'{') => {
                 let mut one = Vec::new();
                 self.value(n, &mut one)?;
@@ -391,8 +405,17 @@ mod tests {
     }
 
     #[test]
+    fn empty_lists_without_brackets() {
+        let f = read_field(b"FoamFile { format binary; }\ninternalField uniform (0 0 0);\nboundaryField\n{\n    domain { type calculated; value nonuniform List<vector> 0; }\n    other { type calculated; value nonuniform List<vector> 0(); }\n}\n").unwrap();
+        assert_eq!(f.patch("domain"), Some(&Values::List(vec![])));
+        assert_eq!(f.patch("other"), Some(&Values::List(vec![])));
+    }
+
+    #[test]
     fn uniform_scalar_and_errors() {
-        let f = read_field(b"FoamFile { format ascii; }\ninternalField uniform 0.06;\nboundaryField { }\n").unwrap();
+        let f =
+            read_field(b"FoamFile { format ascii; object grad(U); }\ninternalField uniform 0.06;\nboundaryField { }\n")
+                .unwrap();
         assert_eq!((f.components, f.internal), (1, Values::Uniform(vec![0.06])));
         assert!(read_field(b"FoamFile { format ascii; }\nboundaryField { }\n").is_err());
         assert!(

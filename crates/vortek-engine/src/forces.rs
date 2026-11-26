@@ -171,7 +171,7 @@ pub fn projected_area(points: &[[f64; 3]], tris: &[[u32; 3]], dir: [f64; 3]) -> 
         }
     }
     let size = (hi[0] - lo[0]).max(hi[1] - lo[1]);
-    if !(size > 0.0) {
+    if size.is_nan() || size <= 0.0 {
         return 0.0;
     }
     let cell = size / N as f64;

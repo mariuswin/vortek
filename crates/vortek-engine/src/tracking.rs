@@ -101,6 +101,19 @@ pub fn apply_overrides(
     Ok(doc.to_string())
 }
 
+/// Takes `files` as they are on disk now as written by Vortek, so that
+/// they do not count as edited by hand: for files a Vortek step changed
+/// after writing them, such as initial fields mapped from an old solution.
+pub fn record(dir: &Path, files: &[String]) -> Result<(), EngineError> {
+    let mut manifest = read_manifest(dir);
+    for file in files {
+        let path = dir.join(file);
+        let bytes = std::fs::read(&path).map_err(io(&path))?;
+        manifest.insert(file.clone(), hash(&bytes));
+    }
+    write_manifest(dir, &manifest)
+}
+
 /// Writes `files` (path in the case folder, text) to `dir`.
 pub fn write_files(
     dir: &Path,
