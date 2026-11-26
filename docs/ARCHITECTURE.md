@@ -63,7 +63,7 @@ The crates of this workspace:
 | `vortek-engine` | The pipeline (built): geometry, meshing through the mesher library, the physics template (incompressible, one region) that turns the case model into OpenFOAM files, keeping hand edits, running the solver with live residuals. Planned: stage caching, the command and event protocol. The physics template may become a crate of its own when there are several. |
 | `vortek-cli` | The `vortek` command (built): `init`, `check`, `mesh`, `setup`, `run`, `all`. |
 | `vortek-server` | `vortek serve`: the engine behind a WebSocket, single user. This is the self-hosted mode (planned). |
-| `vortek-client` | The egui application, native and WebAssembly (planned). |
+| `vortek-client` | Vortek Studio, the egui application (built, native): the geometry in 3D coloured by boundary condition, picking parts to set their conditions, the case's values edited in place, mesh, set-up, run and refinement on a thread with live residuals and forces. It calls the engine in the same process for now; the WebAssembly build follows with the command and event protocol. |
 
 Separate repositories:
 

@@ -53,6 +53,19 @@ over (`manual`) or switched off (`removed`). The full design
 - **Results for the client:** fields are read (ascii and binary); left is
   extracting surfaces and cuts, and residual histories as series.
 
+## Client
+
+- **Results in the view:** pressure and velocity on the walls, a cut
+  plane through the domain (fields are read already; surfaces and cuts
+  need extracting from the mesh), y+ on the walls.
+- **The mesh in the view:** the wall mesh and a cut through the cells,
+  coloured by kind (hex, layer, polyhedron).
+- **Open and new:** a case chooser and `init` in the window (today the
+  case comes from the command line).
+- **Several rounds of refinement** with their forces side by side.
+- **The command and event protocol** between client and engine, so the
+  engine can run behind `vortek serve` and the client in the browser.
+
 ## Physics
 
 - Validate the transient template (`pimpleFoam`) against a reference case.

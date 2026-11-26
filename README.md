@@ -34,6 +34,18 @@ through every set-up, put it in `case.toml`:
 "relaxationFactors/equations/U" = "0.7"
 ```
 
+## The client
+
+```
+cargo run --release -p vortek-client --bin vortek-studio -- mycase
+```
+
+Vortek Studio shows the geometry in 3D, coloured by boundary condition;
+click a part to set its condition, edit the mesh, physics and run values
+on the left (they go straight into `case.toml`, comments kept), and mesh,
+set up, run or refine from the top, with residuals and forces live below.
+It needs a GPU with Vulkan, Metal, DirectX 12 or OpenGL.
+
 ## Layout
 
 | path | contents |
@@ -42,6 +54,7 @@ through every set-up, put it in `case.toml`:
 | `crates/vortek-case` | the case model: `case.toml` read and edited without losing comments, values with units, boundary conditions in physical terms |
 | `crates/vortek-engine` | the pipeline: geometry, meshing through the poly-hexcore mesher, the OpenFOAM set-up, keeping hand edits, running the solver |
 | `crates/vortek-cli` | the `vortek` command |
+| `crates/vortek-client` | Vortek Studio, the graphical client (egui and wgpu) |
 | `docs/ARCHITECTURE.md` | the design |
 | `docs/TODO.md` | what is planned next |
 
