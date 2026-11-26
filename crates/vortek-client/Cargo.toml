@@ -23,6 +23,8 @@ hexcoremesher = { path = "../../hexcoremesher" }
 eframe = { version = "0.33.3", default-features = false, features = ["wgpu", "wayland", "x11", "default_fonts", "accesskit"] }
 egui_plot = "0.34.1"
 glam = "0.34.3"
+# eframe leaves wgpu without backends; its defaults bring Vulkan, OpenGL, Metal, DirectX 12 and WebGPU.
+wgpu = "27.0.1"
 toml_edit = "0.25"
 
 [dev-dependencies]
