@@ -23,6 +23,7 @@ pub mod heal;
 pub mod fan;
 pub mod refine;
 pub mod layers;
+pub mod tet;
 pub mod tetfill;
 pub mod dual;
 pub mod optimize;

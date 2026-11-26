@@ -1,0 +1,75 @@
+# Our own tet mesher
+
+The gap between the layer top and the hex core is filled with tets whose
+dual becomes the transition polyhedra. TetGen does this today
+(`src/tetfill.rs`), called as an external program. This is the plan, and
+the state, of the mesher that replaces it (`src/tet/`).
+
+## Why our own
+
+- **What matters is the dual, not the tets.** TetGen optimises the tets
+  (radius-edge ratio, dihedral angles); OpenFOAM sees the polyhedra built
+  from them. A fill aimed at the dual (well-centred tets, no slivers, sizes
+  graded from the layer top to the hex size) can do better on
+  non-orthogonality and on the volume jumps between transition cells
+  (HANDOFF.md).
+- **Points on the boundary where they help.** TetGen with `-Y` adds none,
+  which is what sank the smooth offset surface and the skin on the
+  staircase (DESIGN.md, "tried and dropped").
+- **Repair instead of failure.** Refinement from a solution sometimes gives
+  a gap boundary that crosses itself slightly; TetGen stops ("the input
+  surface mesh contains self-intersections"). We know which point belongs
+  to the core and which to the layers, and can mend such places.
+- **In the process, deterministic, no files, no external program**, and
+  no AGPL.
+
+## The job
+
+In: `tetfill::GapBoundary`, points with their source (core or layer),
+facets (polygons: the gap faces of the core, with hanging nodes on their
+edges; the layer-top triangles; triangles of walls without layers), and
+hole points (inside each piece of core, inside each body).
+
+Out: `tetfill::TetFill`, tets that fill the region between the facets and
+outside the holes, every facet tiled exactly by tet faces, no point added
+on a facet (as TetGen's `-Y`), positively oriented, the boundary points
+first in their order, then the points added inside (`Source::Steiner`).
+The same quality as TetGen's `-q1.3/10` at least: radius-edge ratio 1.3,
+dihedral angles 10 degrees.
+
+## Stages
+
+1. **Predicates** (`tet/predicates.rs`, done). Orientation and in-sphere
+   by Shewchuk's exact adaptive arithmetic (the `robust` crate), and the
+   in-sphere test with ties broken by symbolic perturbation (Edelsbrunner
+   and Muecke; in the form of Devillers and Teillaud): the octree's points
+   are coplanar and cospherical everywhere, and every answer must come
+   from one consistent point set in general position.
+2. **Delaunay** (`tet/delaunay.rs`, done). Bowyer-Watson insertion with a
+   walking point location, a biased randomised insertion order along a
+   Morton curve, four far points removed at the end. 300k points, 2
+   million tets in about 5 seconds; a regular grid comes out as a valid
+   mesh without flat tets.
+3. **Boundary recovery** (next). The Delaunay mesh of the boundary points
+   contains most facets but not all: in a gap two cells thick, a layer-top
+   edge often has a core point in its diametral sphere. For every facet:
+   check whether tet faces already tile it (the tet faces with all three
+   corners among the facet's points cover its area exactly); else recover
+   its edges and faces by flips (2-3, 3-2, 4-4 and edge removal), and
+   where flips cannot, take out the tets that cross it, split the hole by
+   the facet, and fill each half again, with points added inside the hole
+   where needed (as TetGen does; Shewchuk 2002, Si and Gaertner 2005, Si
+   2015). From then on every operation respects the recovered facets.
+4. **Outside and holes.** Flood the tets from the far points and from the
+   tet holding each hole point, never crossing a facet; what is reached is
+   removed.
+5. **Quality.** Points added inside at the circumcentres of bad tets
+   (constrained Delaunay insertion: the cavity stops at facets), none that
+   would land on or too near a facet; slivers removed by moving or adding
+   points; then aimed at the dual: well-centred tets, sizes graded from
+   the layer top to the hexes.
+6. **Into the pipeline.** `tetfill` gets a choice of mesher, TetGen or
+   ours. Both run on the five reference cases and the stress set, compared
+   by checkMesh's numbers; ours becomes the default when it is at least as
+   good everywhere. Then the dropped ideas that waited for it: points on
+   an offset surface, a regular skin on the staircase.
