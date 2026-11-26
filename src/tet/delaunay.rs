@@ -48,11 +48,14 @@ impl std::fmt::Display for DelaunayError {
 
 impl std::error::Error for DelaunayError {}
 
+#[derive(Clone)]
 pub struct Delaunay {
     /// The input points, then the four far-away ones.
     pub points: Vec<[f64; 3]>,
     pub tets: Vec<Tet>,
     pub alive: Vec<bool>,
+    /// Per point, a live tet that has it as a corner.
+    pub vtet: Vec<u32>,
     free: Vec<u32>,
     hint: u32,
     n_input: usize,
@@ -104,6 +107,7 @@ impl Delaunay {
             points: all,
             tets: vec![Tet { v, n: [NONE; 4] }],
             alive: vec![true],
+            vtet: vec![0; n + 4],
             free: Vec::new(),
             hint: 0,
             n_input: n,
@@ -166,8 +170,8 @@ impl Delaunay {
         }
     }
 
-    fn new_tet(&mut self, tet: Tet) -> u32 {
-        match self.free.pop() {
+    pub(crate) fn new_tet(&mut self, tet: Tet) -> u32 {
+        let i = match self.free.pop() {
             Some(i) => {
                 self.tets[i as usize] = tet;
                 self.alive[i as usize] = true;
@@ -179,7 +183,61 @@ impl Delaunay {
                 self.stamp.push(0);
                 (self.tets.len() - 1) as u32
             }
+        };
+        for v in tet.v {
+            self.vtet[v as usize] = i;
         }
+        i
+    }
+
+    /// Frees a tet's slot; its corners' `vtet` must be set elsewhere.
+    pub(crate) fn kill_tet(&mut self, t: u32) {
+        self.alive[t as usize] = false;
+        self.free.push(t);
+    }
+
+    /// A new point, not yet in any tet.
+    pub(crate) fn add_point(&mut self, p: [f64; 3]) -> u32 {
+        self.points.push(p);
+        self.vtet.push(NONE);
+        (self.points.len() - 1) as u32
+    }
+
+    /// The live tets that have `v` as a corner.
+    pub fn star(&self, v: u32) -> Vec<u32> {
+        let mut start = self.vtet[v as usize];
+        if start == NONE || !self.alive[start as usize] || !self.tets[start as usize].v.contains(&v) {
+            match (0..self.tets.len()).find(|&t| self.alive[t] && self.tets[t].v.contains(&v)) {
+                Some(t) => start = t as u32,
+                None => return Vec::new(),
+            }
+        }
+        let mut out = vec![start];
+        let mut i = 0;
+        while i < out.len() {
+            let t = self.tets[out[i] as usize];
+            i += 1;
+            for k in 0..4 {
+                let nb = t.n[k];
+                if t.v[k] != v && nb != NONE && self.tets[nb as usize].v.contains(&v) && !out.contains(&nb) {
+                    out.push(nb);
+                }
+            }
+        }
+        out
+    }
+
+    /// Is `a`-`b` an edge of the mesh?
+    pub fn has_edge(&self, a: u32, b: u32) -> bool {
+        self.star(a).iter().any(|&t| self.tets[t as usize].v.contains(&b))
+    }
+
+    /// A tet with face `a`, `b`, `c`, if the mesh has that face.
+    pub fn find_face(&self, a: u32, b: u32, c: u32) -> Option<u32> {
+        self.star(a).into_iter().find(|&t| {
+            let v = self.tets[t as usize].v;
+            v.contains(&b) && v.contains(&c)
+        })
     }
 
     /// Inserts point `p` (an index into `points`).
@@ -293,7 +351,7 @@ impl Delaunay {
 
     /// Is `v` one of the four far-away points?
     pub fn is_far(&self, v: u32) -> bool {
-        v as usize >= self.n_input
+        (self.n_input..self.n_input + 4).contains(&(v as usize))
     }
 
     /// The tets that use input points only: the Delaunay mesh of the
