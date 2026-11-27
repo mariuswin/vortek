@@ -15,14 +15,16 @@
 //! 4. [`recover::inside`]: the tets outside the gap and in its holes
 //!    removed.
 //! 5. [`refine`]: points added inside until the tets are good enough
-//!    (TetGen's `-q`), then, aimed at what OpenFOAM sees, their dual
-//!    polyhedra.
+//!    (TetGen's `-q`); [`smooth`]: the added points made regular, so that
+//!    the dual polyhedra stand square on the edges; [`improve`]: the last
+//!    slivers flipped away.
 
 pub mod delaunay;
 pub mod improve;
 pub mod predicates;
 pub mod recover;
 pub mod refine;
+pub mod smooth;
 
 use crate::tetfill::{GapBoundary, Source, TetFill};
 use delaunay::NONE;
@@ -32,6 +34,7 @@ use delaunay::NONE;
 pub struct FillReport {
     pub recovery: recover::RecoveryReport,
     pub refine: Option<refine::RefineReport>,
+    pub smooth: Option<smooth::SmoothReport>,
     pub improve: Option<improve::ImproveReport>,
     pub delaunay_tets: usize,
     pub tets: usize,
@@ -57,6 +60,7 @@ pub fn fill(boundary: &GapBoundary, quality: Option<&refine::Quality>) -> Result
     let inside = recover::inside(&mut d, &boundary.holes, &locked);
     d.keep_only(&inside);
     let refined = quality.map(|q| refine::refine(&mut d, &locked, q));
+    let smoothed = quality.map(|q| smooth::smooth(&mut d, &locked, n + 4, q.smoothing_rounds));
     let improved = quality.map(|q| improve::improve(&mut d, &locked, n + 4, q.min_dihedral_deg, 4));
     let inside: Vec<u32> = (0..d.tets.len() as u32).filter(|&t| d.alive[t as usize]).collect();
     // Points: the boundary's in their order, then those added that a tet
@@ -81,6 +85,6 @@ pub fn fill(boundary: &GapBoundary, quality: Option<&refine::Quality>) -> Result
         // TetFill's orientation is the opposite of the predicates'.
         tets.push([w[0], w[2], w[1], w[3]]);
     }
-    let report = FillReport { recovery, refine: refined, improve: improved, delaunay_tets, tets: tets.len() };
+    let report = FillReport { recovery, refine: refined, smooth: smoothed, improve: improved, delaunay_tets, tets: tets.len() };
     Ok((TetFill { points, source, tets }, report))
 }

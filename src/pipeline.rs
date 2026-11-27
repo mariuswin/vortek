@@ -208,6 +208,8 @@ pub enum MeshError {
     /// where the flood fill got out through a hole in the surface.
     Fluid(classify::FillError),
     TetGen(tetfill::FillError),
+    /// Our tet mesher could not fill the gap.
+    TetFill(String),
     /// Joining the pieces failed: somewhere the layer top touched the core.
     Assemble(String),
     Cancelled,
@@ -231,6 +233,7 @@ impl std::fmt::Display for MeshError {
             MeshError::Refinement(e) => write!(f, "{e}"),
             MeshError::Fluid(e) => write!(f, "{e}"),
             MeshError::TetGen(e) => write!(f, "{e}"),
+            MeshError::TetFill(e) => write!(f, "filling the gap with tets: {e}"),
             MeshError::Assemble(e) => write!(f, "{e}"),
             MeshError::Cancelled => write!(f, "cancelled"),
         }
@@ -555,7 +558,33 @@ pub fn mesh(input: MeshInput, workdir: &Path, obs: &mut dyn Observer) -> Result<
     // 4. Fill the gap between layers and core with tets.
     let t = begin(obs, Stage::GapFill)?;
     let boundary = tetfill::gap_boundary(&core, &lay, &layer_mesh);
-    let fill = tetfill::run_tetgen(&boundary, workdir, 1.3).map_err(MeshError::TetGen)?;
+    let mesher = crate::settings::TetMesher::resolve(settings.advanced.tet_mesher).map_err(MeshError::TetFill)?;
+    let fill = match mesher {
+        crate::settings::TetMesher::TetGen => tetfill::run_tetgen(&boundary, workdir, 1.3).map_err(MeshError::TetGen)?,
+        crate::settings::TetMesher::Own => {
+            let (fill, report) = crate::tet::fill(&boundary, Some(&crate::tet::refine::Quality::default())).map_err(|e| {
+                // The boundary, to look at what went wrong (as TetGen's input).
+                let _ = std::fs::create_dir_all(workdir);
+                let poly = workdir.join("gap.poly");
+                match tetfill::write_poly(&poly, &boundary) {
+                    Ok(()) => MeshError::TetFill(format!("{e} (the boundary is in {})", poly.display())),
+                    Err(_) => MeshError::TetFill(e),
+                }
+            })?;
+            let r = &report.recovery;
+            obs.log(&format!(
+                "            own tet mesher: {} of {} missing boundary edges and {} of {} faces recovered, {} points added for it; {:?}; {:?}",
+                r.segments_recovered,
+                r.segments_missing,
+                r.faces_recovered,
+                r.faces_missing,
+                r.steiner_points,
+                report.refine,
+                report.improve
+            ));
+            fill
+        }
+    };
     let tet_mesh = tetfill::tet_mesh(&fill);
     obs.step(Stage::GapFill, t.elapsed(), &format!("{} tets", fill.tets.len()));
     {

@@ -72,6 +72,40 @@ pub struct Advanced {
     pub gap_tilt: f64,
     /// How the layer columns are sized at bends (`layers::LayerOffset`).
     pub layer_offset: crate::layers::LayerOffset,
+    /// What fills the gap between layers and core with tets. Default
+    /// TetGen, for now; the environment variable `HCM_TET` (`tetgen` or
+    /// `own`) overrides it.
+    pub tet_mesher: TetMesher,
+}
+
+/// The tet mesher for the gap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TetMesher {
+    /// The external TetGen program (`tetfill::run_tetgen`).
+    TetGen,
+    /// Ours (`tet::fill`), in the process.
+    Own,
+}
+
+impl std::str::FromStr for TetMesher {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "tetgen" => Ok(TetMesher::TetGen),
+            "own" => Ok(TetMesher::Own),
+            _ => Err(format!("tet mesher {s}: tetgen or own")),
+        }
+    }
+}
+
+impl TetMesher {
+    /// `chosen`, unless `HCM_TET` says otherwise.
+    pub fn resolve(chosen: TetMesher) -> Result<TetMesher, String> {
+        match std::env::var("HCM_TET") {
+            Ok(v) if !v.is_empty() => v.parse(),
+            _ => Ok(chosen),
+        }
+    }
 }
 
 impl Default for Advanced {
@@ -86,6 +120,7 @@ impl Default for Advanced {
             level_step_tilt: 0.25,
             gap_tilt: 0.4,
             layer_offset: crate::layers::LayerOffset::Face,
+            tet_mesher: TetMesher::TetGen,
         }
     }
 }

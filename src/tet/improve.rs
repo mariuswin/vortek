@@ -49,7 +49,7 @@ impl Delaunay {
     /// The tets round the edge `a`-`b` in order, and the ring of points
     /// round it, oriented so that `[a, b, r[i], r[i + 1]]` is positive;
     /// `None` if the edge is on the boundary of the mesh.
-    fn edge_ring(&self, a: u32, b: u32) -> Option<(Vec<u32>, Vec<u32>)> {
+    pub(crate) fn edge_ring(&self, a: u32, b: u32) -> Option<(Vec<u32>, Vec<u32>)> {
         let first = self.star(a).into_iter().find(|&t| self.tets[t as usize].v.contains(&b))?;
         let mut tets = vec![first];
         let others = |t: u32| -> [u32; 2] {

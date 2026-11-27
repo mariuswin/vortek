@@ -68,6 +68,8 @@ pub struct Delaunay {
     cavity: Vec<u32>,
     boundary: Vec<(u32, usize)>,
     open_edges: Vec<((u32, u32), u32, usize)>,
+    /// The tets the last local replacement made (`recover::try_replace`).
+    pub(crate) last_new: Vec<u32>,
 }
 
 impl Delaunay {
@@ -117,6 +119,7 @@ impl Delaunay {
             cavity: Vec::new(),
             boundary: Vec::new(),
             open_edges: Vec::new(),
+            last_new: Vec::new(),
         };
         for p in insertion_order(points) {
             d.insert(p)?;

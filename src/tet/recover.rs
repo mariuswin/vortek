@@ -221,6 +221,7 @@ impl Delaunay {
                 self.vtet[v as usize] = id;
             }
         }
+        self.last_new = ids;
         Ok(())
     }
 

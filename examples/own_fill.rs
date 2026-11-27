@@ -75,6 +75,99 @@ fn tetgen_tets(dir: &std::path::Path) -> Option<(Vec<[f64; 3]>, Vec<[u32; 4]>)> 
     Some((pts, tets))
 }
 
+/// Interior faces whose two tets are not locally Delaunay: the far corner
+/// of one strictly inside the other's circumsphere.
+fn not_delaunay(points: &[[f64; 3]], tets: &[[u32; 4]]) -> usize {
+    use hexcoremesher::tet::predicates::{insphere, orient};
+    let mut faces: std::collections::HashMap<[u32; 3], Vec<(usize, u32)>> = Default::default();
+    for (i, t) in tets.iter().enumerate() {
+        for k in 0..4 {
+            let mut f: Vec<u32> = (0..4).filter(|&j| j != k).map(|j| t[j]).collect();
+            f.sort_unstable();
+            faces.entry([f[0], f[1], f[2]]).or_default().push((i, t[k]));
+        }
+    }
+    let mut bad = 0;
+    for v in faces.values() {
+        if v.len() != 2 {
+            continue;
+        }
+        let t = tets[v[0].0].map(|i| &points[i as usize]);
+        // TetFill's orientation is the opposite of the predicates'.
+        let (a, b, c, d) = if orient(t[0], t[1], t[2], t[3]) > 0.0 { (t[0], t[1], t[2], t[3]) } else { (t[0], t[2], t[1], t[3]) };
+        if insphere(a, b, c, d, &points[v[1].1 as usize]) > 0.0 {
+            bad += 1;
+        }
+    }
+    bad
+}
+
+/// The median dual seen per interior edge: the face between the cells of
+/// its ends is the ring of tet centroids round it (dual.rs drops the face
+/// centroids); its tilt against the edge, in degrees. For edges between
+/// two added points (`a >= nb` and `b >= nb`) and the others: mean, and
+/// how many over 30 and 40.
+fn dual_tilt(points: &[[f64; 3]], tets: &[[u32; 4]], nb: usize) -> String {
+    let mut ring: std::collections::HashMap<(u32, u32), Vec<(usize, [u32; 2])>> = Default::default();
+    for (i, t) in tets.iter().enumerate() {
+        for a in 0..4 {
+            for b in a + 1..4 {
+                let o: Vec<u32> = (0..4).filter(|&k| k != a && k != b).map(|k| t[k]).collect();
+                let key = (t[a].min(t[b]), t[a].max(t[b]));
+                ring.entry(key).or_default().push((i, [o[0], o[1]]));
+            }
+        }
+    }
+    let g = |i: usize| {
+        let p = tets[i].map(|v| points[v as usize]);
+        [0, 1, 2].map(|k| (p[0][k] + p[1][k] + p[2][k] + p[3][k]) / 4.0)
+    };
+    let mut stats = [(0usize, 0.0f64, 0usize, 0usize); 2];
+    for (&(a, b), around) in &ring {
+        // Order the ring: consecutive tets share one of the other corners.
+        let mut order = vec![around[0]];
+        let mut used = vec![false; around.len()];
+        used[0] = true;
+        let mut cur = around[0].1[1];
+        let mut closed = false;
+        loop {
+            let Some(j) = (0..around.len()).find(|&j| !used[j] && around[j].1.contains(&cur)) else { break };
+            used[j] = true;
+            let o = around[j].1;
+            cur = if o[0] == cur { o[1] } else { o[0] };
+            order.push(around[j]);
+            if cur == around[0].1[0] {
+                closed = used.iter().all(|&u| u);
+                break;
+            }
+        }
+        if !closed {
+            continue;
+        }
+        let (pa, pb) = (points[a as usize], points[b as usize]);
+        let m = [0, 1, 2].map(|k| 0.5 * (pa[k] + pb[k]));
+        let mut s = [0.0; 3];
+        for w in 0..order.len() {
+            let (x, y) = (g(order[w].0), g(order[(w + 1) % order.len()].0));
+            let (u, v) = ([0, 1, 2].map(|k| x[k] - m[k]), [0, 1, 2].map(|k| y[k] - m[k]));
+            s[0] += u[1] * v[2] - u[2] * v[1];
+            s[1] += u[2] * v[0] - u[0] * v[2];
+            s[2] += u[0] * v[1] - u[1] * v[0];
+        }
+        let e = [0, 1, 2].map(|k| pb[k] - pa[k]);
+        let c = (s[0] * e[0] + s[1] * e[1] + s[2] * e[2]).abs()
+            / ((s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt() * (e[0] * e[0] + e[1] * e[1] + e[2] * e[2]).sqrt());
+        let deg = c.clamp(-1.0, 1.0).acos().to_degrees();
+        let st = &mut stats[((a as usize) < nb || (b as usize) < nb) as usize];
+        st.0 += 1;
+        st.1 += deg;
+        st.2 += (deg > 30.0) as usize;
+        st.3 += (deg > 40.0) as usize;
+    }
+    let f = |s: (usize, f64, usize, usize)| format!("{} edges mean {:.2} >30 {} >40 {}", s.0, s.1 / s.0.max(1) as f64, s.2, s.3);
+    format!("dual tilt, inner edges: {}; edges at the boundary: {}", f(stats[0]), f(stats[1]))
+}
+
 /// Tets, volume, and quality: dihedral angles under 10 and 3 degrees, the
 /// smallest, radius-edge ratios above 1.3 and 2.
 fn stats(points: &[[f64; 3]], tets: &[[u32; 4]]) -> String {
@@ -92,14 +185,21 @@ fn stats(points: &[[f64; 3]], tets: &[[u32; 4]]) -> String {
         r2 += (r > 2.0) as usize;
     }
     format!(
-        "{} tets, {} points, volume {vol:.6e}; dihedral < 10: {d10}, < 3: {d3}, min {dmin:.2}; radius-edge > 1.3: {r13}, > 2: {r2}",
+        "{} tets, {} points, {} faces not Delaunay, volume {vol:.6e}; dihedral < 10: {d10}, < 3: {d3}, min {dmin:.2}; radius-edge > 1.3: {r13}, > 2: {r2}",
         tets.len(),
-        points.len()
+        points.len(),
+        not_delaunay(points, tets)
     )
 }
 
 fn main() {
-    let quality = (std::env::var("HCM_NOREFINE").is_err()).then(hexcoremesher::tet::refine::Quality::default);
+    let quality = (std::env::var("HCM_NOREFINE").is_err()).then(|| {
+        let mut q = hexcoremesher::tet::refine::Quality::default();
+        if let Some(n) = std::env::var("HCM_ODT").ok().and_then(|v| v.parse().ok()) {
+            q.smoothing_rounds = n;
+        }
+        q
+    });
     for dir in std::env::args().skip(1) {
         let dir = std::path::PathBuf::from(dir);
         let b = read_poly(&dir.join("gap.poly"));
@@ -112,10 +212,11 @@ fn main() {
                 let r = &report.recovery;
                 println!("{}  ({took:.2?}, {negative} not positive)", dir.display());
                 println!(
-                    "  recovered {} of {} missing edges, {} of {} faces, {} points added; refine {:?}; improve {:?}",
-                    r.segments_recovered, r.segments_missing, r.faces_recovered, r.faces_missing, r.steiner_points, report.refine, report.improve
+                    "  recovered {} of {} missing edges, {} of {} faces, {} points added; refine {:?}; smooth {:?}; improve {:?}",
+                    r.segments_recovered, r.segments_missing, r.faces_recovered, r.faces_missing, r.steiner_points, report.refine, report.smooth, report.improve
                 );
                 println!("  ours:   {}", stats(&fill.points, &fill.tets));
+                println!("          {}", dual_tilt(&fill.points, &fill.tets, b.points.len()));
                 if std::env::var("HCM_SLIVERS").is_ok() {
                     use hexcoremesher::tetfill::Source;
                     let mut by: std::collections::BTreeMap<String, usize> = Default::default();
@@ -139,6 +240,7 @@ fn main() {
                 }
                 if let Some((p, tets)) = tetgen_tets(&dir) {
                     println!("  TetGen: {}", stats(&p, &tets));
+                    println!("          {}", dual_tilt(&p, &tets, b.points.len()));
                 }
             }
         }

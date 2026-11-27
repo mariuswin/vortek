@@ -32,11 +32,13 @@ pub struct Quality {
     pub min_dihedral_deg: f64,
     /// Points added, at most, per boundary point: a guard, not a target.
     pub max_points_per_boundary_point: f64,
+    /// Rounds of smoothing the added points for the dual (`tet::smooth`).
+    pub smoothing_rounds: usize,
 }
 
 impl Default for Quality {
     fn default() -> Quality {
-        Quality { radius_edge: 1.3, min_dihedral_deg: 10.0, max_points_per_boundary_point: 10.0 }
+        Quality { radius_edge: 1.3, min_dihedral_deg: 10.0, max_points_per_boundary_point: 10.0, smoothing_rounds: 8 }
     }
 }
 

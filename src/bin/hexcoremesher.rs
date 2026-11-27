@@ -65,6 +65,7 @@ options:
       --refine-factor F     cell count growth when refining (2)
       --yplus-from RUN      size the layers for a target y+ from a run ...
       --yplus Y             ... with this y+
+      --tet M               tet mesher for the gap: tetgen or own (default tetgen)
       --no-optimise         skip the quality pass
   -h, --help                this text
   -V, --version             the version
@@ -95,6 +96,7 @@ pub fn run(default_root: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let mut gap_tilt: Option<f64> = None;
     let mut layer_offset: Option<layers::LayerOffset> = None;
     let mut noisy_surface = false;
+    let mut tet_mesher: Option<hexcoremesher::settings::TetMesher> = None;
     let mut output: Option<PathBuf> = None;
     let mut refine_from: Option<std::path::PathBuf> = None;
     let mut refine_factor = 2.0;
@@ -124,6 +126,8 @@ pub fn run(default_root: &Path) -> Result<(), Box<dyn std::error::Error>> {
             refine_factor = it.next().unwrap_or_default().parse()?;
         } else if a == "--tilt" {
             tilt = Some(it.next().unwrap_or_default().parse()?);
+        } else if a == "--tet" {
+            tet_mesher = Some(it.next().unwrap_or_default().parse::<hexcoremesher::settings::TetMesher>()?);
         } else if a == "--noisy-surface" {
             noisy_surface = true;
         } else if a == "--layer-offset" {
@@ -158,7 +162,10 @@ pub fn run(default_root: &Path) -> Result<(), Box<dyn std::error::Error>> {
     };
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let (path, name) = resolve(root, geometry)?;
-    tetfill::check_tetgen()?;
+    let mesher = hexcoremesher::settings::TetMesher::resolve(tet_mesher.unwrap_or(hexcoremesher::settings::TetMesher::TetGen))?;
+    if mesher == hexcoremesher::settings::TetMesher::TetGen {
+        tetfill::check_tetgen()?;
+    }
     // A refined mesh does not overwrite the one it was refined from, unless
     // asked to by name.
     let name = match out_name {
@@ -194,6 +201,7 @@ pub fn run(default_root: &Path) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(x) = layer_offset {
         options.advanced.layer_offset = x;
     }
+    options.advanced.tet_mesher = mesher;
     options.noisy_surface = noisy_surface;
     options.optimise = !skip_optimise;
     if let Some(run) = &refine_from {
