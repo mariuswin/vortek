@@ -44,17 +44,45 @@ volume term in the quality pass, are the two ideas not tried yet.
 
 ## Open, roughly by payoff
 
-- **Refinement from a solution fails on the Ahmed body** (found through
-  Vortek, which passes the run's fields in memory at full precision): a
-  492k-cell mesh (`ahmed25_box 0.002 --layers body,stilts
-  --bare-coarsening 3`), its k-omega SST solution after 3000 iterations,
-  refined by factors 1.8, 2 and 2.5, stops in TetGen with "the input
-  surface mesh contains self-intersections"; 2.2 meshes at 98.5 degrees
-  non-orthogonality; 1.5 gives 632k cells at 68.3 degrees and passes
-  checkMesh. The same solution exported as ascii (`--refine-from`, six
-  digits) gets through at 2 (695k cells, 3 failed face pyramids), so the
-  outcome turns on small differences in the size field. Probably where
-  the refined core meets the layer top or the coarse floor.
+- **Refinement from a solution on the Ahmed body** (found through Vortek,
+  which passes the run's fields in memory at full precision): a 492k-cell
+  mesh (`ahmed25_box 0.002 --layers body,stilts --bare-coarsening 3`) and
+  its k-omega SST solution after 3000 iterations, refined by factors 1.8
+  to 2.5. Three separate problems:
+  - *Folds on the floor at factor 2* (fixed): a vertex pushed out of its
+    own ring, its fan folded over a neighbour; every remesh step keeps a
+    fold once it is there. The wall remesh now ends with an unfold pass.
+    Factor 2 then meshes with both tet meshers; TetGen's result has one
+    broken cell ("edge used 4 times"), ours passes (698k cells, 70.5
+    degrees, 1 failed face pyramid).
+  - *Needle fans on the floor at factor 1.8* (open): the tunnel floor
+    comes as fans from the tunnel corners to the points round the stilt
+    feet, needles up to 4.4 m long and a millimetre wide. The refined
+    size field cuts them into strips of slivers faster than the remesh
+    mends them: 3373 folds, 23825 flat triangles, both tet meshers stop.
+    Lawson flips on coplanar pairs before the iterations and after every
+    round of splits fix it (0 folds, smallest angle 13 degrees, 1.8
+    meshes), and bring the blob's and cone's max non-orthogonality down
+    from 77.7 and 71.3 to about 50 and 55, but break ONERA M6 (next
+    item). Branch `wip/remesh-sliver-flips`.
+  - *Thin gap where a stilt meets the body* at factor 2.5: both meshers
+    have their bad faces there; TetGen's fill 1 bad transition face
+    (73.1 degrees, no failed pyramids), ours 22 (87.9 degrees, 15 failed
+    face pyramids). At 2.2 ours gives 71.5 degrees and no failed pyramids.
+
+- **ONERA M6, the root trailing edge on the symmetry wall is fragile.**
+  The layer columns at the knife-edge trailing edge fan out and slide
+  along the bare wall; the shrink then has to move the wall points round
+  the fan out of the way. Where the wall vertex next to the trailing-edge
+  tip is tied to the whole fan (to both sides of it), it would have to
+  move about three column lengths, its neighbours with it, and the
+  shrink cannot do that: folded unlayered triangles, self-intersections.
+  Today's wall happens to avoid it; any change to the remesh (all the
+  flip variants on the branch above) brings it back. `HCM_SHRINK=1`
+  prints the folded triangles and what is round them. A fix needs the
+  fan in view: tie the fan triangles to a wall vertex behind the
+  trailing edge, or flip unlayered triangles in the shrink (keeping
+  `fan_tri`, `origin_tri` and `partner` right for `dual.rs`).
 
 - **The stress test** (`examples/stress.rs`, `tools/stress.sh`, README
   "Stress test"). Seed 1, 36 cases: 20 pass, 12 fail `checkMesh`, 4 stop

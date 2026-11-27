@@ -37,7 +37,41 @@ first in their order, then the points added inside (`Source::Steiner`).
 The same quality as TetGen's `-q1.3/10` at least: radius-edge ratio 1.3,
 dihedral angles 10 degrees.
 
-## Stages
+## State
+
+Stages 1 to 6 are in (`src/tet/`); `--tet own`, `HCM_TET=own` or
+`Advanced::tet_mesher` choose it, TetGen is still the default. On the
+five reference cases through the whole pipeline it is at least as good
+as TetGen on nearly every number (max non-orthogonality equal or lower,
+mean equal or lower, fewer cells not decomposable, fewer volume ratios
+below 0.1), worse on ONERA's hex-polyhedron faces over 40 degrees and on
+the worst volume ratio of the sphere and ONERA; the fill takes about
+twice TetGen's time. Refining the Ahmed body from its solution it meshes
+where TetGen fails or breaks a cell (factor 2), but at 2.5 it does worse
+in the thin gap where a stilt meets the body (docs/HANDOFF.md). Before
+it becomes the default: that thin gap, then speed (the smoothing rounds
+and `Delaunay::star`, a linear search per call, are the obvious costs).
+
+What each stage does, in the order `tet::fill` runs them:
+
+- `delaunay`: Bowyer-Watson, exact predicates with symbolic perturbation.
+- `recover`: missing edges as stars from an end; what is still missing as
+  patches of triangles joined by missing edges, the hole round a patch
+  cut in two by it and each side filled as a star from a corner or an
+  added point, the hole growing where no point sees a side whole.
+- `recover::inside`: flood from the far points and the hole points.
+- `refine`: circumcentres of bad tets (radius-edge 1.3, dihedral 10),
+  cavities stopping at the boundary, none beyond it or in a boundary
+  face's diametral sphere.
+- `smooth`: optimal Delaunay smoothing of the added points and Lawson
+  flips back to Delaunay, eight rounds: the median dual's faces stand
+  square on the edges (on the car 8.5 degrees mean tilt between added
+  points, against 14.5 before and 9.8 for TetGen's mesh).
+- `improve`: edge removal (best triangulation of the ring), 2-3 flips and
+  smoothing for the last slivers.
+
+## Stages (the plan as it was)
+
 
 1. **Predicates** (`tet/predicates.rs`, done). Orientation and in-sphere
    by Shewchuk's exact adaptive arithmetic (the `robust` crate), and the

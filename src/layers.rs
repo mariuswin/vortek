@@ -549,6 +549,39 @@ fn shrink(wall: &mut TriSurface, layered: &[bool], tri_normal: &[[f64; 3]], colu
             break;
         }
     }
+    if std::env::var_os("HCM_SHRINK").is_some() {
+        for (i, &t) in unl.iter().enumerate() {
+            let tri = wall.tris[t];
+            let p = [top(points, tri[0] as usize), top(points, tri[1] as usize), top(points, tri[2] as usize)];
+            if dot(cross(sub(p[1], p[0]), sub(p[2], p[0])), ref_n[i]) <= 0.0 {
+                let what: Vec<String> = tri
+                    .iter()
+                    .map(|&v| {
+                        let v = v as usize;
+                        format!(
+                            "{v}{}{}{} ring {}",
+                            if column[v] { " column" } else { "" },
+                            if pinned[v] { " pinned" } else { "" },
+                            if movable.contains(&v) { " movable" } else { "" },
+                            ring[v] as i64
+                        )
+                    })
+                    .collect();
+                eprintln!("HCM_SHRINK folded unlayered triangle at {:.4?}: {what:?}", p[0]);
+                for &x in &tri {
+                    let x = x as usize;
+                    eprintln!("HCM_SHRINK   {x}: wall {:.5?} top {:.5?}", wall.points[x], top(points, x));
+                }
+                let v = tri.iter().map(|&x| x as usize).find(|&x| !column[x]).unwrap_or(tri[0] as usize);
+                for &i in &vt[v] {
+                    let tt = wall.tris[unl[i]];
+                    let q = [top(points, tt[0] as usize), top(points, tt[1] as usize), top(points, tt[2] as usize)];
+                    let a = dot(cross(sub(q[1], q[0]), sub(q[2], q[0])), ref_n[i]);
+                    eprintln!("HCM_SHRINK   around {v}: {tt:?} signed area {a:.3e}, columns {:?}", tt.map(|x| column[x as usize]));
+                }
+            }
+        }
+    }
     for v in 0..nv {
         if !column[v] {
             wall.points[v] = points[v];
