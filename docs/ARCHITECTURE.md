@@ -267,10 +267,9 @@ Still missing in the mesher:
 - a warning when the surface holds several separate fluid regions (only the one holding the fluid
   point is meshed).
 
-In the product the mesher still runs as a child process, because it calls TetGen as an external
-program and is beta software. The mesher's own tet mesher (`HCM_TET=own`) is in and close to
-TetGen's quality; once it is the default it replaces TetGen in both the open-source and the hosted
-editions.
+In the product the mesher still runs as a child process, because it is beta software. It no
+longer needs TetGen: its own tet mesher fills the gap by default (TetGen only with
+`HCM_TET=tetgen`, for comparison), in both the open-source and the hosted editions.
 
 ## Licensing and repository rules
 
@@ -282,7 +281,7 @@ editions.
 - **The mesher is GPL** and owned by the same author, who uses it here under the owner's rights.
 - **OpenFOAM is GPL and only ever runs as a separate program.** It is never linked into Vortek.
   If a self-hosting bundle ships OpenFOAM, its source goes with it.
-- **TetGen is AGPL.** It must be replaced (see above) before any commercial release.
+- **TetGen is AGPL.** It is no longer needed (see above); the hosted service must not install it.
 - **"OpenFOAM" is a trademark of OpenCFD Ltd.** The product may say "uses OpenFOAM®" with the
   usual non-endorsement notice, but never carry the name.
 - **Nothing secret goes into git history:** no keys, customer data or internal figures. Secrets
@@ -297,8 +296,7 @@ editions.
    and the refinement loop.
 2. **`vortek serve`:** the browser client is the WebAssembly build. This tests the protocol under
    real conditions.
-3. **Hosted service:** accounts, sandboxed workers, storage and billing. The own tet mesher must be
-   done by then.
+3. **Hosted service:** accounts, sandboxed workers, storage and billing.
 
 ## Open questions
 

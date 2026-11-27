@@ -21,8 +21,8 @@ vortek all mycase                          # mesh, set up, run
 from the old solution mapped onto the new mesh, and runs again (`--yplus
 50` also sizes the first layer from the wall shear). Drag and lift come
 from `[forces.<name>]` tables in `case.toml`; `vortek report` shows them.
-Meshing needs TetGen on the `PATH`, unless `HCM_TET=own` picks the
-mesher's own tet mesher. Running needs OpenFOAM (ESI,
+Meshing needs nothing else (the mesher has its own tet mesher; TetGen is
+only used if asked for with `HCM_TET=tetgen`). Running needs OpenFOAM (ESI,
 openfoam.com): its solvers on the `PATH`, or the `openfoam` launcher.
 The case folder is a plain OpenFOAM case; open `case.foam` in ParaView.
 

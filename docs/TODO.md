@@ -82,10 +82,8 @@ over (`manual`) or switched off (`removed`). The full design
   docs/HANDOFF.md).
 - Errors with the places where layers cannot be made valid.
 - A warning when the surface holds several separate fluid regions.
-- The own tet mesher as the default in place of TetGen. It is in and
-  chosen with `HCM_TET=own` (in the mesher, `--tet own`); it beats
-  TetGen on mean non-orthogonality and small volume ratios everywhere,
-  but not yet on the maximum on ONERA and the refined Ahmed body, and it
-  takes 1 to 1.8 times as long. Then
-  a `[mesh]` setting for it is not needed, and the mesher can run in the
-  process instead of as a child.
+- Better polyhedra from the own tet mesher (now the default): Voronoi
+  faces in the transition region and points mirrored across the hex
+  faces, where nearly all the non-orthogonality is.
+- Run the mesher in the process instead of as a child, once it has seen
+  more cases; it no longer needs TetGen.
