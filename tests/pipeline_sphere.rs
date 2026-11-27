@@ -1,5 +1,6 @@
-//! End to end on a coarse sphere: remesh, layers, core, TetGen fill, dual,
-//! one mesh. Needs TetGen (`$TETGEN` or on the PATH); skipped otherwise.
+//! End to end on a coarse sphere: remesh, layers, core, tet fill, dual,
+//! one mesh. With our own tet mesher always; with TetGen as well if it is
+//! there (`$TETGEN` or on the PATH).
 //!
 //!     cargo test --release --test pipeline_sphere
 
@@ -16,10 +17,19 @@ fn tetgen_available() -> bool {
 
 #[test]
 fn coarse_sphere_end_to_end() {
+    end_to_end(false);
+}
+
+#[test]
+fn coarse_sphere_end_to_end_with_tetgen() {
     if !tetgen_available() {
         eprintln!("tetgen not found, skipping (install TetGen or set TETGEN)");
         return;
     }
+    end_to_end(true);
+}
+
+fn end_to_end(tetgen: bool) {
     let geo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/reference/geometries/sphere.stl.gz");
     let (input, _) = stl::read_stl_gz_file(geo).unwrap();
     let bb = input.bbox().unwrap();
@@ -45,7 +55,11 @@ fn coarse_sphere_end_to_end() {
 
     let work = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pipeline_sphere");
     let boundary = tetfill::gap_boundary(&core, &lay, &lmesh);
-    let fill = tetfill::run_tetgen(&boundary, &work, 1.3).unwrap();
+    let fill = if tetgen {
+        tetfill::run_tetgen(&boundary, &work, 1.3).unwrap()
+    } else {
+        hexcoremesher::tet::fill(&boundary, Some(&hexcoremesher::tet::refine::Quality::default())).unwrap().0
+    };
 
     let parts = vec![0; lay.wall.num_tris()];
     let (mut mesh, rep) = dual::assemble(&core, &lay, &fill, &parts, &["wall".to_string()], 0.25).unwrap();

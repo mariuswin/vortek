@@ -860,7 +860,7 @@ fn diagnose(mesh: &PolyMesh, drep: &dual::DualReport, q: &check::Quality, skippe
         if std::env::var("HCM_LBAD").is_ok() {
             let mut bad: Vec<usize> = bad.clone();
             bad.extend(&q.skew_faces);
-            for &f in bad.iter().take(12) {
+            for &f in bad.iter().take(40) {
                 if f >= mesh.neighbour.len() {
                     continue;
                 }

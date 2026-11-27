@@ -83,7 +83,7 @@ pub fn fill(boundary: &GapBoundary, quality: Option<&refine::Quality>) -> Result
     lap(4);
     let improved = quality.map(|q| improve::improve(&mut d, &locked, n + 4, q.min_dihedral_deg, 4));
     lap(5);
-    let runs = quality.map(|_| improve::straighten_runs(&mut d, &locked, 60.0, 5.0));
+    let runs = quality.map(|_| improve::straighten_runs(&mut d, &locked, 45.0, 5.0));
     lap(6);
     let inside: Vec<u32> = (0..d.tets.len() as u32).filter(|&t| d.alive[t as usize]).collect();
     // Points: the boundary's in their order, then those added that a tet
