@@ -39,18 +39,24 @@ dihedral angles 10 degrees.
 
 ## State
 
-Stages 1 to 6 are in (`src/tet/`); `--tet own`, `HCM_TET=own` or
-`Advanced::tet_mesher` choose it, TetGen is still the default. Against
-TetGen through the whole pipeline (five reference cases, the Ahmed body
-refined by 1.8 and 2.5; 2026-11-27): lower or equal mean
-non-orthogonality everywhere and fewer volume ratios below 0.1
-everywhere, fewer cells not decomposable in five cases of seven, max
-non-orthogonality equal on four, higher on ONERA (76.9 against 75.3)
-and the Ahmed body at 2.5 (75.7 against 69.6), one stuck face pyramid on
-the Ahmed body at 1.8 where TetGen's has none. The fill takes 1 to 1.8
-times TetGen's time. Before it becomes the default: those maxima and
-that pyramid, then speed (the smoothing's flips and point moves are
-most of it).
+Our tet mesher fills the gap by default since 2026-11-27; `--tet
+tetgen` (or `HCM_TET=tetgen`, `Advanced::tet_mesher`) runs TetGen
+instead, for comparison. Against TetGen's fill through the whole
+pipeline (five reference cases, the Ahmed body refined by 1.8 and 2.5):
+the same max non-orthogonality everywhere (within 0.1 degree), no failed
+face pyramids where TetGen's leaves 4 and 1 on the refined Ahmed body, a
+lower mean, fewer volume ratios below 0.1 and fewer cells not
+decomposable everywhere; TetGen's keeps the better max skewness on the
+blob and the better worst volume ratio on the blob and the cone. About
+as fast.
+
+Next: better polyhedra from our own tets. Nearly all non-orthogonality
+is in the transition region (Ahmed by 2.5: faces between hexes and
+polyhedra 19 degrees on average, between polyhedra 14, between hexes 4):
+Voronoi faces there (square on the edges by construction, with the
+points already smoothed towards that), and points mirrored across the
+hex faces so the line between a hex and its neighbour crosses the face
+square on.
 
 What each stage does, in the order `tet::fill` runs them:
 
@@ -69,7 +75,7 @@ What each stage does, in the order `tet::fill` runs them:
   points, against 14.5 before and 9.8 for TetGen's mesh).
 - `improve`: edge removal (best triangulation of the ring), 2-3 flips and
   smoothing for the last slivers; then flips round boundary edges whose
-  dual face leans more than 60 degrees (`straighten_runs`).
+  dual face leans more than 45 degrees (`straighten_runs`).
 
 ## Stages (the plan as it was)
 
