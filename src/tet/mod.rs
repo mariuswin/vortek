@@ -14,12 +14,15 @@
 //!    needed, are allowed).
 //! 4. [`recover::inside`]: the tets outside the gap and in its holes
 //!    removed.
-//! 5. Quality: points added inside until the tets, and above all their
-//!    dual polyhedra, are good enough.
+//! 5. [`refine`]: points added inside until the tets are good enough
+//!    (TetGen's `-q`), then, aimed at what OpenFOAM sees, their dual
+//!    polyhedra.
 
 pub mod delaunay;
+pub mod improve;
 pub mod predicates;
 pub mod recover;
+pub mod refine;
 
 use crate::tetfill::{GapBoundary, Source, TetFill};
 use delaunay::NONE;
@@ -28,13 +31,16 @@ use delaunay::NONE;
 #[derive(Debug, Clone)]
 pub struct FillReport {
     pub recovery: recover::RecoveryReport,
+    pub refine: Option<refine::RefineReport>,
+    pub improve: Option<improve::ImproveReport>,
     pub delaunay_tets: usize,
     pub tets: usize,
 }
 
 /// The gap filled with tets by our own mesher: Delaunay, boundary
-/// recovery, outside and holes removed. No quality refinement yet.
-pub fn fill(boundary: &GapBoundary) -> Result<(TetFill, FillReport), String> {
+/// recovery, outside and holes removed, then refined to `quality` (none:
+/// no points added but those recovery needs).
+pub fn fill(boundary: &GapBoundary, quality: Option<&refine::Quality>) -> Result<(TetFill, FillReport), String> {
     let n = boundary.points.len();
     let mut d = delaunay::Delaunay::new(&boundary.points).map_err(|e| e.to_string())?;
     let delaunay_tets = d.without_far_points().len();
@@ -49,6 +55,10 @@ pub fn fill(boundary: &GapBoundary) -> Result<(TetFill, FillReport), String> {
         ));
     }
     let inside = recover::inside(&mut d, &boundary.holes, &locked);
+    d.keep_only(&inside);
+    let refined = quality.map(|q| refine::refine(&mut d, &locked, q));
+    let improved = quality.map(|q| improve::improve(&mut d, &locked, n + 4, q.min_dihedral_deg, 4));
+    let inside: Vec<u32> = (0..d.tets.len() as u32).filter(|&t| d.alive[t as usize]).collect();
     // Points: the boundary's in their order, then those added that a tet
     // inside uses (the four far points and points added outside dropped).
     let mut index: Vec<u32> = (0..d.points.len() as u32).map(|v| if v < n as u32 { v } else { NONE }).collect();
@@ -71,6 +81,6 @@ pub fn fill(boundary: &GapBoundary) -> Result<(TetFill, FillReport), String> {
         // TetFill's orientation is the opposite of the predicates'.
         tets.push([w[0], w[2], w[1], w[3]]);
     }
-    let report = FillReport { recovery, delaunay_tets, tets: tets.len() };
+    let report = FillReport { recovery, refine: refined, improve: improved, delaunay_tets, tets: tets.len() };
     Ok((TetFill { points, source, tets }, report))
 }
