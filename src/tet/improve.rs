@@ -19,8 +19,9 @@
 //! the boundary: no boundary face or edge is touched.
 
 use super::delaunay::{Delaunay, NONE};
-use super::recover::{edge_key, face_key, Locked};
+use super::recover::{edge_key, Locked};
 use super::refine::min_dihedral_deg;
+use crate::geom::{dot, sub};
 
 /// What [`improve`] did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -162,10 +163,10 @@ impl Delaunay {
         if u == NONE {
             return false;
         }
-        let f: Vec<u32> = (0..4).filter(|&i| i != k).map(|i| tet.v[i]).collect();
-        if locked.faces.contains(&face_key(f[0], f[1], f[2])) {
+        if self.is_boundary_face(t, k, &locked.faces) {
             return false;
         }
+        let f: Vec<u32> = (0..4).filter(|&i| i != k).map(|i| tet.v[i]).collect();
         let p = tet.v[k];
         let other = self.tets[u as usize].v;
         let Some(&q) = other.iter().find(|x| !f.contains(x)) else { return false };
@@ -261,5 +262,228 @@ pub fn improve(d: &mut Delaunay, locked: &Locked, movable: usize, min_deg: f64, 
         }
     }
     report.bad_after = list.len();
+    report
+}
+
+/// What [`straighten_runs`] did.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RunReport {
+    /// Boundary edges whose dual face leaned more than the threshold, before
+    /// and after; the worst lean before and after, in degrees.
+    pub bad_before: usize,
+    pub bad_after: usize,
+    pub worst_before: f64,
+    pub worst_after: f64,
+    pub flips: usize,
+}
+
+impl Delaunay {
+    /// The tets round the boundary edge `a`-`b`, in order from one boundary
+    /// face to the other, with the third corners of those two faces; `None`
+    /// if the edge has tets all round it.
+    pub(crate) fn edge_run(&self, a: u32, b: u32) -> Option<(Vec<u32>, u32, u32)> {
+        let first = self.star(a).into_iter().find(|&t| self.tets[t as usize].v.contains(&b))?;
+        let others = |t: u32| -> [u32; 2] {
+            let v = self.tets[t as usize].v;
+            let mut o = [0; 2];
+            let mut n = 0;
+            for x in v {
+                if x != a && x != b {
+                    o[n] = x;
+                    n += 1;
+                }
+            }
+            o
+        };
+        // From `first`, away from corner `from`: the tets met, and the third
+        // corner of the boundary face where it stops.
+        let walk = |from: u32| -> Option<(Vec<u32>, u32)> {
+            let (mut t, mut came) = (first, from);
+            let mut seq = Vec::new();
+            for _ in 0..256 {
+                let tet = self.tets[t as usize];
+                let k = tet.v.iter().position(|&x| x == came)?;
+                let [x, y] = others(t);
+                let ahead = if x == came { y } else { x };
+                let nb = tet.n[k];
+                if nb == NONE {
+                    return Some((seq, ahead));
+                }
+                if nb == first {
+                    return None;
+                }
+                seq.push(nb);
+                (t, came) = (nb, ahead);
+            }
+            None
+        };
+        let [c, d] = others(first);
+        let (fwd, end_fwd) = walk(c)?;
+        let (bwd, end_bwd) = walk(d)?;
+        let mut run: Vec<u32> = bwd.into_iter().rev().collect();
+        run.push(first);
+        run.extend(fwd);
+        Some((run, end_bwd, end_fwd))
+    }
+
+    /// How far the dual face of the boundary edge `a`-`b` leans against the
+    /// edge, in degrees: the polygon of the edge's midpoint, the centroid of
+    /// the boundary face at one end of its run, the tets' centroids, and the
+    /// boundary face at the other end (as `dual.rs` builds it).
+    pub(crate) fn run_tilt(&self, a: u32, b: u32) -> Option<f64> {
+        let (run, s, e) = self.edge_run(a, b)?;
+        let p = |i: u32| self.points[i as usize];
+        let mean = |ps: &[[f64; 3]]| {
+            let n = ps.len() as f64;
+            [0, 1, 2].map(|k| ps.iter().map(|q| q[k]).sum::<f64>() / n)
+        };
+        let m = mean(&[p(a), p(b)]);
+        let mut poly = vec![mean(&[p(a), p(b), p(s)])];
+        for &t in &run {
+            poly.push(mean(&self.tets[t as usize].v.map(p)));
+        }
+        poly.push(mean(&[p(a), p(b), p(e)]));
+        let mut area = [0.0; 3];
+        let mut prev = m;
+        for q in poly.iter().chain(std::iter::once(&m)) {
+            let (u, v) = (sub(prev, m), sub(*q, m));
+            area = [area[0] + u[1] * v[2] - u[2] * v[1], area[1] + u[2] * v[0] - u[0] * v[2], area[2] + u[0] * v[1] - u[1] * v[0]];
+            prev = *q;
+        }
+        let edge = sub(p(b), p(a));
+        let c = dot(area, edge).abs() / (dot(area, area).sqrt() * dot(edge, edge).sqrt());
+        c.is_finite().then(|| c.clamp(-1.0, 1.0).acos().to_degrees())
+    }
+
+    /// The worst lean of the boundary edges among the edges of `tets`.
+    fn worst_run_tilt(&self, tets: &[[u32; 4]], locked: &Locked) -> f64 {
+        let mut worst = 0.0f64;
+        let mut seen: crate::HashSet<(u32, u32)> = crate::HashSet::default();
+        for v in tets {
+            for i in 0..4 {
+                for j in i + 1..4 {
+                    let e = edge_key(v[i], v[j]);
+                    if locked.edges.contains(&e) && seen.insert(e) {
+                        worst = worst.max(self.run_tilt(e.0, e.1).unwrap_or(0.0));
+                    }
+                }
+            }
+        }
+        worst
+    }
+
+    /// Replaces `old` (tets) by `new` if the boundary edges round them lean
+    /// less afterwards and the tets do not get much worse; otherwise puts
+    /// them back. Returns whether the change stayed.
+    fn try_for_runs(&mut self, old: &[u32], new: &[[u32; 4]], locked: &Locked, floor_deg: f64) -> bool {
+        let old_v: Vec<[u32; 4]> = old.iter().map(|&t| self.tets[t as usize].v).collect();
+        let q_old = old_v.iter().map(|&v| self.quality(v)).fold(f64::INFINITY, f64::min);
+        let q_new = new.iter().map(|&v| self.quality(v)).fold(f64::INFINITY, f64::min);
+        if q_new < q_old.min(floor_deg) {
+            return false;
+        }
+        let mut all = old_v.clone();
+        all.extend_from_slice(new);
+        let before = self.worst_run_tilt(&all, locked);
+        if !self.replace(old, new, locked) {
+            return false;
+        }
+        let after = self.worst_run_tilt(&all, locked);
+        if after < before - 0.1 {
+            return true;
+        }
+        let made = self.last_new.clone();
+        let back = self.replace(&made, &old_v, locked);
+        debug_assert!(back, "undoing a flip");
+        false
+    }
+}
+
+/// Flips round the boundary edges whose dual face leans more than
+/// `threshold_deg` against them. In a gap much thinner than its edges are
+/// long the tets round a boundary edge are flat and reach along it; the
+/// face through their centroids then lies almost in the boundary, and the
+/// quality pass later cannot stand it up again by moving points (pyramid
+/// failures where an Ahmed stilt meets the body). Tried: 2-3 flips and edge
+/// removals among the tets round the edge; kept if the worst lean round
+/// them goes down and no tet gets worse than `floor_deg` (or than the worst
+/// it replaces).
+pub fn straighten_runs(d: &mut Delaunay, locked: &Locked, threshold_deg: f64, floor_deg: f64) -> RunReport {
+    let mut report = RunReport::default();
+    let mut edges: Vec<(f64, (u32, u32))> =
+        locked.edges.iter().filter_map(|&(a, b)| d.run_tilt(a, b).map(|t| (t, (a, b)))).filter(|x| x.0 > threshold_deg).collect();
+    edges.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap().then(x.1.cmp(&y.1)));
+    report.bad_before = edges.len();
+    report.worst_before = edges.first().map_or(0.0, |x| x.0);
+    for &(_, (a, b)) in &edges {
+        for _ in 0..8 {
+            if d.run_tilt(a, b).is_none_or(|t| t <= threshold_deg) {
+                break;
+            }
+            let Some((run, _, _)) = d.edge_run(a, b) else { break };
+            let mut done = false;
+            'candidates: for &t in &run {
+                if !d.alive[t as usize] {
+                    continue;
+                }
+                let v = d.tets[t as usize].v;
+                for (i, j) in [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)] {
+                    let (x, y) = (v[i], v[j]);
+                    if locked.edges.contains(&edge_key(x, y)) {
+                        continue;
+                    }
+                    let Some((tets, ring)) = d.edge_ring(x, y) else { continue };
+                    let Some((new, _)) = d.remove_edge_plan(x, y, &ring) else { continue };
+                    if d.try_for_runs(&tets, &new, locked, floor_deg) {
+                        done = true;
+                        break 'candidates;
+                    }
+                }
+                for k in 0..4 {
+                    let u = d.tets[t as usize].n[k];
+                    if u == NONE {
+                        continue;
+                    }
+                    if d.is_boundary_face(t, k, &locked.faces) {
+                        continue;
+                    }
+                    let f: Vec<u32> = (0..4).filter(|&i| i != k).map(|i| v[i]).collect();
+                    let p = v[k];
+                    let Some(&q) = d.tets[u as usize].v.iter().find(|x| !f.contains(x)) else { continue };
+                    let new: Vec<[u32; 4]> = [(f[0], f[1]), (f[1], f[2]), (f[2], f[0])]
+                        .iter()
+                        .map(|&(x, y)| if d.orient_v([x, y, p, q]) > 0.0 { [x, y, p, q] } else { [y, x, p, q] })
+                        .collect();
+                    if new.iter().any(|&w| d.orient_v(w) <= 0.0) {
+                        continue;
+                    }
+                    if d.try_for_runs(&[t, u], &new, locked, floor_deg) {
+                        done = true;
+                        break 'candidates;
+                    }
+                }
+            }
+            if !done {
+                break;
+            }
+            report.flips += 1;
+        }
+    }
+    if std::env::var_os("HCM_TETDEBUG").is_some() {
+        let mut worst: Vec<(f64, (u32, u32))> = locked.edges.iter().filter_map(|&(a, b)| d.run_tilt(a, b).map(|t| (t, (a, b)))).filter(|x| x.0 > 85.0).collect();
+        worst.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap());
+        for &(tilt, (a, b)) in worst.iter().take(3) {
+            let (run, s, e) = d.edge_run(a, b).unwrap();
+            let p = |i: u32| d.points[i as usize];
+            eprintln!("run {a}-{b} leans {tilt:.1}: a {:.5?} b {:.5?}, ends {s} {:.5?} and {e} {:.5?}", p(a), p(b), p(s), p(e));
+            for t in run {
+                let o: Vec<u32> = d.tets[t as usize].v.iter().copied().filter(|&x| x != a && x != b).collect();
+                eprintln!("   tet with {} {:.5?} and {} {:.5?}, {:.1} deg", o[0], p(o[0]), o[1], p(o[1]), d.quality(d.tets[t as usize].v));
+            }
+        }
+    }
+    let left: Vec<f64> = locked.edges.iter().filter_map(|&(a, b)| d.run_tilt(a, b)).filter(|&t| t > threshold_deg).collect();
+    report.bad_after = left.len();
+    report.worst_after = left.iter().copied().fold(0.0, f64::max);
     report
 }

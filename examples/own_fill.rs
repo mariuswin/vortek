@@ -168,6 +168,132 @@ fn dual_tilt(points: &[[f64; 3]], tets: &[[u32; 4]], nb: usize) -> String {
     format!("dual tilt, inner edges: {}; edges at the boundary: {}", f(stats[0]), f(stats[1]))
 }
 
+/// Nodes whose median-dual cell (a quarter of each tet round it) is much
+/// bigger than its neighbours': the worst ratios to the neighbours' mean,
+/// and the given nodes in detail.
+fn dual_volumes(points: &[[f64; 3]], tets: &[[u32; 4]], nb: usize, show: &[u32]) -> String {
+    let n = points.len();
+    let mut vol = vec![0.0; n];
+    let mut count = vec![0usize; n];
+    let mut longest = vec![0.0f64; n];
+    let mut nbr: Vec<Vec<u32>> = vec![Vec::new(); n];
+    for &t in tets {
+        let v = volume(points, t).abs() / 4.0;
+        for i in 0..4 {
+            let a = t[i] as usize;
+            vol[a] += v;
+            count[a] += 1;
+            for j in 0..4 {
+                if i != j {
+                    let b = t[j];
+                    nbr[a].push(b);
+                    let p = points[a];
+                    let q = points[b as usize];
+                    longest[a] = longest[a].max(((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt());
+                }
+            }
+        }
+    }
+    let mut ratio: Vec<(f64, usize)> = (0..n)
+        .filter(|&a| count[a] > 0)
+        .map(|a| {
+            let mut l = nbr[a].clone();
+            l.sort_unstable();
+            l.dedup();
+            let m = l.iter().map(|&b| vol[b as usize]).sum::<f64>() / l.len().max(1) as f64;
+            (vol[a] / m.max(1e-300), a)
+        })
+        .collect();
+    ratio.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap());
+    let mut out = format!(
+        "dual volume over neighbours' mean: > 5: {}, > 10: {}; worst:",
+        ratio.iter().filter(|r| r.0 > 5.0).count(),
+        ratio.iter().filter(|r| r.0 > 10.0).count()
+    );
+    for &(r, a) in ratio.iter().take(5) {
+        out += &format!(" {a}{} x{r:.1} ({} tets, longest {:.2e})", if a < nb { "" } else { "s" }, count[a], longest[a]);
+    }
+    for &a in show {
+        let a = a as usize;
+        if a < n {
+            out += &format!("\n          node {a}: dual volume {:.2e}, {} tets, longest edge {:.2e}", vol[a], count[a], longest[a]);
+        }
+    }
+    out
+}
+
+/// The dual faces of boundary edges ("edge runs"): edge midpoint, the
+/// centroid of the boundary face at one end of the run of tets round the
+/// edge, their centroids, the boundary face at the other end. Their tilt
+/// against the edge: how many over 60, 75 and 85 degrees, and the worst.
+fn run_tilt(points: &[[f64; 3]], tets: &[[u32; 4]]) -> String {
+    let mut ring: std::collections::HashMap<(u32, u32), Vec<(usize, [u32; 2])>> = Default::default();
+    for (i, t) in tets.iter().enumerate() {
+        for a in 0..4 {
+            for b in a + 1..4 {
+                let o: Vec<u32> = (0..4).filter(|&k| k != a && k != b).map(|k| t[k]).collect();
+                ring.entry((t[a].min(t[b]), t[a].max(t[b]))).or_default().push((i, [o[0], o[1]]));
+            }
+        }
+    }
+    let pt = |i: u32| points[i as usize];
+    let mean = |ps: &[[f64; 3]]| {
+        let n = ps.len() as f64;
+        [0, 1, 2].map(|k| ps.iter().map(|p| p[k]).sum::<f64>() / n)
+    };
+    let (mut n60, mut n75, mut n85, mut worst, mut total) = (0, 0, 0, (0.0f64, [0.0; 3]), 0);
+    for (&(a, b), around) in &ring {
+        // An open run: some other corner appears once only.
+        let mut count: std::collections::HashMap<u32, u32> = Default::default();
+        for (_, o) in around {
+            for &x in o {
+                *count.entry(x).or_insert(0) += 1;
+            }
+        }
+        let ends: Vec<u32> = count.iter().filter(|(_, &c)| c == 1).map(|(&x, _)| x).collect();
+        if ends.len() != 2 {
+            continue;
+        }
+        // Walk the run from one end.
+        let mut poly = vec![mean(&[pt(a), pt(b)]), mean(&[pt(a), pt(b), pt(ends[0])])];
+        let mut used = vec![false; around.len()];
+        let mut cur = ends[0];
+        loop {
+            let Some(j) = (0..around.len()).find(|&j| !used[j] && around[j].1.contains(&cur)) else { break };
+            used[j] = true;
+            let t = tets[around[j].0];
+            poly.push(mean(&t.map(pt)));
+            let o = around[j].1;
+            cur = if o[0] == cur { o[1] } else { o[0] };
+        }
+        if cur != ends[1] || used.iter().any(|u| !u) {
+            continue;
+        }
+        poly.push(mean(&[pt(a), pt(b), pt(ends[1])]));
+        let m = poly[0];
+        let mut s = [0.0; 3];
+        for w in 0..poly.len() {
+            let (x, y) = (poly[w], poly[(w + 1) % poly.len()]);
+            let (u, v) = ([0, 1, 2].map(|k| x[k] - m[k]), [0, 1, 2].map(|k| y[k] - m[k]));
+            s[0] += u[1] * v[2] - u[2] * v[1];
+            s[1] += u[2] * v[0] - u[0] * v[2];
+            s[2] += u[0] * v[1] - u[1] * v[0];
+        }
+        let (pa, pb) = (pt(a), pt(b));
+        let e = [0, 1, 2].map(|k| pb[k] - pa[k]);
+        let c = (s[0] * e[0] + s[1] * e[1] + s[2] * e[2]).abs() / ((s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt() * (e[0] * e[0] + e[1] * e[1] + e[2] * e[2]).sqrt());
+        let deg = c.clamp(-1.0, 1.0).acos().to_degrees();
+        total += 1;
+        n60 += (deg > 60.0) as usize;
+        n75 += (deg > 75.0) as usize;
+        n85 += (deg > 85.0) as usize;
+        if deg > worst.0 {
+            worst = (deg, m);
+        }
+    }
+    format!("edge runs: {total}, tilt > 60: {n60}, > 75: {n75}, > 85: {n85}, worst {:.1} at {:.4?}", worst.0, worst.1)
+}
+
 /// Tets, volume, and quality: dihedral angles under 10 and 3 degrees, the
 /// smallest, radius-edge ratios above 1.3 and 2.
 fn stats(points: &[[f64; 3]], tets: &[[u32; 4]]) -> String {
@@ -211,14 +337,32 @@ fn main() {
                 let negative = fill.tets.iter().filter(|&&x| volume(&fill.points, x) <= 0.0).count();
                 let r = &report.recovery;
                 println!("{}  ({took:.2?}, {negative} not positive)", dir.display());
+                let names = ["delaunay", "recovery", "inside", "refine", "smooth", "slivers", "runs"];
+                println!("  seconds: {}", names.iter().zip(report.seconds).map(|(n, s)| format!("{n} {s:.2}")).collect::<Vec<_>>().join(", "));
                 println!(
-                    "  recovered {} of {} missing edges, {} of {} faces, {} points added; refine {:?}; smooth {:?}; improve {:?}",
-                    r.segments_recovered, r.segments_missing, r.faces_recovered, r.faces_missing, r.steiner_points, report.refine, report.smooth, report.improve
+                    "  recovered {} of {} missing edges, {} of {} faces, {} points added; refine {:?}; smooth {:?}; improve {:?}; runs {:?}",
+                    r.segments_recovered, r.segments_missing, r.faces_recovered, r.faces_missing, r.steiner_points, report.refine, report.smooth, report.improve, report.runs
                 );
                 println!("  ours:   {}", stats(&fill.points, &fill.tets));
+                if std::env::var_os("HCM_WRITE").is_some() {
+                    use std::io::Write;
+                    let mut f = std::io::BufWriter::new(std::fs::File::create(dir.join("own.node")).unwrap());
+                    writeln!(f, "{} 3 0 1", fill.points.len()).unwrap();
+                    for (i, p) in fill.points.iter().enumerate() {
+                        let m = match fill.source[i] { Source::Core(_) => 2, Source::Layer(_) => 1, Source::Steiner => 0 };
+                        writeln!(f, "{i} {:.17e} {:.17e} {:.17e} {m}", p[0], p[1], p[2]).unwrap();
+                    }
+                    let mut f = std::io::BufWriter::new(std::fs::File::create(dir.join("own.ele")).unwrap());
+                    writeln!(f, "{} 4 0", fill.tets.len()).unwrap();
+                    for (i, t) in fill.tets.iter().enumerate() {
+                        writeln!(f, "{i} {} {} {} {}", t[0], t[1], t[2], t[3]).unwrap();
+                    }
+                }
                 println!("          {}", dual_tilt(&fill.points, &fill.tets, b.points.len()));
+                println!("          {}", run_tilt(&fill.points, &fill.tets));
+                let show: Vec<u32> = std::env::var("HCM_NODES").ok().map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect()).unwrap_or_default();
+                println!("          {}", dual_volumes(&fill.points, &fill.tets, b.points.len(), &show));
                 if std::env::var("HCM_SLIVERS").is_ok() {
-                    use hexcoremesher::tetfill::Source;
                     let mut by: std::collections::BTreeMap<String, usize> = Default::default();
                     for &t in &fill.tets {
                         let p = t.map(|i| fill.points[i as usize]);
@@ -237,10 +381,21 @@ fn main() {
                         }
                     }
                     println!("  under 3 degrees by corners (c core, l layer, r recovery, s refinement; r is approximate): {by:?}");
+                    for &t in &fill.tets {
+                        let p = t.map(|i| fill.points[i as usize]);
+                        let d = hexcoremesher::tet::refine::min_dihedral_deg(p);
+                        if d < 10.0 && t.iter().any(|&i| fill.source[i as usize] == Source::Steiner) {
+                            let k: String = t.iter().map(|&i| match fill.source[i as usize] { Source::Core(_) => 'c', Source::Layer(_) => 'l', Source::Steiner => 's' }).collect();
+                            let c = [0, 1, 2].map(|j| (p[0][j] + p[1][j] + p[2][j] + p[3][j]) / 4.0);
+                            println!("    sliver {k} {d:.1} deg at {c:.4?}");
+                        }
+                    }
                 }
                 if let Some((p, tets)) = tetgen_tets(&dir) {
                     println!("  TetGen: {}", stats(&p, &tets));
                     println!("          {}", dual_tilt(&p, &tets, b.points.len()));
+                    println!("          {}", run_tilt(&p, &tets));
+                    println!("          {}", dual_volumes(&p, &tets, b.points.len(), &show));
                 }
             }
         }

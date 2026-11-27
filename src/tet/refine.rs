@@ -19,7 +19,7 @@
 
 use super::delaunay::{Delaunay, NONE, Tet};
 use super::predicates::orient;
-use super::recover::{face_key, Locked};
+use super::recover::Locked;
 use crate::geom::{cross, dot, norm, sub};
 
 /// When a tet is good enough.
@@ -131,15 +131,11 @@ impl Delaunay {
                 self.vtet[v as usize] = t;
             }
         }
+        self.trimmed = true;
     }
 
     fn constrained(&self, t: u32, k: usize, locked: &Locked) -> bool {
-        let tet = self.tets[t as usize];
-        if tet.n[k] == NONE {
-            return true;
-        }
-        let f: Vec<u32> = (0..4).filter(|&i| i != k).map(|i| tet.v[i]).collect();
-        locked.faces.contains(&face_key(f[0], f[1], f[2]))
+        self.is_boundary_face(t, k, &locked.faces)
     }
 
     /// The tet holding `p`, walking from `from` without crossing the

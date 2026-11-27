@@ -22,7 +22,7 @@
 //! tets round it; never a boundary face or edge.
 
 use super::delaunay::{Delaunay, NONE};
-use super::recover::{face_key, Locked};
+use super::recover::Locked;
 use super::refine::circumcentre;
 
 /// What [`smooth`] did.
@@ -31,6 +31,9 @@ pub struct SmoothReport {
     pub rounds: usize,
     pub moved: usize,
     pub flips: usize,
+    /// Milliseconds moving points, and flipping.
+    pub ms_moves: u64,
+    pub ms_flips: u64,
 }
 
 fn volume(p: [[f64; 3]; 4]) -> f64 {
@@ -39,15 +42,73 @@ fn volume(p: [[f64; 3]; 4]) -> f64 {
     (u[0] * (v[1] * w[2] - v[2] * w[1]) - u[1] * (v[0] * w[2] - v[2] * w[0]) + u[2] * (v[0] * w[1] - v[1] * w[0])) / 6.0
 }
 
+fn sorted_face(v: [u32; 4], k: usize) -> [u32; 3] {
+    let mut f = [0u32; 3];
+    let mut m = 0;
+    for (i, &x) in v.iter().enumerate() {
+        if i != k {
+            f[m] = x;
+            m += 1;
+        }
+    }
+    f.sort_unstable();
+    f
+}
+
 impl Delaunay {
-    fn has_boundary_face(&self, t: u32, locked: &Locked) -> bool {
-        let tet = self.tets[t as usize];
-        (0..4).any(|k| {
-            tet.n[k] == NONE || {
-                let f: Vec<u32> = (0..4).filter(|&i| i != k).map(|i| tet.v[i]).collect();
-                locked.faces.contains(&face_key(f[0], f[1], f[2]))
+    /// [`Delaunay::replace`] for a flip the caller has checked (new tets
+    /// positive, filling the old ones exactly): the new tets glued to each
+    /// other and to the old ones' neighbours, without the checks.
+    pub(crate) fn replace_flip(&mut self, cavity: &[u32], new: &[[u32; 4]]) {
+        let mut outer: Vec<([u32; 3], u32)> = Vec::with_capacity(8);
+        for &t in cavity {
+            let tet = self.tets[t as usize];
+            for k in 0..4 {
+                let nb = tet.n[k];
+                if nb == NONE || !cavity.contains(&nb) {
+                    outer.push((sorted_face(tet.v, k), nb));
+                }
             }
-        })
+        }
+        let ids: Vec<u32> = new.iter().map(|&v| self.new_tet(super::delaunay::Tet { v, n: [NONE; 4] })).collect();
+        let mut open: Vec<([u32; 3], u32, usize)> = Vec::with_capacity(8);
+        for (i, &id) in ids.iter().enumerate() {
+            for k in 0..4 {
+                let f = sorted_face(new[i], k);
+                if let Some(pos) = outer.iter().position(|o| o.0 == f) {
+                    let nb = outer[pos].1;
+                    self.tets[id as usize].n[k] = nb;
+                    if nb != NONE {
+                        let other = self.tets[nb as usize];
+                        for m in 0..4 {
+                            if cavity.contains(&other.n[m]) && sorted_face(other.v, m) == f {
+                                self.tets[nb as usize].n[m] = id;
+                            }
+                        }
+                    }
+                } else if let Some(pos) = open.iter().position(|o| o.0 == f) {
+                    let (_, other, ok) = open.swap_remove(pos);
+                    self.tets[id as usize].n[k] = other;
+                    self.tets[other as usize].n[ok] = id;
+                } else {
+                    open.push((f, id, k));
+                }
+            }
+        }
+        debug_assert!(open.is_empty(), "a flip that does not close");
+        for &t in cavity {
+            self.kill_tet(t);
+        }
+        for &id in &ids {
+            for v in self.tets[id as usize].v {
+                self.vtet[v as usize] = id;
+            }
+        }
+        self.last_new = ids;
+    }
+
+    fn has_boundary_face(&self, t: u32, locked: &Locked) -> bool {
+        (0..4).any(|k| self.is_boundary_face(t, k, &locked.faces))
     }
 
     /// Moves `v` towards the volume-weighted mean of its tets'
@@ -96,10 +157,14 @@ impl Delaunay {
     /// can mend) has a far corner in the other tet's circumsphere.
     pub fn make_delaunay(&mut self, locked: &Locked) -> usize {
         let mut flips = 0;
-        let mut queue: Vec<(u32, [u32; 4])> =
-            (0..self.tets.len() as u32).filter(|&t| self.alive[t as usize]).map(|t| (t, self.tets[t as usize].v)).collect();
+        // (tet, its corners, whether it came from a flip): a tet from the
+        // first sweep tests a face only from the side with the lower index,
+        // the answer being the same from both sides; a new one tests all.
+        let mut queue: Vec<(u32, [u32; 4], bool)> =
+            (0..self.tets.len() as u32).rev().filter(|&t| self.alive[t as usize]).map(|t| (t, self.tets[t as usize].v, false)).collect();
         let mut budget = 20 * queue.len() + 1000;
-        while let Some((t, v)) = queue.pop() {
+        let mut made: Vec<u32> = Vec::new();
+        while let Some((t, v, fresh)) = queue.pop() {
             if budget == 0 {
                 break;
             }
@@ -109,46 +174,42 @@ impl Delaunay {
             }
             for k in 0..4 {
                 let nb = self.tets[t as usize].n[k];
-                if nb == NONE {
+                if nb == NONE || (!fresh && nb < t) || self.is_boundary_face(t, k, &locked.faces) {
                     continue;
                 }
-                let f: Vec<u32> = (0..4).filter(|&i| i != k).map(|i| v[i]).collect();
-                if locked.faces.contains(&face_key(f[0], f[1], f[2])) {
-                    continue;
-                }
-                let Some(&q) = self.tets[nb as usize].v.iter().find(|x| !f.contains(x)) else { continue };
+                let o = self.tets[nb as usize].v;
+                let Some(&q) = o.iter().find(|&&x| x != v[(k + 1) % 4] && x != v[(k + 2) % 4] && x != v[(k + 3) % 4]) else { continue };
                 if !self.in_circumsphere(t, q) {
                     continue;
                 }
                 let p = v[k];
                 // 2-3: `[f0, f1, f2, p]` is `t` itself when f is taken in
                 // the order that keeps it positive.
-                let mut face = [0u32; 3];
                 let order: [usize; 3] = match k {
                     0 => [1, 3, 2],
                     1 => [0, 2, 3],
                     2 => [0, 3, 1],
                     _ => [0, 1, 2],
                 };
-                for (i, &o) in order.iter().enumerate() {
-                    face[i] = v[o];
-                }
-                let new: Vec<[u32; 4]> = (0..3).map(|i| [face[i], face[(i + 1) % 3], q, p]).collect();
-                let bad: Vec<usize> = (0..3).filter(|&i| self.orient_v4(new[i]) <= 0.0).collect();
-                let made = if bad.is_empty() {
-                    self.replace(&[t, nb], &new, locked).then(|| self.newest(3))
-                } else if bad.len() == 1 {
+                let face = order.map(|i| v[i]);
+                let new = [0, 1, 2].map(|i| [face[i], face[(i + 1) % 3], q, p]);
+                let bad = [0, 1, 2].map(|i| self.orient_v4(new[i]) <= 0.0);
+                let n_bad = bad.iter().filter(|&&b| b).count();
+                let ok = if n_bad == 0 {
+                    self.replace_flip(&[t, nb], &new);
+                    true
+                } else if n_bad == 1 {
                     // 3-2 round the edge of the face the line misses.
-                    let i = bad[0];
-                    let (a, b) = (face[i], face[(i + 1) % 3]);
-                    self.flip32(a, b, locked)
+                    let i = bad.iter().position(|&b| b).unwrap_or(0);
+                    self.flip32(face[i], face[(i + 1) % 3], locked).is_some()
                 } else {
-                    None
+                    false
                 };
-                if let Some(ts) = made {
+                if ok {
                     flips += 1;
-                    for nt in ts {
-                        queue.push((nt, self.tets[nt as usize].v));
+                    made.clone_from(&self.last_new);
+                    for &nt in &made {
+                        queue.push((nt, self.tets[nt as usize].v, true));
                     }
                     break;
                 }
@@ -181,23 +242,30 @@ impl Delaunay {
         if new.iter().any(|&w| self.orient_v4(w) <= 0.0) {
             return None;
         }
-        self.replace(&tets, &new, locked).then(|| self.newest(2))
+        self.replace_flip(&tets, &new);
+        Some(self.newest(2))
     }
 }
 
 /// `rounds` rounds of moving the points from `movable` on, each followed
 /// by flips back to Delaunay.
 pub fn smooth(d: &mut Delaunay, locked: &Locked, movable: usize, rounds: usize) -> SmoothReport {
+    let t = std::time::Instant::now();
     let mut report = SmoothReport { flips: d.make_delaunay(locked), ..Default::default() };
+    report.ms_flips += t.elapsed().as_millis() as u64;
     for _ in 0..rounds {
+        let t = std::time::Instant::now();
         let mut moved = 0;
         for v in movable..d.points.len() {
             if d.odt_move(v as u32, locked) {
                 moved += 1;
             }
         }
+        report.ms_moves += t.elapsed().as_millis() as u64;
+        let t = std::time::Instant::now();
         report.moved += moved;
         report.flips += d.make_delaunay(locked);
+        report.ms_flips += t.elapsed().as_millis() as u64;
         report.rounds += 1;
     }
     report

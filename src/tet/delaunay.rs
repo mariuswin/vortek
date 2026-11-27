@@ -70,6 +70,9 @@ pub struct Delaunay {
     open_edges: Vec<((u32, u32), u32, usize)>,
     /// The tets the last local replacement made (`recover::try_replace`).
     pub(crate) last_new: Vec<u32>,
+    /// Only the gap's tets are left (`Delaunay::keep_only`): every boundary
+    /// face, and only those, has no tet behind it.
+    pub(crate) trimmed: bool,
 }
 
 impl Delaunay {
@@ -120,6 +123,7 @@ impl Delaunay {
             boundary: Vec::new(),
             open_edges: Vec::new(),
             last_new: Vec::new(),
+            trimmed: false,
         };
         for p in insertion_order(points) {
             d.insert(p)?;
@@ -241,6 +245,29 @@ impl Delaunay {
             let v = self.tets[t as usize].v;
             v.contains(&b) && v.contains(&c)
         })
+    }
+
+    /// Is face `k` of tet `t` one that must stay: on the gap's boundary
+    /// (with only the gap left, simply one without a tet behind it), or a
+    /// recovered face.
+    pub(crate) fn is_boundary_face(&self, t: u32, k: usize, faces: &crate::HashSet<[u32; 3]>) -> bool {
+        let tet = &self.tets[t as usize];
+        if tet.n[k] == NONE {
+            return true;
+        }
+        if self.trimmed {
+            return false;
+        }
+        let mut f = [0u32; 3];
+        let mut m = 0;
+        for (i, &x) in tet.v.iter().enumerate() {
+            if i != k {
+                f[m] = x;
+                m += 1;
+            }
+        }
+        f.sort_unstable();
+        faces.contains(&f)
     }
 
     /// Inserts point `p` (an index into `points`).

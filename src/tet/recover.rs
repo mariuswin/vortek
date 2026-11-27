@@ -863,7 +863,11 @@ pub fn recover(d: &mut Delaunay, facets: &[Vec<u32>]) -> (Locked, RecoveryReport
             locked.edges.insert(edge_key(t[i], t[(i + 1) % 3]));
         }
     }
-    report.segments_missing = locked.edges.iter().filter(|e| !d.has_edge(e.0, e.1)).count();
+    let need_keys: HashSet<[u32; 3]> = need.iter().map(|t| face_key(t[0], t[1], t[2])).collect();
+    // What the mesh has, by one pass over its tets; between passes only
+    // what was missing is asked about, by local searches.
+    let (mut have_faces, mut have_edges) = present(d, &need_keys, &locked.edges);
+    report.segments_missing = locked.edges.len() - have_edges.len();
     report.faces_missing = need.iter().filter(|t| !faces.contains(&face_key(t[0], t[1], t[2]))).count();
     for t in &need {
         if faces.contains(&face_key(t[0], t[1], t[2])) {
@@ -878,11 +882,15 @@ pub fn recover(d: &mut Delaunay, facets: &[Vec<u32>]) -> (Locked, RecoveryReport
     let debug = std::env::var("HCM_TETDEBUG").is_ok();
     for _ in 0..3 {
         for &(a, b) in &edges {
-            if !d.has_edge(a, b) {
+            if !have_edges.contains(&(a, b)) && !d.has_edge(a, b) {
                 d.recover_segment(a, b, &locked);
             }
         }
-        let missing: Vec<[u32; 3]> = need.iter().filter(|t| d.find_face(t[0], t[1], t[2]).is_none()).copied().collect();
+        let missing: Vec<[u32; 3]> = need
+            .iter()
+            .filter(|t| !have_faces.contains(&face_key(t[0], t[1], t[2])) && d.find_face(t[0], t[1], t[2]).is_none())
+            .copied()
+            .collect();
         let mut by_edge: HashMap<(u32, u32), Vec<usize>> = HashMap::default();
         for (i, t) in missing.iter().enumerate() {
             for j in 0..3 {
@@ -927,13 +935,10 @@ pub fn recover(d: &mut Delaunay, facets: &[Vec<u32>]) -> (Locked, RecoveryReport
             }
         }
         // Faces a segment's repair brought back count as well.
-        for t in &need {
-            if d.find_face(t[0], t[1], t[2]).is_some() {
-                locked.faces.insert(face_key(t[0], t[1], t[2]));
-            }
-        }
-        report.failed_segments = edges.iter().filter(|e| !d.has_edge(e.0, e.1)).copied().collect();
-        report.failed_faces = need.iter().filter(|t| d.find_face(t[0], t[1], t[2]).is_none()).map(|t| face_key(t[0], t[1], t[2])).collect();
+        (have_faces, have_edges) = present(d, &need_keys, &locked.edges);
+        locked.faces.extend(have_faces.iter().copied());
+        report.failed_segments = edges.iter().filter(|e| !have_edges.contains(e)).copied().collect();
+        report.failed_faces = need.iter().map(|t| face_key(t[0], t[1], t[2])).filter(|k| !have_faces.contains(k)).collect();
         if report.failed_segments.is_empty() && report.failed_faces.is_empty() {
             break;
         }
@@ -941,6 +946,34 @@ pub fn recover(d: &mut Delaunay, facets: &[Vec<u32>]) -> (Locked, RecoveryReport
     report.segments_recovered = report.segments_missing - report.failed_segments.len();
     report.faces_recovered = report.faces_missing - report.failed_faces.len();
     (locked, report)
+}
+
+/// Which of `faces` and `edges` the mesh has, by one pass over its tets.
+fn present(d: &Delaunay, faces: &HashSet<[u32; 3]>, edges: &HashSet<(u32, u32)>) -> (HashSet<[u32; 3]>, HashSet<(u32, u32)>) {
+    let mut f_out: HashSet<[u32; 3]> = HashSet::default();
+    let mut e_out: HashSet<(u32, u32)> = HashSet::default();
+    for (t, tet) in d.tets.iter().enumerate() {
+        if !d.alive[t] {
+            continue;
+        }
+        let v = tet.v;
+        for k in 0..4 {
+            let f = face_of(v, k);
+            let key = face_key(f[0], f[1], f[2]);
+            if faces.contains(&key) {
+                f_out.insert(key);
+            }
+        }
+        for i in 0..4 {
+            for j in i + 1..4 {
+                let e = edge_key(v[i], v[j]);
+                if edges.contains(&e) {
+                    e_out.insert(e);
+                }
+            }
+        }
+    }
+    (f_out, e_out)
 }
 
 /// The tets inside the gap: everything the far points or a hole point
