@@ -696,10 +696,22 @@ pub fn remesh_parts(input: &TriSurface, parts: &[u32], settings: &RemeshSettings
                 *edges.entry(ek(t[i], t[(i + 1) % 3])).or_insert(0) += 1;
             }
         }
-        (seen.values().filter(|&&n| n > 1).count(), edges.values().filter(|&&n| n > 2).count())
+        let adj = Adj::build(w.pos.len(), &w.tris);
+        let folds = adj
+            .edges
+            .values()
+            .filter(|e| e.n == 2)
+            .filter(|e| {
+                match (normalize(tri_normal(&w.pos, w.tris[e.t[0] as usize])), normalize(tri_normal(&w.pos, w.tris[e.t[1] as usize]))) {
+                    (Some(a), Some(b)) => dot(a, b) < -0.9,
+                    _ => false,
+                }
+            })
+            .count();
+        (seen.values().filter(|&&n| n > 1).count(), edges.values().filter(|&&n| n > 2).count(), folds)
     };
     for it in 0..settings.iterations {
-        let mut last = if check { defects(&w) } else { (0, 0) };
+        let mut last = if check { defects(&w) } else { (0, 0, 0) };
         let timing = std::env::var_os("HCM_RTIME").is_some();
         let t_op = std::cell::Cell::new(std::time::Instant::now());
         let mut report = |w: &Work, op: &str| {
@@ -710,7 +722,7 @@ pub fn remesh_parts(input: &TriSurface, parts: &[u32], settings: &RemeshSettings
             if check {
                 let d = defects(w);
                 if d != last {
-                    println!("HCM_RCHK iteration {it} after {op}: duplicate triangles {}, non-manifold edges {}", d.0, d.1);
+                    println!("HCM_RCHK iteration {it} after {op}: duplicate triangles {}, non-manifold edges {}, folds {}", d.0, d.1, d.2);
                     last = d;
                 }
             }
@@ -724,8 +736,10 @@ pub fn remesh_parts(input: &TriSurface, parts: &[u32], settings: &RemeshSettings
         w.flip_for_valence();
         report(&w, "flip");
         w.smooth_and_project(&bvh, &segments);
+        report(&w, "smooth");
         w.refresh_sizes(&bvh);
     }
+    w.unfold(&bvh);
     w.compact();
 
     let out = TriSurface {
@@ -1271,6 +1285,64 @@ impl Work {
             });
             if !ok {
                 self.pos[v as usize] = p;
+            }
+        }
+    }
+
+    /// Triangles facing against the input under them are folded over
+    /// their neighbours (strong grading, from refinement, can push a
+    /// vertex out of its own ring, and the checks of every step then keep
+    /// the fold, since undoing it turns a normal round as well). A free
+    /// vertex of such a triangle moves to the middle of its ring, put back
+    /// on the surface, if every triangle round it then faces the right way.
+    fn unfold(&mut self, bvh: &TriangleBvh) {
+        let input_normal = |w: &Work, p: [f64; 3]| -> Option<[f64; 3]> {
+            let hit = bvh.closest_point(p)?;
+            let t = w.in_tris[hit.tri];
+            normalize(tri_normal(&w.in_points, t))
+        };
+        let facing = |w: &Work, t: [u32; 3]| -> bool {
+            let c = scale(add(add(w.pos[t[0] as usize], w.pos[t[1] as usize]), w.pos[t[2] as usize]), 1.0 / 3.0);
+            match (normalize(tri_normal(&w.pos, t)), input_normal(w, c)) {
+                (Some(n), Some(m)) => dot(n, m) > 0.5,
+                _ => false,
+            }
+        };
+        for _round in 0..10 {
+            let adj = Adj::build(self.pos.len(), &self.tris);
+            let wrong: Vec<usize> = (0..self.tris.len())
+                .filter(|&t| !(self.noisy && is_sliver(&self.pos, self.tris[t])) && !facing(self, self.tris[t]))
+                .collect();
+            if wrong.is_empty() {
+                return;
+            }
+            let mut moved = 0;
+            for t in wrong {
+                for v in self.tris[t] {
+                    if self.kind[v as usize] != Kind::Smooth {
+                        continue;
+                    }
+                    let ring = adj.ring(&self.tris, v);
+                    if ring.is_empty() {
+                        continue;
+                    }
+                    let mut c = [0.0; 3];
+                    for &x in &ring {
+                        c = add(c, self.pos[x as usize]);
+                    }
+                    c = scale(c, 1.0 / ring.len() as f64);
+                    let Some(hit) = bvh.closest_point(c) else { continue };
+                    let here = self.pos[v as usize];
+                    self.pos[v as usize] = hit.point;
+                    if adj.tris_of(v).iter().all(|&x| facing(self, self.tris[x as usize])) {
+                        moved += 1;
+                        break;
+                    }
+                    self.pos[v as usize] = here;
+                }
+            }
+            if moved == 0 {
+                return;
             }
         }
     }
