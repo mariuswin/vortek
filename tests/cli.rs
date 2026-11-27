@@ -1,5 +1,5 @@
 //! The `hexcoremesher` command: options and errors. None of these get as
-//! far as TetGen.
+//! far as the tet fill.
 
 use std::process::Command;
 

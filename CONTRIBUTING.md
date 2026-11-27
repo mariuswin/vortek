@@ -19,7 +19,8 @@ reproduce is the easiest kind to fix.
 Before you start on something big, open an issue to talk it over. For any
 change:
 
-- `cargo test --release` passes (it needs TetGen for the end-to-end test),
+- `cargo test --release` passes (TetGen is not needed; with it installed
+  the end-to-end test runs once more with TetGen's fill),
 - the reference cases in `docs/HANDOFF.md` ("How to check a change") still
   pass `checkMesh`, and their quality numbers do not get worse,
 - the docs say what changed, in plain words.

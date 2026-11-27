@@ -72,9 +72,9 @@ pub struct Advanced {
     pub gap_tilt: f64,
     /// How the layer columns are sized at bends (`layers::LayerOffset`).
     pub layer_offset: crate::layers::LayerOffset,
-    /// What fills the gap between layers and core with tets. Default
-    /// TetGen, for now; the environment variable `HCM_TET` (`tetgen` or
-    /// `own`) overrides it.
+    /// What fills the gap between layers and core with tets. Default our
+    /// own; TetGen, if installed, is there for comparison. The environment
+    /// variable `HCM_TET` (`tetgen` or `own`) overrides it.
     pub tet_mesher: TetMesher,
 }
 
@@ -120,7 +120,7 @@ impl Default for Advanced {
             level_step_tilt: 0.25,
             gap_tilt: 0.4,
             layer_offset: crate::layers::LayerOffset::Face,
-            tet_mesher: TetMesher::TetGen,
+            tet_mesher: TetMesher::Own,
         }
     }
 }

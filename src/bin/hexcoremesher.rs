@@ -16,8 +16,9 @@
 //! an outer surface are fine: the fluid is what lies inside the outer
 //! surface and outside them. For flow round a body, `--outside` builds a
 //! box round it, given by two corners or as a factor of the body size; its
-//! six sides become the patches `box_xmin` ... `box_zmax`. TetGen has to be
-//! on the PATH, or named by the TETGEN environment variable.
+//! six sides become the patches `box_xmin` ... `box_zmax`. With `--tet
+//! tetgen` the gap is filled by TetGen instead of our own tet mesher; it has
+//! to be on the PATH then, or named by the TETGEN environment variable.
 //!
 //! Output goes to `<name>/` in the current folder (`examples/mesh.rs`, the
 //! same program for development, uses `tests/output/<name>/`), or to the
@@ -65,7 +66,7 @@ options:
       --refine-factor F     cell count growth when refining (2)
       --yplus-from RUN      size the layers for a target y+ from a run ...
       --yplus Y             ... with this y+
-      --tet M               tet mesher for the gap: tetgen or own (default tetgen)
+      --tet M               tet mesher for the gap: own (default) or tetgen
       --no-optimise         skip the quality pass
   -h, --help                this text
   -V, --version             the version
@@ -162,7 +163,7 @@ pub fn run(default_root: &Path) -> Result<(), Box<dyn std::error::Error>> {
     };
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let (path, name) = resolve(root, geometry)?;
-    let mesher = hexcoremesher::settings::TetMesher::resolve(tet_mesher.unwrap_or(hexcoremesher::settings::TetMesher::TetGen))?;
+    let mesher = hexcoremesher::settings::TetMesher::resolve(tet_mesher.unwrap_or(hexcoremesher::settings::TetMesher::Own))?;
     if mesher == hexcoremesher::settings::TetMesher::TetGen {
         tetfill::check_tetgen()?;
     }

@@ -54,10 +54,10 @@ lists what was tried and dropped along the way.
 You need:
 
 - a recent stable Rust toolchain (`cargo`),
-- [TetGen](https://wias-berlin.de/software/tetgen/) 1.6 on your `PATH`,
-  or the `TETGEN` environment variable pointing at the binary. Most Linux
-  distributions package it as `tetgen`.
-- optionally OpenFOAM (for `checkMesh`) and ParaView to look at the result.
+- optionally OpenFOAM (for `checkMesh`) and ParaView to look at the result,
+- optionally [TetGen](https://wias-berlin.de/software/tetgen/) 1.6, only
+  to compare its gap fill with ours (`--tet tetgen`; on the `PATH`, or
+  named by the `TETGEN` environment variable).
 
 Install the `hexcoremesher` command:
 
@@ -78,8 +78,8 @@ Run the tests:
 cargo test --release
 ```
 
-The end-to-end test meshes a coarse sphere through TetGen. If TetGen is not
-found it says so and skips itself; everything else runs without it.
+The end-to-end test meshes a coarse sphere with our own tet mesher, and
+once more with TetGen if TetGen is installed.
 
 ## A short tutorial
 
@@ -121,7 +121,7 @@ coarsest hexes, how far the core stays away from the wall, and the target
 edge length on the wall. The last lines are the checks; `mesh OK` is our
 own validity check, the line after it the numbers `checkMesh` will report.
 
-(The exact numbers depend on the TetGen version.)
+(The exact numbers change as the mesher changes.)
 
 Everything ends up in `tests/output/sphere/`:
 
@@ -364,9 +364,9 @@ On the sphere at Re = 100 (see `validation/sphere-re100`):
   times), but only by whole octree levels and for all of them alike; there
   is no sizing per part or region yet. In a tight box (the ONERA wing) the
   coarse walls cost quality next to the body, so it is off by default.
-- The gap is filled by TetGen, called as an external program. TetGen is
-  AGPL licensed, so it is never linked into this crate; replacing it with
-  our own tet mesher is planned.
+- The gap is filled by our own tet mesher (`src/tet/`, docs/TETMESHER.md).
+  TetGen can fill it instead for comparison (`--tet tetgen`); it is AGPL
+  licensed and called as an external program, never linked.
 - In a body thinner than its own extent (an extruded profile, a thin
   plate meshed inside) the hex core may not fit at all: the mesh then
   consists of layers and transition polyhedra only, and is coarser and
@@ -432,7 +432,8 @@ while someone types the first layer height.
 | `src/classify.rs`                            | refinement, flood fill, carving the gap                                                                                                                    |
 | `src/settings.rs`                            | the user settings and everything derived from them                                                                                                         |
 | `src/polymesh.rs`                            | the hex core as a polyMesh, and the mesh builder                                                                                                           |
-| `src/tetfill.rs`                             | tet fill of the gap through TetGen                                                                                                                         |
+| `src/tetfill.rs`                             | the gap's boundary, the fill's data, and the fill through TetGen for comparison                                                                            |
+| `src/tet/`                                   | our tet mesher: Delaunay, boundary recovery, refinement, smoothing for the dual, sliver removal                                                            |
 | `src/dual.rs`                                | polyhedra from tets and prisms, assembly into one mesh                                                                                                     |
 | `src/optimize.rs`                            | quality optimisation                                                                                                                                       |
 | `src/check.rs`                               | validity and quality checks, OpenFOAM style                                                                                                                |
@@ -459,9 +460,10 @@ Software Foundation, either version 3 of the License, or (at your option)
 any later version ([LICENSE](LICENSE)). It is distributed in the hope that
 it will be useful, but without any warranty; see the licence for details.
 
-The mesher stays under the GPL. A commercial edition is planned, with a
-tet mesher of its own in place of TetGen (so without its AGPL licence) and
-further features; it will be offered alongside, not instead. Commercial
+The mesher stays under the GPL. It fills the gap with its own tet mesher;
+TetGen (AGPL) is only an optional external program for comparison. A
+commercial edition with further features is planned; it will be offered
+alongside, not instead. Commercial
 licences of this code, for uses the GPL does not allow, are available on
 request.
 

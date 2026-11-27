@@ -1,8 +1,9 @@
-//! Tet fill of the gap between layer top and hex core.
+//! Tet fill of the gap between layer top and hex core: the gap's boundary,
+//! the fill's data, and the fill by TetGen.
 //!
-//! Temporary: runs the external TetGen (AGPL, so never linked, see
-//! docs/DESIGN.md "Licence") to prove the pipeline before we write our own
-//! constrained Delaunay mesher. Switches:
+//! Our own tet mesher (`crate::tet`) fills the gap by default. TetGen, an
+//! external program (AGPL, so never linked, see docs/DESIGN.md "Licence"),
+//! is still here for comparison (`--tet tetgen`). Its switches:
 //!
 //! - `-p`  tetrahedralise the boundary we give it (a PLC)
 //! - `-Y`  keep the boundary exactly: no Steiner points on it, so every
