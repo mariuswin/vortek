@@ -36,6 +36,22 @@
 //! wall keeps its edges and corners exactly.
 
 use crate::geom::{add, cross, dot, normalize, scale, sub};
+
+/// How far a tet's point of the dual moves from the tet's centroid towards
+/// its circumcentre: all the way for a tet with only added points as
+/// corners, `VORONOI_BOUNDARY` of the way for one touching the boundary,
+/// and never more than `VORONOI_MARGIN` of the way to where the segment
+/// leaves the tet. With circumcentres the faces between cells stand square
+/// on the edges, as in a Voronoi diagram (the added points are smoothed
+/// towards that already, `tet::smooth`). Circumcentres of tets on the
+/// boundary often lie far outside them, and all the way there the cells
+/// fold (the quality pass then merged hundreds of cells on the car); the
+/// margin keeps two tets' points from meeting on their shared face. On
+/// the reference cases the mean non-orthogonality falls by a fifth to a
+/// third (car 8.0 to 5.9 degrees, ONERA M6 7.8 to 5.4), the maximum stays.
+const VORONOI_INTERIOR: f64 = 1.0;
+const VORONOI_BOUNDARY: f64 = 0.6;
+const VORONOI_MARGIN: f64 = 0.7;
 use crate::layers::Layers;
 use crate::polymesh::{Builder, PatchKind, PolyMesh, PATCH_DOMAIN, PATCH_GAP};
 use crate::tetfill::{Source, TetFill};
@@ -273,6 +289,32 @@ pub fn assemble(
         }
     }
     let tet_centre = |t: u32| centroid(&fill.tets[t as usize].map(npos));
+    // Where a tet's point of the dual goes: from its centroid towards its
+    // circumcentre (see `VORONOI_INTERIOR`).
+    let tet_point = |t: u32| -> [f64; 3] {
+        let p = fill.tets[t as usize].map(npos);
+        let g = centroid(&p);
+        let inner = fill.tets[t as usize].iter().all(|&v| fill.source[v as usize] == Source::Steiner);
+        let voronoi = if inner { VORONOI_INTERIOR } else { VORONOI_BOUNDARY };
+        let Some(c) = crate::tet::refine::circumcentre(p) else { return g };
+        let vol = |a: [f64; 3], b: [f64; 3], cc: [f64; 3], d: [f64; 3]| dot(sub(a, d), cross(sub(b, d), sub(cc, d)));
+        let total = vol(p[0], p[1], p[2], p[3]);
+        if total == 0.0 {
+            return g;
+        }
+        let bary = [vol(c, p[1], p[2], p[3]), vol(p[0], c, p[2], p[3]), vol(p[0], p[1], c, p[3]), vol(p[0], p[1], p[2], c)].map(|x| x / total);
+        // Where the segment from the centroid leaves the tet; stop short of
+        // it by the margin, so that two tets' points never meet on their
+        // shared face.
+        let mut exit = f64::INFINITY;
+        for b in bary {
+            if b < 0.0 {
+                exit = exit.min(0.25 / (0.25 - b));
+            }
+        }
+        let lam = voronoi.min(VORONOI_MARGIN * exit);
+        add(g, scale(sub(c, g), lam))
+    };
 
     // Tets around every edge in order, as faces F0, T1, F1, ..., Tk, Fk.
     // Boundary edges start and end on a boundary face; for interior edges
@@ -887,7 +929,7 @@ pub fn assemble(
             Source::Steiner => panic!("Steiner point needed as a face corner"),
         }
     };
-    let tet_c = |pts: &mut Points, t: u32| pts.get(Key::TetCentroid(t), || tet_centre(t));
+    let tet_c = |pts: &mut Points, t: u32| pts.get(Key::TetCentroid(t), || tet_point(t));
 
     // Patches: the domain, then one per part; parts with layers are walls.
     let mut patch_list: Vec<(&str, PatchKind)> = vec![("domain", PatchKind::Patch)];

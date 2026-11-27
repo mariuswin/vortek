@@ -498,10 +498,13 @@ leading edge at the tip.
   cells on the body otherwise meet floor cells hundreds of times their
   volume. Off by default: in the tight ONERA box it costs quality next to
   the wing (112 against 79 degrees). Wind tunnels round a car need it.
-- **The tet fill's dual is the median dual.** Voronoi polyhedra (faces
-  square on the edges by construction) in the transition region, and
-  points mirrored across the hex faces, should both cut non-orthogonality
-  where it is worst; possible now that the tets are ours.
+- **The polyhedra against the hex core are cut round hex corners.** A
+  transition cell next to the core belongs to a corner of the hex face,
+  so the line from the hex's centre to its centre runs towards the
+  corner: the faces between hexes and polyhedra are the worst there are
+  (the car: 14 degrees on average, against 8 between polyhedra and 3
+  between hexes). Cells straight across each hex face (points mirrored
+  across it) should fix that.
 - **Layers get thinner, never fewer.** Where compression makes cells very
   flat, dropping layers locally would be better.
 - **The wall is never coarser than the wall cell.** Edges get shorter in
@@ -519,8 +522,8 @@ leading edge at the tip.
    next idea is to let the dual merge the thin split cells at protruding
    hex edges with their neighbours before the quality pass.
 2. A faster quality pass.
-3. Better polyhedra from our own tets: Voronoi faces in the transition
-   region, points mirrored across the hex faces.
+3. Better polyhedra against the hex core: cells straight across the hex
+   faces.
 4. Sizing per part and per region (a wake box), so far-field walls stay
    coarse without hurting the body, and so a wake can be refined.
 5. Layer termination where compression is not enough.

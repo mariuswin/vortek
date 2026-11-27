@@ -360,6 +360,8 @@ pub fn geometry(mesh: &PolyMesh) -> Geometry {
 #[derive(Debug, Default)]
 pub struct Quality {
     pub max_non_ortho_deg: f64,
+    /// The face with the largest non-orthogonality.
+    pub max_non_ortho_face: Option<usize>,
     pub mean_non_ortho_deg: f64,
     pub n_non_ortho_70: usize,
     /// Faces whose owner centre is not behind them or whose neighbour
@@ -449,7 +451,10 @@ pub fn quality(mesh: &PolyMesh, g: &Geometry) -> Quality {
             let c = dot(d, a) / (norm(d) * norm(a)).max(f64::MIN_POSITIVE);
             let ang = c.clamp(-1.0, 1.0).acos().to_degrees();
             sum += ang;
-            q.max_non_ortho_deg = q.max_non_ortho_deg.max(ang);
+            if ang > q.max_non_ortho_deg {
+                q.max_non_ortho_deg = ang;
+                q.max_non_ortho_face = Some(f);
+            }
             if ang > 70.0 {
                 q.n_non_ortho_70 += 1;
                 q.severe_non_ortho_faces.push(f);

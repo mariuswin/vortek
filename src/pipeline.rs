@@ -713,6 +713,16 @@ pub fn mesh(input: MeshInput, workdir: &Path, obs: &mut dyn Observer) -> Result<
         q.bad_face_tets.len(),
         q.undecomposable_faces.len()
     ));
+    if let Some(f) = q.max_non_ortho_face {
+        let c = check::face_centre_area(&mesh.points, &mesh.faces[f]).0;
+        obs.log(&format!(
+            "worst non-orthogonality at [{:.4}, {:.4}, {:.4}], a {} face",
+            c[0],
+            c[1],
+            c[2],
+            dual::FACE_KINDS.get(drep.face_kind.get(f).copied().unwrap_or(u8::MAX) as usize).unwrap_or(&"?")
+        ));
+    }
     diagnose(&mesh, &drep, &q, !options.optimise, obs);
 
     Ok(MeshOutput {
@@ -779,6 +789,22 @@ fn diagnose(mesh: &PolyMesh, drep: &dual::DualReport, q: &check::Quality, skippe
             q.n_volume_ratio_01,
             q.volume_jump_faces.len()
         ));
+        // Non-orthogonality by the kinds of cell on either side.
+        let mut stats: std::collections::BTreeMap<String, (usize, f64, usize)> = Default::default();
+        for f in 0..mesh.neighbour.len() {
+            let (o, n) = (mesh.owner[f] as usize, mesh.neighbour[f] as usize);
+            let d = crate::geom::sub(g.cell_centres[n], g.cell_centres[o]);
+            let a = g.face_areas[f];
+            let ang = (crate::geom::dot(a, d) / (crate::geom::norm(a) * crate::geom::norm(d)).max(1e-300)).clamp(-1.0, 1.0).acos().to_degrees();
+            let mut pair = [kind(o as u32), kind(n as u32)];
+            pair.sort();
+            let e = stats.entry(pair.join("-")).or_insert((0, 0.0, 0));
+            e.0 += 1;
+            e.1 += ang;
+            e.2 += (ang > 40.0) as usize;
+        }
+        let parts: Vec<String> = stats.iter().map(|(k, (n, s, b))| format!("{k} {n} mean {:.1} >40: {b}", s / *n as f64)).collect();
+        obs.log(&format!("non-orthogonality by cells: {}", parts.join(", ")));
     }
     if skipped_optimise && !q.bad_face_tets.is_empty() {
         // Face indices still match the dual's tags only without the quality
@@ -841,22 +867,6 @@ fn diagnose(mesh: &PolyMesh, drep: &dual::DualReport, q: &check::Quality, skippe
             *by.entry(format!("{}-{}", kind(mesh.owner[f]), n)).or_insert(0) += 1;
         }
         obs.log(&format!("bad faces (pyramid or > 70 deg) by cells: {by:?}"));
-        // Non-orthogonality by kinds of cell: count, mean, faces above 40.
-        let mut stats: std::collections::BTreeMap<String, (usize, f64, usize)> = Default::default();
-        for f in 0..mesh.neighbour.len() {
-            let (o, n) = (mesh.owner[f], mesh.neighbour[f]);
-            let d = crate::geom::sub(g.cell_centres[n as usize], g.cell_centres[o as usize]);
-            let a = g.face_areas[f];
-            let ang = (crate::geom::dot(a, d) / (crate::geom::norm(a) * crate::geom::norm(d)).max(1e-300)).clamp(-1.0, 1.0).acos().to_degrees();
-            let (k1, k2) = (kind(o), kind(n));
-            let key = if k1 <= k2 { format!("{k1}-{k2}") } else { format!("{k2}-{k1}") };
-            let e = stats.entry(key).or_insert((0, 0.0, 0));
-            e.0 += 1;
-            e.1 += ang;
-            e.2 += (ang > 40.0) as usize;
-        }
-        let parts: Vec<String> = stats.iter().map(|(k, (n, s, b))| format!("{k} {n} mean {:.1} >40: {b}", s / *n as f64)).collect();
-        obs.log(&format!("non-orthogonality by cells: {}", parts.join(", ")));
         if std::env::var("HCM_LBAD").is_ok() {
             let mut bad: Vec<usize> = bad.clone();
             bad.extend(&q.skew_faces);

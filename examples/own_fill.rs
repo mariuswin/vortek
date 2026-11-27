@@ -294,6 +294,174 @@ fn run_tilt(points: &[[f64; 3]], tets: &[[u32; 4]]) -> String {
     format!("edge runs: {total}, tilt > 60: {n60}, > 75: {n75}, > 85: {n85}, worst {:.1} at {:.4?}", worst.0, worst.1)
 }
 
+/// The polyhedra of the added points (always inside the gap) three ways,
+/// and their non-orthogonality as OpenFOAM computes it (face area vector
+/// against the line between cell centroids): the face of an edge is the
+/// ring round it of the tets' centroids (the median dual, as dual.rs builds
+/// it), of their circumcentres (Voronoi), or of their circumcentres pulled
+/// back into the tet along the line to the centroid where they lie outside
+/// (clipped Voronoi).
+fn dual_compare(points: &[[f64; 3]], tets: &[[u32; 4]], nb: usize) -> String {
+    use hexcoremesher::tet::refine::circumcentre;
+    let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let cross = |a: [f64; 3], b: [f64; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let n = points.len();
+    // Per tet: centroid, circumcentre, clipped circumcentre.
+    let mut outside = 0usize;
+    let mut far = 0usize;
+    let mut verts: [Vec<[f64; 3]>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for &t in tets {
+        let p = t.map(|i| points[i as usize]);
+        let g = [0, 1, 2].map(|k| (p[0][k] + p[1][k] + p[2][k] + p[3][k]) / 4.0);
+        let c = circumcentre(p).unwrap_or(g);
+        // Barycentric coordinates of c; clip the segment g -> c at the tet.
+        let vol = |a: [f64; 3], b: [f64; 3], cc: [f64; 3], d: [f64; 3]| dot(sub(a, d), cross(sub(b, d), sub(cc, d)));
+        let total = vol(p[0], p[1], p[2], p[3]);
+        let bary = |x: [f64; 3]| {
+            [
+                vol(x, p[1], p[2], p[3]) / total,
+                vol(p[0], x, p[2], p[3]) / total,
+                vol(p[0], p[1], x, p[3]) / total,
+                vol(p[0], p[1], p[2], x) / total,
+            ]
+        };
+        let bc = bary(c);
+        let mut lam: f64 = 1.0;
+        for k in 0..4 {
+            if bc[k] < 0.0 {
+                // g has 1/4; along g + l (c - g) coordinate k is 1/4 + l (bc - 1/4).
+                lam = lam.min(0.25 / (0.25 - bc[k]));
+            }
+        }
+        if lam < 1.0 {
+            outside += 1;
+        }
+        if bc.iter().any(|&b| b < -1.0) {
+            far += 1;
+        }
+        let clipped = [0, 1, 2].map(|k| g[k] + lam * (c[k] - g[k]));
+        verts[0].push(g);
+        verts[1].push(c);
+        verts[2].push(clipped);
+    }
+    // Rings round edges, ordered; only closed ones.
+    let mut ring: std::collections::HashMap<(u32, u32), Vec<(usize, [u32; 2])>> = Default::default();
+    for (i, t) in tets.iter().enumerate() {
+        for a in 0..4 {
+            for b in a + 1..4 {
+                if (t[a] as usize) < nb && (t[b] as usize) < nb {
+                    continue;
+                }
+                let o: Vec<u32> = (0..4).filter(|&k| k != a && k != b).map(|k| t[k]).collect();
+                ring.entry((t[a].min(t[b]), t[a].max(t[b]))).or_default().push((i, [o[0], o[1]]));
+            }
+        }
+    }
+    let mut faces: Vec<((u32, u32), Vec<usize>)> = Vec::new();
+    for (&(a, b), around) in &ring {
+        let mut order = vec![around[0].0];
+        let mut used = vec![false; around.len()];
+        used[0] = true;
+        let mut cur = around[0].1[1];
+        let mut closed = false;
+        loop {
+            let Some(j) = (0..around.len()).find(|&j| !used[j] && around[j].1.contains(&cur)) else { break };
+            used[j] = true;
+            let o = around[j].1;
+            cur = if o[0] == cur { o[1] } else { o[0] };
+            order.push(around[j].0);
+            if cur == around[0].1[0] {
+                closed = used.iter().all(|&u| u);
+                break;
+            }
+        }
+        if closed {
+            // Orient the ring so that its area points from a to b.
+            faces.push(((a, b), order));
+        }
+    }
+    let mut out = format!("circumcentres outside their tet: {outside} of {} ({far} far out)", tets.len());
+    for (name, vs) in ["median", "voronoi", "clipped"].iter().zip(&verts) {
+        // Face centre and area vector (OpenFOAM style: triangles from the
+        // mean of the points), oriented from a to b.
+        let face = |a: u32, b: u32, ord: &[usize]| -> ([f64; 3], [f64; 3]) {
+            let m = ord.len() as f64;
+            let est = [0, 1, 2].map(|k| ord.iter().map(|&t| vs[t][k]).sum::<f64>() / m);
+            let (mut area, mut wsum, mut cen) = ([0.0; 3], 0.0, [0.0; 3]);
+            for w in 0..ord.len() {
+                let (x, y) = (vs[ord[w]], vs[ord[(w + 1) % ord.len()]]);
+                let nrm = cross(sub(x, est), sub(y, est));
+                let mag = dot(nrm, nrm).sqrt();
+                area = [area[0] + 0.5 * nrm[0], area[1] + 0.5 * nrm[1], area[2] + 0.5 * nrm[2]];
+                wsum += mag;
+                for k in 0..3 {
+                    cen[k] += mag * (x[k] + y[k] + est[k]) / 3.0;
+                }
+            }
+            let cen = if wsum > 0.0 { cen.map(|c| c / wsum) } else { est };
+            let e = sub(points[b as usize], points[a as usize]);
+            if dot(area, e) < 0.0 {
+                area = area.map(|x| -x);
+            }
+            (cen, area)
+        };
+        let fa: Vec<([f64; 3], [f64; 3])> = faces.iter().map(|((a, b), ord)| face(*a, *b, ord)).collect();
+        // Cells of the added points: centroid and volume from pyramids on
+        // their faces (area pointing out of the cell).
+        let mut cell_faces: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+        for (i, ((a, b), _)) in faces.iter().enumerate() {
+            cell_faces[*a as usize].push((i, 1.0));
+            cell_faces[*b as usize].push((i, -1.0));
+        }
+        let mut centre = vec![[0.0; 3]; n];
+        let mut bad_volume = 0;
+        for v in nb..n {
+            let cf = &cell_faces[v];
+            if cf.is_empty() {
+                continue;
+            }
+            let est = [0, 1, 2].map(|k| cf.iter().map(|&(i, _)| fa[i].0[k]).sum::<f64>() / cf.len() as f64);
+            let (mut vol, mut c) = (0.0, [0.0; 3]);
+            for &(i, sgn) in cf {
+                let (fc, ar) = fa[i];
+                let pv = sgn * dot(ar, sub(fc, est)) / 3.0;
+                vol += pv;
+                for k in 0..3 {
+                    c[k] += pv * (0.75 * fc[k] + 0.25 * est[k]);
+                }
+            }
+            if vol <= 0.0 {
+                bad_volume += 1;
+            }
+            centre[v] = if vol.abs() > 0.0 { c.map(|x| x / vol) } else { est };
+        }
+        let (mut count, mut sum, mut over40, mut over60, mut worst, mut pyr) = (0usize, 0.0, 0, 0, 0.0f64, 0);
+        for (i, ((a, b), _)) in faces.iter().enumerate() {
+            if (*a as usize) < nb || (*b as usize) < nb {
+                continue;
+            }
+            let (fc, ar) = fa[i];
+            let d = sub(centre[*b as usize], centre[*a as usize]);
+            let c = dot(ar, d) / (dot(ar, ar).sqrt() * dot(d, d).sqrt());
+            let deg = c.clamp(-1.0, 1.0).acos().to_degrees();
+            count += 1;
+            sum += deg;
+            over40 += (deg > 40.0) as usize;
+            over60 += (deg > 60.0) as usize;
+            worst = worst.max(deg);
+            if dot(ar, sub(fc, centre[*a as usize])) <= 0.0 || dot(ar, sub(centre[*b as usize], fc)) <= 0.0 {
+                pyr += 1;
+            }
+        }
+        out += &format!(
+            "\n          {name:8}: {count} faces between added points, non-orthogonality mean {:.2}, > 40: {over40}, > 60: {over60}, max {worst:.1}; pyramid failures {pyr}; cells not positive {bad_volume}",
+            sum / count.max(1) as f64
+        );
+    }
+    out
+}
+
 /// Tets, volume, and quality: dihedral angles under 10 and 3 degrees, the
 /// smallest, radius-edge ratios above 1.3 and 2.
 fn stats(points: &[[f64; 3]], tets: &[[u32; 4]]) -> String {
@@ -360,6 +528,9 @@ fn main() {
                 }
                 println!("          {}", dual_tilt(&fill.points, &fill.tets, b.points.len()));
                 println!("          {}", run_tilt(&fill.points, &fill.tets));
+                if std::env::var_os("HCM_DUALCMP").is_some() {
+                    println!("  duals:  {}", dual_compare(&fill.points, &fill.tets, b.points.len()));
+                }
                 let show: Vec<u32> = std::env::var("HCM_NODES").ok().map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect()).unwrap_or_default();
                 println!("          {}", dual_volumes(&fill.points, &fill.tets, b.points.len(), &show));
                 if std::env::var("HCM_SLIVERS").is_ok() {

@@ -50,13 +50,14 @@ decomposable everywhere; TetGen's keeps the better max skewness on the
 blob and the better worst volume ratio on the blob and the cone. About
 as fast.
 
-Next: better polyhedra from our own tets. Nearly all non-orthogonality
-is in the transition region (Ahmed by 2.5: faces between hexes and
-polyhedra 19 degrees on average, between polyhedra 14, between hexes 4):
-Voronoi faces there (square on the edges by construction, with the
-points already smoothed towards that), and points mirrored across the
-hex faces so the line between a hex and its neighbour crosses the face
-square on.
+Better polyhedra from our own tets, the first half: the dual's tet
+points sit at (clipped) circumcentres instead of centroids
+(`dual::VORONOI_INTERIOR`), so the faces between transition cells stand
+nearly square on the edges, as in a Voronoi diagram. The whole-mesh mean
+non-orthogonality fell by a fifth to a third on every reference case,
+the maxima stayed. Next, the second half: cells straight across the hex
+faces, where most of what is left is (the car: faces between hexes and
+polyhedra 14 degrees on average, between polyhedra 8).
 
 What each stage does, in the order `tet::fill` runs them:
 
