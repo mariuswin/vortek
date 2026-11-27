@@ -437,6 +437,24 @@ choice at the time.
   quality pass that does not finish in 25 minutes. Sharing the vertex and
   edge nodes out between the face cells instead brings the stitched faces
   back, one level up. Worth another look with our own tet mesher.
+- *One polyhedron per hex face, from corner regions (2026-11-27, with our
+  own tet mesher).* The corner regions at a hex face's nodes all go to
+  one cell per hex face (the face whose centre is nearest the tet). The
+  hex side becomes what it should: on the car the faces between hexes
+  and polyhedra 10.6 degrees on average and none over 40, against 14.6
+  and 3522 (before the quality pass). But the cell's faces towards the
+  next cells are still pieces of the dual faces of edges from the hex
+  corners, while its centre now sits over the face centre: 63,602 faces
+  between polyhedra over 40 degrees against 412, 25,546 failed pyramids.
+  The misalignment only moves one row up, as with the two branches
+  above. Hexes are centred on faces, the fill's cells on nodes; what
+  sits between them must change from one to the other. The way that
+  should work: a skin of our own with nodes only over hex face centres
+  (an offset surface we triangulate ourselves), one skin cell per hex
+  face reaching from the face up to its node's dual polygon, and the
+  fill starting from that surface, so the chain hex, skin cell, fill
+  cell is aligned all the way, as at the layer top (faces between layers
+  and polyhedra: 4 degrees on average on the car).
 - *Pure minimax optimisation.* It does lower the worst face, but it lets
   everything else drift up towards it; the mean non-orthogonality got worse.
 
