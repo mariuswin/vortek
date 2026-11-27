@@ -478,6 +478,12 @@ pub fn mesh(input: MeshInput, workdir: &Path, obs: &mut dyn Observer) -> Result<
 
     // 2. Prism layers, on the chosen parts.
     let t = begin(obs, Stage::Layers)?;
+    let mut parts = parts;
+    let layered: Vec<bool> = parts.iter().map(|&p| layered_parts[p as usize]).collect();
+    let room = crate::fan::room_behind_fans(&mut wall, &mut parts, &layered);
+    if room > 0 {
+        obs.log(&format!("            {room} unlayered edges split behind fans that end on them"));
+    }
     let layered: Vec<bool> = parts.iter().map(|&p| layered_parts[p as usize]).collect();
     // First layer from a target y+ and a first solution's wall shear: the
     // stack gets thinner where the wall shear is high.
@@ -562,6 +568,10 @@ pub fn mesh(input: MeshInput, workdir: &Path, obs: &mut dyn Observer) -> Result<
     let fill = match mesher {
         crate::settings::TetMesher::TetGen => tetfill::run_tetgen(&boundary, workdir, 1.3).map_err(MeshError::TetGen)?,
         crate::settings::TetMesher::Own => {
+            if std::env::var_os("HCM_KEEP_GAP").is_some() {
+                let _ = std::fs::create_dir_all(workdir);
+                let _ = tetfill::write_poly(&workdir.join("gap.poly"), &boundary);
+            }
             let (fill, report) = crate::tet::fill(&boundary, Some(&crate::tet::refine::Quality::default())).map_err(|e| {
                 // The boundary, to look at what went wrong (as TetGen's input).
                 let _ = std::fs::create_dir_all(workdir);
@@ -687,7 +697,7 @@ pub fn mesh(input: MeshInput, workdir: &Path, obs: &mut dyn Observer) -> Result<
     if options.optimise {
         let t = begin(obs, Stage::Quality)?;
         let orep = optimize::optimize(&mut mesh, &drep.free_points, &mergeable, 10);
-        obs.step(Stage::Quality, t.elapsed(), &format!("{} points moved, {} cell pairs merged", orep.points_moved, orep.merged_cells));
+        obs.step(Stage::Quality, t.elapsed(), &format!("{} points moved, {} cell pairs merged, {} faces stuck in the pyramid test", orep.points_moved, orep.merged_cells, orep.stuck));
     }
 
     // Check.
@@ -870,6 +880,14 @@ fn diagnose(mesh: &PolyMesh, drep: &dual::DualReport, q: &check::Quality, skippe
                     g.cell_volumes[n]
                 ));
                 let ft = drep.core_cells + drep.layer_cells;
+                if o >= ft && o - ft < drep.trans_info.len() {
+                    let (node, secs, k) = drep.trans_info[o - ft];
+                    let nf = mesh.owner.iter().filter(|&&c| c as usize == o).count()
+                        + mesh.neighbour.iter().filter(|&&c| c as usize == o).count();
+                    obs.log(&format!("     owner cell {o}: node {node} kind {k}, {secs} sectors, {nf} faces"));
+                } else {
+                    obs.log(&format!("     owner cell {o}: {}", if o < drep.core_cells { "core" } else { "layer" }));
+                }
                 if n >= ft && n - ft < drep.trans_info.len() {
                     let (node, secs, k) = drep.trans_info[n - ft];
                     let nf = mesh.owner.iter().filter(|&&c| c as usize == n).count()

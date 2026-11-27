@@ -530,6 +530,48 @@ mod tests {
     }
 
     #[test]
+    fn a_trailing_edge_on_a_plate_gets_a_neighbour_behind_it() {
+        // A wedge (layered) with a sharp edge along z at the origin,
+        // pointing along +x, standing on a plate z = 0 (unlayered) whose
+        // only points beside the tip lie at +-73 degrees from +x.
+        let v = 0;
+        let points = vec![
+            [0.0, 0.0, 0.0],  // 0 tip
+            [0.0, 0.0, 1.0],  // 1 top of the edge
+            [-1.0, 0.2, 0.0], // 2 upper side
+            [-1.0, -0.2, 0.0], // 3 lower side
+            [0.3, 1.0, 0.0],  // 4
+            [0.3, -1.0, 0.0], // 5
+            [1.0, 0.0, 0.0],  // 6
+        ];
+        let tris = vec![
+            [0, 2, 1], // wedge, upper face
+            [0, 1, 3], // wedge, lower face
+            [0, 5, 4], // plate, counterclockwise seen from +z
+            [5, 6, 4],
+            [0, 4, 2],
+            [0, 3, 5],
+        ];
+        let mut wall = TriSurface { points, tris };
+        let layered = vec![true, true, false, false, false, false];
+        let mut parts = vec![1, 1, 0, 0, 0, 0];
+        let n = room_behind_fans(&mut wall, &mut parts, &layered);
+        assert_eq!(n, 1);
+        assert_eq!(wall.num_tris(), 8);
+        assert_eq!(parts.len(), 8);
+        let w = wall.points.len() - 1;
+        assert!((wall.points[w][0] - 0.3).abs() < 1e-12 && wall.points[w][1].abs() < 1e-12);
+        // The plate still faces +z everywhere and the tip has a neighbour
+        // straight behind it.
+        for t in (0..wall.num_tris()).filter(|&t| parts[t] == 0) {
+            assert!(wall.normal(t).unwrap()[2] > 0.99, "triangle {t} {:?}", wall.tris[t]);
+        }
+        assert!(wall.tris.iter().any(|t| t.contains(&(v as u32)) && t.contains(&(w as u32))));
+        // A second call finds nothing more to do.
+        assert_eq!(room_behind_fans(&mut wall, &mut parts, &[layered.clone(), vec![false, false]].concat()), 0);
+    }
+
+    #[test]
     fn cube_opens_into_a_closed_rounded_box() {
         let c = cube();
         let s = split(&c, &vec![true; c.num_tris()]);
@@ -572,4 +614,132 @@ mod tests {
         assert!(s.copy.iter().any(|k| matches!(k, Copy::Fan { .. })));
         assert!(s.copy.iter().all(|k| !matches!(k, Copy::Cap(_))));
     }
+}
+
+/// Largest angle between the middle of a fan that ends on an unlayered
+/// part and the nearest wall neighbour there, before an edge is split to
+/// make one (`room_behind_fans`).
+const FAN_SPOKE_DEG: f64 = 30.0;
+
+/// Where a fan ends on an unlayered part (a trailing edge on a symmetry
+/// plane), the unlayered triangles close it off with zero-area triangles,
+/// each pair of neighbouring columns joined to the wall neighbour of the
+/// tip that lies most in its direction. If no neighbour lies anywhere near
+/// the middle of the fan, one neighbour beside the tip gets tied to the
+/// whole fan; when the columns slide along the part, it would have to move
+/// round the fan by several column lengths, and the shrink cannot do that
+/// (folded wall triangles at the root trailing edge of ONERA M6). So such
+/// tips get a neighbour: the unlayered edge opposite the tip in the fan's
+/// middle direction is split where that direction meets it, along with the
+/// triangle on its other side. The new point lies on the edge, so on the
+/// wall as it was. `parts` follows the triangles; returns the splits.
+pub fn room_behind_fans(wall: &mut TriSurface, parts: &mut Vec<u32>, layered: &[bool]) -> usize {
+    let nt = wall.num_tris();
+    let p = |w: &TriSurface, v: u32| w.points[v as usize];
+    let fnorm: Vec<Option<[f64; 3]>> = (0..nt).map(|t| wall.normal(t)).collect();
+    let mut edge_tris: HashMap<(u32, u32), Vec<u32>> = HashMap::default();
+    for (t, tri) in wall.tris.iter().enumerate() {
+        for k in 0..3 {
+            edge_tris.entry(sorted2(tri[k], tri[(k + 1) % 3])).or_default().push(t as u32);
+        }
+    }
+    let cos_fan = FAN_EDGE_ANGLE_DEG.to_radians().cos();
+    // Tips: ends of fan edges that touch unlayered triangles, with the
+    // fan's middle direction (the two faces' normals added).
+    let mut tips: Vec<(u32, [f64; 3])> = Vec::new();
+    let mut unl_at: HashMap<u32, Vec<u32>> = HashMap::default();
+    for (t, tri) in wall.tris.iter().enumerate() {
+        if !layered[t] {
+            for &v in tri {
+                unl_at.entry(v).or_default().push(t as u32);
+            }
+        }
+    }
+    for (&(a, b), ts) in &edge_tris {
+        if ts.len() != 2 || !layered[ts[0] as usize] || !layered[ts[1] as usize] {
+            continue;
+        }
+        let (Some(n0), Some(n1)) = (fnorm[ts[0] as usize], fnorm[ts[1] as usize]) else { continue };
+        if dot(n0, n1) >= cos_fan {
+            continue;
+        }
+        let far = third(wall.tris[ts[1] as usize], a, b);
+        if dot(n0, sub(p(wall, far), p(wall, a))) >= 0.0 {
+            continue;
+        }
+        let Some(mid) = normalize(add(n0, n1)) else { continue };
+        for v in [a, b] {
+            if unl_at.contains_key(&v) && !tips.iter().any(|x| x.0 == v) {
+                tips.push((v, mid));
+            }
+        }
+    }
+    tips.sort_by_key(|x| x.0);
+    let mut splits = 0;
+    for (v, mid) in tips {
+        // The unlayered triangles at v, as they are now.
+        let unl: Vec<u32> = (0..wall.num_tris() as u32).filter(|&t| !layered_now(parts, layered, t, nt) && wall.tris[t as usize].contains(&v)).collect();
+        if unl.is_empty() {
+            continue;
+        }
+        let mut plane = [0.0; 3];
+        for &t in &unl {
+            if let Some(n) = wall.normal(t as usize) {
+                plane = add(plane, n);
+            }
+        }
+        let Some(plane) = normalize(plane) else { continue };
+        let Some(d) = normalize(sub(mid, scale(plane, dot(mid, plane)))) else { continue };
+        let pv = p(wall, v);
+        let cos_ok = FAN_SPOKE_DEG.to_radians().cos();
+        let near = unl.iter().flat_map(|&t| wall.tris[t as usize]).filter(|&x| x != v).any(|x| {
+            normalize(sub(p(wall, x), pv)).is_some_and(|u| dot(u, d) >= cos_ok)
+        });
+        if near {
+            continue;
+        }
+        // The triangle whose angle at v holds d, and where d meets the
+        // opposite edge.
+        let mut hit = None;
+        for &t in &unl {
+            let (x, y) = at(wall.tris[t as usize], v);
+            let (ex, ey) = (sub(p(wall, x), pv), sub(p(wall, y), pv));
+            let (cx, cy) = (dot(crate::geom::cross(ex, d), plane), dot(crate::geom::cross(d, ey), plane));
+            if cx >= 0.0 && cy >= 0.0 && dot(add(ex, ey), d) > 0.0 {
+                // d = ex + s (ey - ex), in the plane: s from the cross products.
+                let s = cx / (cx + cy).max(1e-300);
+                hit = Some((t, x, y, s.clamp(0.2, 0.8)));
+                break;
+            }
+        }
+        let Some((t, x, y, s)) = hit else { continue };
+        // The edge x-y must have one other triangle, unlayered as well.
+        let other: Vec<u32> = (0..wall.num_tris() as u32)
+            .filter(|&u| u != t && wall.tris[u as usize].contains(&x) && wall.tris[u as usize].contains(&y))
+            .collect();
+        if other.len() != 1 || layered_now(parts, layered, other[0], nt) {
+            continue;
+        }
+        let u = other[0];
+        let w = wall.points.len() as u32;
+        let (px, py) = (p(wall, x), p(wall, y));
+        wall.points.push(add(px, scale(sub(py, px), s)));
+        // t = (v, x, y) in some rotation; u = (y, x, z).
+        let z = third(wall.tris[u as usize], x, y);
+        let (tp, up) = (parts[t as usize], parts[u as usize]);
+        wall.tris[t as usize] = [v, x, w];
+        wall.tris.push([v, w, y]);
+        parts.push(tp);
+        wall.tris[u as usize] = [y, w, z];
+        wall.tris.push([w, x, z]);
+        parts.push(up);
+        splits += 1;
+    }
+    splits
+}
+
+/// Whether triangle `t` is layered; triangles added by `room_behind_fans`
+/// (past the first `nt`) only ever split unlayered ones.
+fn layered_now(_parts: &[u32], layered: &[bool], t: u32, nt: usize) -> bool {
+    (t as usize) < nt && layered[t as usize]
 }

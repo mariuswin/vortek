@@ -46,6 +46,8 @@ pub struct OptReport {
     pub bad_after: usize,
     /// Transition cell pairs merged to remove stuck pyramid failures.
     pub merged_cells: usize,
+    /// Faces whose pyramid test still fails at the end.
+    pub stuck: usize,
 }
 
 /// Triangles of the fan around `fc` that face the wrong way: towards the
@@ -547,19 +549,92 @@ pub fn optimize_threads(mesh: &mut PolyMesh, free: &[bool], mergeable: &[bool], 
     let mut free = free.to_vec();
     let mut mergeable = mergeable.to_vec();
     let mut rep = OptReport::default();
-    for attempt in 0..3 {
-        let stuck = optimize_pass(mesh, &free, max_rounds, &mut rep, attempt == 0, threads);
-        let pairs: Vec<(u32, u32)> = stuck
-            .into_iter()
-            .filter(|&(o, n)| mergeable[o as usize] && mergeable[n as usize])
-            .collect();
+    let mut stuck = optimize_pass(mesh, &free, max_rounds, &mut rep, true, threads);
+    // A merge is a last resort: the union of two cells is not convex, its
+    // centre can land on the wrong side of other faces, and a round of
+    // merges can leave more stuck faces than it removed (on the refined
+    // Ahmed body 8, then 13, then more, ending in cells of 50 faces). Up
+    // to three rounds, and the mesh ends as it was after the round with
+    // the fewest stuck faces (merges counted up to there).
+    let mut best: Option<(usize, PolyMesh, f64, usize, usize, usize, usize)> = None;
+    for attempt in 1..=3 {
+        let pairs = mergeable_pairs(mesh, &stuck, &mergeable);
         if pairs.is_empty() {
             break;
         }
-        rep.merged_cells += pairs.len();
+        if std::env::var_os("HCM_STUCK").is_some() {
+            for &(o, n) in &pairs {
+                eprintln!("HCM_STUCK round {attempt}: cells {o} and {n}");
+            }
+        }
+        if best.as_ref().is_none_or(|b| stuck.len() < b.0) {
+            best = Some((stuck.len(), mesh.clone(), rep.worst_after, rep.bad_after, rep.points_moved, rep.rounds, rep.merged_cells));
+        }
         merge_cells(mesh, &mut free, &mut mergeable, &pairs);
+        rep.merged_cells += pairs.len();
+        stuck = optimize_pass(mesh, &free, max_rounds, &mut rep, false, threads);
     }
+    if let Some((n, m, worst, bad, moved, rounds, merged)) = best {
+        if n < stuck.len() {
+            *mesh = m;
+            (rep.worst_after, rep.bad_after, rep.points_moved, rep.rounds, rep.merged_cells) = (worst, bad, moved, rounds, merged);
+            rep.stuck = n;
+            return rep;
+        }
+    }
+    rep.stuck = stuck.len();
     rep
+}
+
+/// The stuck pairs that can be merged: both transition cells, and the
+/// union of each group of cells joined by them a closed manifold (every
+/// edge used by exactly two of its faces). Two cells that share a face and
+/// also touch along another edge would make that edge used four times.
+fn mergeable_pairs(mesh: &PolyMesh, stuck: &[(u32, u32)], mergeable: &[bool]) -> Vec<(u32, u32)> {
+    let ni = mesh.neighbour.len();
+    let pairs: Vec<(u32, u32)> = stuck.iter().copied().filter(|&(o, n)| mergeable[o as usize] && mergeable[n as usize]).collect();
+    // Groups of cells, by union-find over the pairs.
+    let mut parent: crate::HashMap<u32, u32> = crate::HashMap::default();
+    fn root(p: &mut crate::HashMap<u32, u32>, x: u32) -> u32 {
+        let mut r = x;
+        while let Some(&q) = p.get(&r) {
+            if q == r {
+                break;
+            }
+            r = q;
+        }
+        p.insert(x, r);
+        r
+    }
+    for &(o, n) in &pairs {
+        parent.entry(o).or_insert(o);
+        parent.entry(n).or_insert(n);
+        let (ro, rn) = (root(&mut parent, o), root(&mut parent, n));
+        if ro != rn {
+            parent.insert(ro.max(rn), ro.min(rn));
+        }
+    }
+    let cells: Vec<u32> = parent.keys().copied().collect();
+    let group: crate::HashMap<u32, u32> = cells.iter().map(|&c| (c, root(&mut parent, c))).collect();
+    // Edge uses of each group's union: faces of its cells, but not those
+    // between two of them.
+    let mut uses: crate::HashMap<u32, crate::HashMap<(u32, u32), u32>> = crate::HashMap::default();
+    for f in 0..mesh.faces.len() {
+        let go = group.get(&mesh.owner[f]).copied();
+        let gn = if f < ni { group.get(&mesh.neighbour[f]).copied() } else { None };
+        if go.is_some() && go == gn {
+            continue;
+        }
+        for g in [go, gn].into_iter().flatten() {
+            let e = uses.entry(g).or_default();
+            let pts = &mesh.faces[f];
+            for i in 0..pts.len() {
+                let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+                *e.entry((a.min(b), a.max(b))).or_insert(0) += 1;
+            }
+        }
+    }
+    pairs.into_iter().filter(|&(o, _)| uses.get(&group[&o]).is_some_and(|e| e.values().all(|&u| u == 2))).collect()
 }
 
 fn merge_cells(mesh: &mut PolyMesh, free: &mut Vec<bool>, mergeable: &mut Vec<bool>, pairs: &[(u32, u32)]) {
