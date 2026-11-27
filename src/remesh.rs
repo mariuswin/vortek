@@ -665,6 +665,7 @@ pub fn remesh_parts(input: &TriSurface, parts: &[u32], settings: &RemeshSettings
     }
     w.classify_vertices();
     w.mark_extra_corners(&adj, settings.feature_angle_deg.to_radians());
+    w.flip_flat_to_delaunay();
     if std::env::var("HCM_FEAT").is_ok() {
         let corners = w.kind.iter().filter(|k| matches!(k, Kind::Corner)).count();
         let feats = w.kind.iter().filter(|k| matches!(k, Kind::Feature)).count();
@@ -729,6 +730,8 @@ pub fn remesh_parts(input: &TriSurface, parts: &[u32], settings: &RemeshSettings
         };
         w.split_long(&bvh);
         report(&w, "split");
+        w.flip_flat_to_delaunay();
+        report(&w, "flat flips");
         w.swap_caps();
         report(&w, "swap caps");
         w.collapse_short();
@@ -740,6 +743,57 @@ pub fn remesh_parts(input: &TriSurface, parts: &[u32], settings: &RemeshSettings
         w.refresh_sizes(&bvh);
     }
     w.unfold(&bvh);
+    if check {
+        // The worst triangles, and their corner kinds.
+        let mut worst: Vec<(f64, [u32; 3])> = w
+            .tris
+            .iter()
+            .map(|&t| {
+                let a = (0..3)
+                    .map(|k| {
+                        let p = w.pos[t[k] as usize];
+                        let (u, v) = (sub(w.pos[t[(k + 1) % 3] as usize], p), sub(w.pos[t[(k + 2) % 3] as usize], p));
+                        (dot(u, v) / (norm(u) * norm(v))).clamp(-1.0, 1.0).acos().to_degrees()
+                    })
+                    .fold(180.0, f64::min);
+                (a, t)
+            })
+            .collect();
+        worst.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap());
+        for &(a, t) in worst.iter().take(8) {
+            println!(
+                "HCM_RCHK sliver {a:.2} deg at {:.4?}, kinds {:?}",
+                w.pos[t[0] as usize],
+                t.map(|v| w.kind[v as usize])
+            );
+        }
+    }
+    if check {
+        // Where the folds off feature edges are, and the sizes there.
+        let adj = Adj::build(w.pos.len(), &w.tris);
+        let mut n = 0;
+        for (&(a, b), e) in &adj.edges {
+            if e.n != 2 {
+                continue;
+            }
+            let (t0, t1) = (w.tris[e.t[0] as usize], w.tris[e.t[1] as usize]);
+            if w.feat.contains(&(a, b)) {
+                continue;
+            }
+            if let (Some(x), Some(y)) = (normalize(tri_normal(&w.pos, t0)), normalize(tri_normal(&w.pos, t1))) {
+                if dot(x, y) < -0.9 {
+                    n += 1;
+                    if n <= 12 {
+                        let l = w.len(a, b);
+                        println!(
+                            "HCM_RCHK fold at {:.4?}: edge {l:.3e}, sizes {:.3e} {:.3e}, kinds {:?} {:?}, triangles {t0:?} {t1:?}",
+                            w.pos[a as usize], w.size[a as usize], w.size[b as usize], w.kind[a as usize], w.kind[b as usize]
+                        );
+                    }
+                }
+            }
+        }
+    }
     w.compact();
 
     let out = TriSurface {
@@ -1287,6 +1341,108 @@ impl Work {
                 self.pos[v as usize] = p;
             }
         }
+    }
+
+    /// Flat stretches made Delaunay by flips, before remeshing and after
+    /// every round of splits. CAD exports triangulate a flat face as fans
+    /// from its corners (the Ahmed tunnel floor: needles 4 m long and a
+    /// millimetre wide); a refined size field cuts them into strips of
+    /// slivers faster than the other steps mend them, and folds stay (the
+    /// Ahmed body refined by 1.8: 3373 folds before). It also helps where
+    /// nothing is refined: walls without layers come out without the
+    /// slivers that the transition cells pay for (blob and cone: 50 and 52
+    /// degrees max non-orthogonality instead of 78 and 71). Only the
+    /// working triangles change: points are put back on the input as it
+    /// was.
+    fn flip_flat_to_delaunay(&mut self) -> usize {
+        let angle = |p: [f64; 3], a: [f64; 3], b: [f64; 3]| {
+            let (u, v) = (sub(a, p), sub(b, p));
+            (dot(u, v) / (norm(u) * norm(v))).clamp(-1.0, 1.0).acos()
+        };
+        // Within a degree of flat: floors and box walls, and the flat
+        // stretches of a body.
+        let flat = 1.0f64.to_radians().cos();
+        // Edge to its two triangles, kept up to date flip by flip.
+        let mut at: HashMap<(u32, u32), [u32; 2]> = HashMap::with_capacity_and_hasher(self.tris.len() * 3 / 2, Default::default());
+        let mut bad: HashSet<(u32, u32)> = HashSet::default();
+        for (ti, t) in self.tris.iter().enumerate() {
+            for k in 0..3 {
+                let e = ek(t[k], t[(k + 1) % 3]);
+                match at.get_mut(&e) {
+                    None => {
+                        at.insert(e, [ti as u32, NONE]);
+                    }
+                    Some(x) if x[1] == NONE => x[1] = ti as u32,
+                    Some(_) => {
+                        bad.insert(e);
+                    }
+                }
+            }
+        }
+        let mut queue: Vec<(u32, u32)> = at.keys().copied().collect();
+        queue.sort_unstable();
+        let mut budget = 20 * queue.len() + 1000;
+        let mut flips = 0;
+        while let Some((a, b)) = queue.pop() {
+            if budget == 0 {
+                break;
+            }
+            budget -= 1;
+            if bad.contains(&(a, b)) || self.feat.contains(&(a, b)) {
+                continue;
+            }
+            let Some(&[i, j]) = at.get(&(a, b)) else { continue };
+            if j == NONE {
+                continue;
+            }
+            let (i, j) = (i as usize, j as usize);
+            let t0 = rotate_to_edge(self.tris[i], a, b);
+            let t1 = rotate_to_edge(self.tris[j], a, b);
+            let (p, q, c) = (t0[0], t0[1], t0[2]);
+            let d = t1[2];
+            if t1[0] != q || t1[1] != p || c == d || at.contains_key(&ek(c, d)) {
+                continue;
+            }
+            // Never at a corner (a trailing edge's end on a box wall, a box
+            // corner): the triangles round it are left as they are.
+            if [p, q, c, d].iter().any(|&x| self.kind[x as usize] == Kind::Corner) {
+                continue;
+            }
+            let pos = |x: u32| self.pos[x as usize];
+            let (Some(n0), Some(n1)) = (normalize(tri_normal(&self.pos, [p, q, c])), normalize(tri_normal(&self.pos, [q, p, d]))) else {
+                continue;
+            };
+            if dot(n0, n1) < flat {
+                continue;
+            }
+            // Delaunay in the plane: the angles facing the edge add up to
+            // at most half a turn.
+            if angle(pos(c), pos(p), pos(q)) + angle(pos(d), pos(p), pos(q)) <= std::f64::consts::PI + 1e-9 {
+                continue;
+            }
+            let (m0, m1) = ([p, d, c], [d, q, c]);
+            let ok = [m0, m1].iter().all(|&m| normalize(tri_normal(&self.pos, m)).is_some_and(|m| dot(m, n0) > 0.99));
+            if !ok {
+                continue;
+            }
+            self.tris[i] = m0;
+            self.tris[j] = m1;
+            at.remove(&(a, b));
+            at.insert(ek(c, d), [i as u32, j as u32]);
+            // p-d moves from j to i, q-c from i to j.
+            for (e, from, to) in [(ek(p, d), j, i), (ek(q, c), i, j)] {
+                if let Some(x) = at.get_mut(&e) {
+                    for y in x.iter_mut() {
+                        if *y == from as u32 {
+                            *y = to as u32;
+                        }
+                    }
+                }
+            }
+            queue.extend([ek(p, d), ek(d, q), ek(q, c), ek(c, p)]);
+            flips += 1;
+        }
+        flips
     }
 
     /// Triangles facing against the input under them are folded over
