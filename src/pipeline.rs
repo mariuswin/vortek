@@ -516,8 +516,8 @@ pub fn mesh(input: MeshInput, workdir: &Path, obs: &mut dyn Observer) -> Result<
         Stage::Layers,
         t.elapsed(),
         &format!(
-            "{} prisms, {} invalid, {} vertices compressed, {} sliding along unlayered parts, {} where the top crosses itself, {} node offset",
-            lrep.n_prisms, lrep.n_bad_prisms, lrep.n_compressed, lrep.n_sliding, lrep.n_top_crossings, lrep.n_node_fallback
+            "{} prisms, {} invalid, {} vertices compressed, {} sliding along unlayered parts, {} where the top crosses itself, {} under a flat top, {} node offset",
+            lrep.n_prisms, lrep.n_bad_prisms, lrep.n_compressed, lrep.n_sliding, lrep.n_top_crossings, lrep.n_flat_tops, lrep.n_node_fallback
         ),
     );
 

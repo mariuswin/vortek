@@ -59,6 +59,8 @@ const TAUBIN_MU: f64 = -0.53;
 /// How many rings of unlayered vertices around sliding columns may move,
 /// and how many smoothing sweeps they get.
 const SHRINK_RINGS: usize = 8;
+/// See `flat_tops`.
+const FLAT_TOP_DEG: f64 = 5.0;
 const SHRINK_ITERATIONS: usize = 40;
 /// The rubber-sheet push fades out over this many column lengths.
 const SHRINK_FADE: f64 = 3.0;
@@ -117,6 +119,41 @@ fn prism_check(
 /// other at an angle the ray along the normal does not see. The gap fill
 /// cannot mesh a boundary that crosses itself. Triangles sharing a vertex
 /// are not tested against each other (their prisms are checked already).
+/// Smallest angle of a triangle, in degrees.
+fn min_angle_deg(p: [[f64; 3]; 3]) -> f64 {
+    (0..3)
+        .map(|k| {
+            let (u, v) = (sub(p[(k + 1) % 3], p[k]), sub(p[(k + 2) % 3], p[k]));
+            (dot(u, v) / (norm(u) * norm(v)).max(1e-300)).clamp(-1.0, 1.0).acos().to_degrees()
+        })
+        .fold(180.0, f64::min)
+}
+
+/// Layer-top triangles that came out nearly flat over a good wall triangle:
+/// smallest angle under `FLAT_TOP_DEG` above one of at least three times
+/// that, or under a quarter of its area. Where columns lean into a concave
+/// corner (a stilt under a body) the top of the column at the corner is
+/// pushed across towards the opposite edge; a gap tet on such a top is flat
+/// whatever fills the gap, and the transition cells round it lean flat.
+/// Their vertices, for the columns to be shortened.
+fn flat_tops(wall: &TriSurface, layered: &[bool], fan_tri: &[bool], top: &[[f64; 3]]) -> Vec<u32> {
+    let area = |p: [[f64; 3]; 3]| 0.5 * norm(cross(sub(p[1], p[0]), sub(p[2], p[0])));
+    let mut out = Vec::new();
+    for (t, tri) in wall.tris.iter().enumerate() {
+        if !layered[t] || fan_tri[t] {
+            continue;
+        }
+        let lo = tri.map(|v| wall.points[v as usize]);
+        let hi = tri.map(|v| top[v as usize]);
+        if (min_angle_deg(hi) < FLAT_TOP_DEG && min_angle_deg(lo) >= 3.0 * FLAT_TOP_DEG) || area(hi) < 0.25 * area(lo) {
+            out.extend(tri);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 fn top_crossings(wall: &TriSurface, layered: &[bool], top: &[[f64; 3]]) -> Vec<u32> {
     let ids: Vec<usize> = (0..wall.tris.len()).filter(|&t| layered[t]).collect();
     if ids.is_empty() {
@@ -271,6 +308,9 @@ pub struct LayerReport {
     pub n_bad_prisms: usize,
     /// Wall vertices whose layer top still crosses another part of it.
     pub n_top_crossings: usize,
+    /// Vertices of layer-top triangles still nearly flat over a good wall
+    /// triangle (`flat_tops`).
+    pub n_flat_tops: usize,
     /// Columns that fell back from face to node offset (`LayerOffset::Auto`).
     pub n_node_fallback: usize,
     /// Smallest corner tetrahedron volume over the ideal for its prism.
@@ -951,7 +991,8 @@ pub fn grow_on_scaled(
     for round in 0..COMPRESSION_ROUNDS {
         let bad = prism_check(wall, layered, fan_tri, &points, &heights, &sigma, None);
         let crossing = top_crossings(wall, layered, &points[n_layers * nv..]);
-        if bad.is_empty() && crossing.is_empty() {
+        let flat = flat_tops(wall, layered, fan_tri, &points[n_layers * nv..]);
+        if bad.is_empty() && crossing.is_empty() && flat.is_empty() {
             break;
         }
         report.compression_rounds = round + 1;
@@ -962,6 +1003,9 @@ pub fn grow_on_scaled(
             }
         }
         for v in crossing {
+            hit[v as usize] = true;
+        }
+        for v in flat {
             hit[v as usize] = true;
         }
         for v in 0..nv {
@@ -986,6 +1030,7 @@ pub fn grow_on_scaled(
     report.n_prisms = n_layers * layered.iter().filter(|&&l| l).count();
     report.n_bad_prisms = bad.len();
     report.n_top_crossings = top_crossings(wall, layered, &points[n_layers * nv..]).len();
+    report.n_flat_tops = flat_tops(wall, layered, fan_tri, &points[n_layers * nv..]).len();
     if std::env::var("HCM_LAYERBAD").is_ok() {
         for &(k, t) in bad.iter().take(8) {
             let tri = wall.tris[t];
@@ -1014,6 +1059,38 @@ pub fn grow_on_scaled(
         let tri = wall.tris[t];
         let c = scale(add(add(points[k * nv + tri[0] as usize], points[k * nv + tri[1] as usize]), points[k * nv + tri[2] as usize]), 1.0 / 3.0);
         report.bad_at.push((k, c));
+    }
+
+    if std::env::var_os("HCM_LTOP").is_some() {
+        let min_angle = |p: [[f64; 3]; 3]| {
+            (0..3)
+                .map(|k| {
+                    let (u, v) = (sub(p[(k + 1) % 3], p[k]), sub(p[(k + 2) % 3], p[k]));
+                    (dot(u, v) / (norm(u) * norm(v))).clamp(-1.0, 1.0).acos().to_degrees()
+                })
+                .fold(180.0, f64::min)
+        };
+        let area = |p: [[f64; 3]; 3]| 0.5 * norm(cross(sub(p[1], p[0]), sub(p[2], p[0])));
+        let mut flat: Vec<(f64, usize)> = Vec::new();
+        for (t, tri) in wall.tris.iter().enumerate() {
+            if !layered[t] || fan_tri[t] {
+                continue;
+            }
+            let lo = tri.map(|v| wall.points[v as usize]);
+            let hi = tri.map(|v| points[n_layers * nv + v as usize]);
+            let (a_lo, a_hi) = (min_angle(lo), min_angle(hi));
+            if (a_hi < 5.0 && a_lo >= 15.0) || area(hi) < 0.25 * area(lo) {
+                flat.push((a_hi, t));
+            }
+        }
+        flat.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        eprintln!("HCM_LTOP {} layer-top triangles much worse than their wall triangle", flat.len());
+        for &(a, t) in flat.iter().take(10) {
+            let tri = wall.tris[t];
+            let c = scale(add(add(wall.points[tri[0] as usize], wall.points[tri[1] as usize]), wall.points[tri[2] as usize]), 1.0 / 3.0);
+            let sig: Vec<String> = tri.iter().map(|&v| format!("{:.2}/{:.2}", sigma[v as usize], stretch[v as usize])).collect();
+            eprintln!("HCM_LTOP   top {a:.1} deg (wall {:.1}) at {c:.4?}, sigma/stretch {sig:?}", min_angle(tri.map(|v| wall.points[v as usize])));
+        }
     }
 
     // 5. Make room on the unlayered parts next to sliding columns.
