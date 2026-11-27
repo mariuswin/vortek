@@ -48,41 +48,30 @@ volume term in the quality pass, are the two ideas not tried yet.
   which passes the run's fields in memory at full precision): a 492k-cell
   mesh (`ahmed25_box 0.002 --layers body,stilts --bare-coarsening 3`) and
   its k-omega SST solution after 3000 iterations, refined by factors 1.8
-  to 2.5. Three separate problems:
-  - *Folds on the floor at factor 2* (fixed): a vertex pushed out of its
-    own ring, its fan folded over a neighbour; every remesh step keeps a
-    fold once it is there. The wall remesh now ends with an unfold pass.
-    Factor 2 then meshes with both tet meshers; TetGen's result has one
-    broken cell ("edge used 4 times"), ours passes (698k cells, 70.5
-    degrees, 1 failed face pyramid).
-  - *Needle fans on the floor at factor 1.8* (open): the tunnel floor
-    comes as fans from the tunnel corners to the points round the stilt
-    feet, needles up to 4.4 m long and a millimetre wide. The refined
-    size field cuts them into strips of slivers faster than the remesh
-    mends them: 3373 folds, 23825 flat triangles, both tet meshers stop.
-    Lawson flips on coplanar pairs before the iterations and after every
-    round of splits fix it (0 folds, smallest angle 13 degrees, 1.8
-    meshes), and bring the blob's and cone's max non-orthogonality down
-    from 77.7 and 71.3 to about 50 and 55, but break ONERA M6 (next
-    item). Branch `wip/remesh-sliver-flips`.
-  - *Thin gap where a stilt meets the body* at factor 2.5: both meshers
-    have their bad faces there; TetGen's fill 1 bad transition face
-    (73.1 degrees, no failed pyramids), ours 22 (87.9 degrees, 15 failed
-    face pyramids). At 2.2 ours gives 71.5 degrees and no failed pyramids.
+  to 2.5. All of them mesh now, with both tet meshers, without failed
+  pyramids (TetGen's fill: 1.8 at 67.8 degrees, 2.5 at 69.6). What it
+  took: the wall remesh unfolds what it folded and makes flat stretches
+  Delaunay (the tunnel floor's needle fans), fans that end on unlayered
+  parts get a wall neighbour behind them (`fan::room_behind_fans`), and
+  the quality pass merges cells only into closed cells and only where it
+  helps. To reproduce from the CLI exactly, export C, V and grad(U) of
+  the run as ascii with writePrecision 17 and use `--refine-from`.
+  Still open:
+  - *Degenerate layer-top triangles where a stilt meets the body*: the
+    columns there are compressed and their tops can come out nearly
+    collinear; a gap tet on such a triangle is flat whatever fills the
+    gap, and its dual faces lean flat. They are what is left of the bad
+    faces at 2.5. Fix in the layers (no collinear tops) rather than in
+    the fill.
+  - *TetGen's fill at factor 2* builds one transition cell with an edge
+    used four times, before the quality pass (`dual.rs` on that tet
+    configuration); ours does not.
 
-- **ONERA M6, the root trailing edge on the symmetry wall is fragile.**
-  The layer columns at the knife-edge trailing edge fan out and slide
-  along the bare wall; the shrink then has to move the wall points round
-  the fan out of the way. Where the wall vertex next to the trailing-edge
-  tip is tied to the whole fan (to both sides of it), it would have to
-  move about three column lengths, its neighbours with it, and the
-  shrink cannot do that: folded unlayered triangles, self-intersections.
-  Today's wall happens to avoid it; any change to the remesh (all the
-  flip variants on the branch above) brings it back. `HCM_SHRINK=1`
-  prints the folded triangles and what is round them. A fix needs the
-  fan in view: tie the fan triangles to a wall vertex behind the
-  trailing edge, or flip unlayered triangles in the shrink (keeping
-  `fan_tri`, `origin_tri` and `partner` right for `dual.rs`).
+- **ONERA M6's root trailing edge** (fixed by `fan::room_behind_fans`):
+  the wall vertex beside the trailing-edge tip got tied to the whole fan
+  of columns, and the layer shrink could not move it out of their way;
+  any change to the remesh could bring it back. `HCM_SHRINK=1` still
+  prints unlayered triangles the shrink leaves folded.
 
 - **The stress test** (`examples/stress.rs`, `tools/stress.sh`, README
   "Stress test"). Seed 1, 36 cases: 20 pass, 12 fail `checkMesh`, 4 stop

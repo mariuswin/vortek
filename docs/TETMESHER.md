@@ -40,17 +40,17 @@ dihedral angles 10 degrees.
 ## State
 
 Stages 1 to 6 are in (`src/tet/`); `--tet own`, `HCM_TET=own` or
-`Advanced::tet_mesher` choose it, TetGen is still the default. On the
-five reference cases through the whole pipeline it is at least as good
-as TetGen on nearly every number (max non-orthogonality equal or lower,
-mean equal or lower, fewer cells not decomposable, fewer volume ratios
-below 0.1), worse on ONERA's hex-polyhedron faces over 40 degrees and on
-the worst volume ratio of the sphere and ONERA; the fill takes about
-twice TetGen's time. Refining the Ahmed body from its solution it meshes
-where TetGen fails or breaks a cell (factor 2), but at 2.5 it does worse
-in the thin gap where a stilt meets the body (docs/HANDOFF.md). Before
-it becomes the default: that thin gap, then speed (the smoothing rounds
-and `Delaunay::star`, a linear search per call, are the obvious costs).
+`Advanced::tet_mesher` choose it, TetGen is still the default. Against
+TetGen through the whole pipeline (five reference cases, the Ahmed body
+refined by 1.8 and 2.5; 2026-11-27): lower or equal mean
+non-orthogonality everywhere and fewer volume ratios below 0.1
+everywhere, fewer cells not decomposable in five cases of seven, max
+non-orthogonality equal on four, higher on ONERA (76.9 against 75.3)
+and the Ahmed body at 2.5 (75.7 against 69.6), one stuck face pyramid on
+the Ahmed body at 1.8 where TetGen's has none. The fill takes 1 to 1.8
+times TetGen's time. Before it becomes the default: those maxima and
+that pyramid, then speed (the smoothing's flips and point moves are
+most of it).
 
 What each stage does, in the order `tet::fill` runs them:
 
@@ -68,7 +68,8 @@ What each stage does, in the order `tet::fill` runs them:
   square on the edges (on the car 8.5 degrees mean tilt between added
   points, against 14.5 before and 9.8 for TetGen's mesh).
 - `improve`: edge removal (best triangulation of the ring), 2-3 flips and
-  smoothing for the last slivers.
+  smoothing for the last slivers; then flips round boundary edges whose
+  dual face leans more than 60 degrees (`straighten_runs`).
 
 ## Stages (the plan as it was)
 
