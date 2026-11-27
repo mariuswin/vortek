@@ -268,8 +268,9 @@ Still missing in the mesher:
   point is meshed).
 
 In the product the mesher still runs as a child process, because it calls TetGen as an external
-program and is beta software. An own tet mesher will replace TetGen in both the open-source and the
-hosted editions.
+program and is beta software. The mesher's own tet mesher (`HCM_TET=own`) is in and close to
+TetGen's quality; once it is the default it replaces TetGen in both the open-source and the hosted
+editions.
 
 ## Licensing and repository rules
 
