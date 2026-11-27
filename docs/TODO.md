@@ -76,17 +76,16 @@ over (`manual`) or switched off (`removed`). The full design
 
 ## Mesher (in its own repository)
 
-- Refinement from a solution on the Ahmed body (492k-cell k-omega SST
-  solution, 3000 iterations): factor 2 now meshes (the wall remesh
-  unfolds what it folded); 1.8 still fails on the tunnel floor's needle
-  triangles, and 2.5 gives poor cells where a stilt meets the body. The
-  mesher's docs/HANDOFF.md has the details and a branch that fixes 1.8
-  but breaks ONERA M6 at its root trailing edge.
+- Refinement from a solution on the Ahmed body now meshes at every
+  factor tried (1.8 to 2.5) without failed pyramids. Left: degenerate
+  layer-top triangles where a stilt meets the body (the mesher's
+  docs/HANDOFF.md).
 - Errors with the places where layers cannot be made valid.
 - A warning when the surface holds several separate fluid regions.
 - The own tet mesher as the default in place of TetGen. It is in and
-  chosen with `HCM_TET=own` (in the mesher, `--tet own`); on the
-  reference cases it is about as good as TetGen or better, but not yet
-  in the thin gap at the Ahmed stilts, and it takes twice the time. Then
+  chosen with `HCM_TET=own` (in the mesher, `--tet own`); it beats
+  TetGen on mean non-orthogonality and small volume ratios everywhere,
+  but not yet on the maximum on ONERA and the refined Ahmed body, and it
+  takes 1 to 1.8 times as long. Then
   a `[mesh]` setting for it is not needed, and the mesher can run in the
   process instead of as a child.
