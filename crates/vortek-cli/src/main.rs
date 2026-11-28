@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use clap::{Parser, Subcommand};
 use hexcoremesher::pipeline::Print;
 use vortek_case::Boundary;
-use vortek_engine::{EngineError, Progress, Project, WriteReport, geometry, mesh, run, setup};
+use vortek_engine::{EngineError, Progress, Project, WriteReport, geometry, mesh, setup};
 
 #[derive(Parser)]
 #[command(name = "vortek", version, about = "CFD on OpenFOAM: mesh, set up and run a case described in its case.toml")]
@@ -296,7 +296,11 @@ fn do_run(dir: &Path) -> Result<()> {
     {
         println!("going on from the saved time {t}");
     }
-    let r = run(&project, &mut show)?;
+    // The solver runs in a process group of its own, which Ctrl-C in the
+    // terminal does not reach: Ctrl-C stops it through the engine instead.
+    static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let _ = ctrlc::set_handler(|| STOP.store(true, std::sync::atomic::Ordering::Relaxed));
+    let r = vortek_engine::run::run_with(&project, &mut show, &STOP)?;
     // The last step, unless it was the last one shown.
     if line(&r.last) != shown {
         println!("{}", line(&r.last));

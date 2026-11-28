@@ -87,3 +87,12 @@ over (`manual`) or switched off (`removed`). The full design
   faces, where nearly all the non-orthogonality is.
 - Run the mesher in the process instead of as a child, once it has seen
   more cases; it no longer needs TetGen.
+
+## Running
+
+- The collated file format (one file per field instead of one per
+  processor) for the hosted workers; ParaView's built-in reader cannot
+  read it, so not on the desktop.
+- Mapping a refined case runs `mapFields` in serial when the old and new
+  cases are decomposed differently (`mapFieldsPar` needs the same number
+  of pieces); for big meshes, redistribute the old result first.

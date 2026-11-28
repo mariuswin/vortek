@@ -5,24 +5,27 @@
 //!
 //! 1. the solver's `-postProcess` writes cell centres, cell volumes and
 //!    `grad(U)` at the last time (and the wall shear stress, for sizing the
-//!    layers for a y+);
+//!    layers for a y+), in parallel if the case is decomposed;
 //! 2. they are read and handed to the mesher, which refines the hex core
 //!    where `|grad U|` times the cell size is large, until the cell count
 //!    grows by about the factor asked for;
 //! 3. the old result is kept as a small case in `.vortek/previous` (mesh,
-//!    last time, force histories, logs);
-//! 4. the case is meshed and set up again, and the old solution is mapped
-//!    onto the new mesh as the initial fields (`mapFields`), so the next
-//!    run does not start from uniform flow.
+//!    last time or processor folders, force histories, logs);
+//! 4. the case is meshed and set up again, got ready to run (`Allrun.pre
+//!    -mapped`: decomposed and renumbered, no potential flow), and the old
+//!    solution is mapped onto it as the initial fields, so the next run
+//!    does not start from uniform flow: `mapFieldsPar` in parallel when
+//!    both are decomposed the same number of ways, else `mapFields`, which
+//!    reads and writes decomposed cases as they are.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use hexcoremesher::pipeline::{Observer, Refinement, YPlusSizing};
 use hexcoremesher::refine::{CellSamples, WallShear};
 use vortek_foam::field::{Field, read_field};
 
 use crate::mesh::{MeshSummary, mesh_with};
-use crate::run::{latest_time, launcher, read_dict, run_logged};
+use crate::run::{latest_time, launcher, processor_dirs, read_dict, run_script, with_run_functions};
 use crate::tracking::{self, WriteReport};
 use crate::{EngineError, Project, io, message, setup};
 
@@ -61,37 +64,52 @@ fn read(path: &Path) -> Result<Field, EngineError> {
     read_field(&bytes).map_err(|e| message(format!("{}: {e}", path.display())))
 }
 
-/// Cell centres, volumes and `|grad U|` of the solution in `time`.
-pub fn cell_samples(time: &Path) -> Result<CellSamples, EngineError> {
-    let (c, v, g) = (read(&time.join("C"))?, read(&time.join("V"))?, read(&time.join("grad(U)"))?);
-    let volumes = v.internal.expand(1);
-    let n = volumes.len();
-    let centres = c.internal.expand(n);
-    let grad = g.internal.expand(n);
-    if c.components != 3 || g.components != 9 || centres.len() != 3 * n || grad.len() != 9 * n {
-        return Err(message(format!("{}: C, V and grad(U) do not fit together", time.display())));
+/// Where a solution's time folders are: the processor folders of a
+/// decomposed case, else the case folder itself.
+fn solution_roots(dir: &Path) -> Vec<PathBuf> {
+    let p = processor_dirs(dir);
+    if p.is_empty() { vec![dir.to_path_buf()] } else { p }
+}
+
+/// Cell centres, volumes and `|grad U|` of the solution at `time`, from all
+/// processor folders of a decomposed case (the samples' order does not
+/// matter).
+pub fn cell_samples(dir: &Path, time: &str) -> Result<CellSamples, EngineError> {
+    let mut all = CellSamples { centres: Vec::new(), volumes: Vec::new(), grad_u: Vec::new() };
+    for root in solution_roots(dir) {
+        let t = root.join(time);
+        let (c, v, g) = (read(&t.join("C"))?, read(&t.join("V"))?, read(&t.join("grad(U)"))?);
+        let volumes = v.internal.expand(1);
+        let n = volumes.len();
+        let centres = c.internal.expand(n);
+        let grad = g.internal.expand(n);
+        if c.components != 3 || g.components != 9 || centres.len() != 3 * n || grad.len() != 9 * n {
+            return Err(message(format!("{}: C, V and grad(U) do not fit together", t.display())));
+        }
+        all.centres.extend(centres.chunks_exact(3).map(|p| [p[0], p[1], p[2]]));
+        all.volumes.extend(volumes);
+        all.grad_u.extend(grad.chunks_exact(9).map(|t| t.iter().map(|x| x * x).sum::<f64>().sqrt()));
     }
-    Ok(CellSamples {
-        centres: centres.chunks_exact(3).map(|p| [p[0], p[1], p[2]]).collect(),
-        volumes,
-        grad_u: grad.chunks_exact(9).map(|t| t.iter().map(|x| x * x).sum::<f64>().sqrt()).collect(),
-    })
+    Ok(all)
 }
 
 /// The wall shear stress on the wall patches of the solution in `time`,
 /// at the face centres.
-pub fn wall_shear(project: &Project, time: &Path) -> Result<WallShear, EngineError> {
-    let boundary = project.path("constant/polyMesh/boundary");
-    let text = std::fs::read_to_string(&boundary).map_err(io(&boundary))?;
-    let patches =
-        vortek_foam::boundary::read_boundary(&text).map_err(|e| message(format!("{}: {e}", boundary.display())))?;
-    let (c, tau) = (read(&time.join("C"))?, read(&time.join("wallShearStress"))?);
+pub fn wall_shear(project: &Project, time: &str) -> Result<WallShear, EngineError> {
     let (mut points, mut shear) = (Vec::new(), Vec::new());
-    for p in patches.iter().filter(|p| p.kind == "wall" && p.n_faces > 0) {
-        let (Some(centres), Some(t)) = (c.patch(&p.name), tau.patch(&p.name)) else { continue };
-        let (centres, t) = (centres.expand(p.n_faces), t.expand(p.n_faces));
-        points.extend(centres.chunks_exact(3).map(|x| [x[0], x[1], x[2]]));
-        shear.extend(t.chunks_exact(3).map(|x| [x[0], x[1], x[2]]));
+    for root in solution_roots(&project.dir) {
+        let boundary = root.join("constant/polyMesh/boundary");
+        let text = std::fs::read_to_string(&boundary).map_err(io(&boundary))?;
+        let patches =
+            vortek_foam::boundary::read_boundary(&text).map_err(|e| message(format!("{}: {e}", boundary.display())))?;
+        let t = root.join(time);
+        let (c, tau) = (read(&t.join("C"))?, read(&t.join("wallShearStress"))?);
+        for p in patches.iter().filter(|p| p.kind == "wall" && p.n_faces > 0) {
+            let (Some(centres), Some(tv)) = (c.patch(&p.name), tau.patch(&p.name)) else { continue };
+            let (centres, tv) = (centres.expand(p.n_faces), tv.expand(p.n_faces));
+            points.extend(centres.chunks_exact(3).map(|x| [x[0], x[1], x[2]]));
+            shear.extend(tv.chunks_exact(3).map(|x| [x[0], x[1], x[2]]));
+        }
     }
     if points.is_empty() {
         return Err(message("no wall shear stress on any wall of the old solution"));
@@ -124,19 +142,28 @@ fn set_aside(project: &Project, time: &str) -> Result<(), EngineError> {
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
-    let t = dir.join(time);
-    for e in std::fs::read_dir(&t).map_err(io(&t))?.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
-        if e.path().is_file() && !keep.contains(&name) {
-            std::fs::remove_file(e.path()).map_err(io(&e.path()))?;
+    for root in solution_roots(dir) {
+        let t = root.join(time);
+        for e in std::fs::read_dir(&t).map_err(io(&t))?.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if e.path().is_file() && !keep.contains(&name) {
+                std::fs::remove_file(e.path()).map_err(io(&e.path()))?;
+            }
+        }
+        if root == *dir {
+            move_into(&t, &prev.join(time))?;
+        } else {
+            // A processor folder goes whole: its mesh and its times.
+            move_into(&root, &prev.join(root.file_name().unwrap_or_default()))?;
         }
     }
-    move_into(&t, &prev.join(time))?;
     move_into(&dir.join("constant/polyMesh"), &prev.join("constant/polyMesh"))?;
     move_into(&dir.join("postProcessing"), &prev.join("postProcessing"))?;
-    for f in ["controlDict", "fvSchemes", "fvSolution"] {
+    for f in ["controlDict", "fvSchemes", "fvSolution", "decomposeParDict"] {
         let from = dir.join("system").join(f);
-        std::fs::copy(&from, prev.join("system").join(f)).map_err(io(&from))?;
+        if from.is_file() {
+            std::fs::copy(&from, prev.join("system").join(f)).map_err(io(&from))?;
+        }
     }
     for e in std::fs::read_dir(dir).map_err(io(dir))?.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
@@ -158,6 +185,9 @@ fn restore(project: &Project, time: &str) -> Result<(), EngineError> {
     }
     move_into(&prev.join("constant/polyMesh"), &poly)?;
     move_into(&prev.join(time), &dir.join(time))?;
+    for p in processor_dirs(&prev) {
+        move_into(&p, &dir.join(p.file_name().unwrap_or_default()))?;
+    }
     move_into(&prev.join("postProcessing"), &dir.join("postProcessing"))?;
     for e in std::fs::read_dir(&prev).map_err(io(&prev))?.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
@@ -175,13 +205,20 @@ pub fn refine(
     observer: &mut dyn Observer,
 ) -> Result<RefineReport, EngineError> {
     let dir = &project.dir;
-    let time = latest_time(dir).ok_or_else(|| message("no solution to refine from: run the case first"))?;
+    let pieces = processor_dirs(dir).len();
+    let decomposed = pieces > 0;
+    let time = if decomposed { latest_time(&dir.join("processor0")) } else { latest_time(dir) }
+        .ok_or_else(|| message("no solution to refine from: run the case first"))?;
     let control = read_dict(&dir.join("system/controlDict"))?;
     let solver = control
         .get("application")
         .map(|e| control.value_text(e))
         .ok_or_else(|| message("system/controlDict names no application"))?;
     let launcher = launcher(&solver)?;
+    // OpenFOAM's RunFunctions, in parallel on a decomposed case.
+    let run_fn = |name: &str, cmd: String| {
+        run_script(&launcher, dir, "sh", &["-c", &with_run_functions(&cmd)], &dir.join(format!("log.Allrun.{name}")), None, None, |_| {})
+    };
 
     // 1. What the mesher needs from the solution.
     // Several functions go in one -funcs; of several -func, only the last counts.
@@ -190,24 +227,16 @@ pub fn refine(
     } else {
         "(writeCellCentres writeCellVolumes grad(U))"
     };
-    run_logged(
-        &launcher,
-        dir,
-        "export",
-        &solver,
-        &["-postProcess", "-latestTime", "-funcs", funcs],
-        false,
-        None,
-        |_| {},
-    )?;
+    // As many processes as there are pieces, whatever the set-up says now.
+    let run = if decomposed { format!("runParallel -np {pieces}") } else { "runApplication".to_owned() };
+    run_fn("export", format!("{run} -s export -o {solver} -postProcess -latestTime -funcs '{funcs}'"))?;
 
     // 2. Read it.
-    let t = dir.join(&time);
-    let cells = cell_samples(&t)?;
+    let cells = cell_samples(dir, &time)?;
     let cells_before = cells.volumes.len();
     let source = format!("the solution at {time}");
     let yplus = match options.yplus {
-        Some(y) => Some(YPlusSizing { yplus: y, shear: wall_shear(project, &t)?, source: source.clone() }),
+        Some(y) => Some(YPlusSizing { yplus: y, shear: wall_shear(project, &time)?, source: source.clone() }),
         None => None,
     };
 
@@ -224,25 +253,40 @@ pub fn refine(
     };
     let setup = setup(project, false)?;
 
-    // 5. Start from the old solution.
+    // 5. Start from the old solution: the new case got ready to run (without
+    // a potential flow), then the old solution mapped onto it.
     if options.map {
-        run_logged(
-            &launcher,
-            dir,
-            "mapFields",
-            "mapFields",
-            &[PREVIOUS, "-consistent", "-sourceTime", "latestTime"],
-            false,
-            None,
-            |_| {},
-        )?;
-        let fields: Vec<String> = std::fs::read_dir(dir.join("0"))
-            .map_err(io(&dir.join("0")))?
-            .flatten()
-            .filter(|e| e.path().is_file())
-            .map(|e| format!("0/{}", e.file_name().to_string_lossy()))
-            .collect();
-        tracking::record(dir, &fields)?;
+        let pieces = |d: &Path| -> usize {
+            read_dict(&d.join("system/decomposeParDict"))
+                .ok()
+                .and_then(|x| x.get("numberOfSubdomains").and_then(|e| x.value_text(e).parse::<usize>().ok()))
+                .unwrap_or(1)
+                .max(1)
+        };
+        let prev = project.path(PREVIOUS);
+        let (from, to) = (if processor_dirs(&prev).is_empty() { 1 } else { pieces(&prev) }, pieces(dir));
+        run_script(&launcher, dir, "./Allrun.pre", &["-mapped"], &dir.join("log.Allrun.pre"), None, None, |_| {})?;
+        let map = if from > 1 && from == to {
+            format!("runParallel -o mapFieldsPar {PREVIOUS} -consistent -sourceTime latestTime")
+        } else {
+            format!(
+                "runApplication -o mapFields {PREVIOUS} -consistent -sourceTime latestTime{}{}",
+                if from > 1 { " -parallelSource" } else { "" },
+                if to > 1 { " -parallelTarget" } else { "" }
+            )
+        };
+        run_fn("map", map)?;
+        if to == 1 {
+            // The mapped fields are the case's own initial fields now, not
+            // hand edits.
+            let fields: Vec<String> = std::fs::read_dir(dir.join("0"))
+                .map_err(io(&dir.join("0")))?
+                .flatten()
+                .filter(|e| e.path().is_file())
+                .map(|e| format!("0/{}", e.file_name().to_string_lossy()))
+                .collect();
+            tracking::record(dir, &fields)?;
+        }
     }
     Ok(RefineReport { from_time: time, cells_before, mesh, setup, mapped: options.map })
 }

@@ -20,3 +20,4 @@ vortek-case = { path = "../vortek-case" }
 vortek-engine = { path = "../vortek-engine" }
 hexcoremesher = { path = "../../hexcoremesher" }
 clap = { version = "4.6.10", features = ["derive"] }
+ctrlc = "3"

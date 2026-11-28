@@ -3,11 +3,17 @@
 //! OpenFOAM is found the way its users have it: the solver on the `PATH`
 //! (a shell with OpenFOAM's `bashrc` sourced), or else the `openfoam`
 //! launcher that runs an application in OpenFOAM's environment.
-//! `VORTEK_OPENFOAM` names another launcher. With more than one process
-//! the case is decomposed, run with `mpirun` and the last time
-//! reconstructed. Every application writes `log.<application>`.
+//! `VORTEK_OPENFOAM` names another launcher.
 //!
-//! The solver's output is read as it comes: each time step's initial
+//! A run is the case's own `Allrun` script, which the set-up writes in
+//! OpenFOAM's style (its RunFunctions: `runParallel`, `runApplication`):
+//! `Allrun.pre` decomposes the mesh in parallel (redistributePar),
+//! renumbers its cells and starts the flow from a potential flow; `Allrun`
+//! runs the solver, on from the latest saved time. The results stay
+//! decomposed. Every application writes `log.<application>`, the script
+//! itself `log.Allrun`; anyone can run `./Allrun` without Vortek.
+//!
+//! The solver's log is read as it grows: each time step's initial
 //! residuals go to a callback.
 
 use std::io::{BufRead, BufReader, Write};
@@ -101,61 +107,182 @@ fn command(launcher: &Launcher, dir: &Path, application: &str, args: &[&str]) ->
     c
 }
 
-/// Runs an application to its end, its output into `log.<name>`.
+/// A shell command that has OpenFOAM's RunFunctions (`runParallel`,
+/// `runApplication`, `getApplication`, ...) at hand.
+pub(crate) fn with_run_functions(cmd: &str) -> String {
+    format!(". \"${{WM_PROJECT_DIR:?}}/bin/tools/RunFunctions\" && {cmd}")
+}
+
+/// A file read as it grows, line by line.
+struct Follow {
+    path: PathBuf,
+    offset: u64,
+    partial: String,
+}
+
+impl Follow {
+    fn new_lines(&mut self) -> Vec<String> {
+        use std::io::{Read, Seek, SeekFrom};
+        let Ok(mut f) = std::fs::File::open(&self.path) else { return Vec::new() };
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        if len < self.offset {
+            // Started again from scratch (a log overwritten).
+            self.offset = 0;
+            self.partial.clear();
+        }
+        if f.seek(SeekFrom::Start(self.offset)).is_err() {
+            return Vec::new();
+        }
+        let mut buf = Vec::new();
+        let n = f.read_to_end(&mut buf).unwrap_or(0);
+        self.offset += n as u64;
+        self.partial.push_str(&String::from_utf8_lossy(&buf));
+        let mut lines: Vec<String> = self.partial.split('\n').map(str::to_owned).collect();
+        self.partial = lines.pop().unwrap_or_default();
+        lines
+    }
+}
+
+/// Stops a process group: politely first, then for good.
+fn stop_group(pgid: u32, child: &mut std::process::Child) {
+    let _ = Command::new("kill").args(["-TERM", &format!("-{pgid}")]).status();
+    for _ in 0..50 {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let _ = Command::new("kill").args(["-KILL", &format!("-{pgid}")]).status();
+    let _ = child.wait();
+}
+
+/// The last lines of the OpenFOAM log written last in `dir` (where a
+/// failed script stopped), with its name.
+fn newest_log_tail(dir: &Path, skip: &Path) -> Option<(PathBuf, String)> {
+    let newest = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.starts_with("log.") && !name.starts_with("log.vortek") && e.path() != skip
+        })
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .max_by_key(|(t, _)| *t)?
+        .1;
+    let text = std::fs::read_to_string(&newest).ok()?;
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    Some((newest, lines[lines.len().saturating_sub(15)..].join("\n")))
+}
+
+/// Runs `program` (a script, or `sh -c` with a command) in OpenFOAM's
+/// environment, in a process group of its own so that stopping it stops
+/// everything it started (mpirun and the solver processes), its output into
+/// `log_path`. Follows `follow` from the given offset, if any, handing its
+/// new lines to `each_line` as they come. Lines `vortek: step <name>` of
+/// the output are the script saying where it is.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_logged(
+pub(crate) fn run_script(
     launcher: &Launcher,
     dir: &Path,
-    log_name: &str,
-    application: &str,
+    program: &str,
     args: &[&str],
-    append: bool,
+    log_path: &Path,
+    follow: Option<(PathBuf, u64)>,
     cancel: Option<&AtomicBool>,
     mut each_line: impl FnMut(&str),
-) -> Result<PathBuf, EngineError> {
-    let log_path = dir.join(format!("log.{log_name}"));
-    let mut log = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .append(append)
-        .truncate(!append)
-        .open(&log_path)
-        .map_err(io(&log_path))?;
-    let mut child = command(launcher, dir, application, args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| message(format!("cannot start {application}: {e}")))?;
-    // Errors come on stderr; collect them in the log after the output.
-    let stderr = child.stderr.take();
-    let err_thread = std::thread::spawn(move || {
-        let mut text = String::new();
-        if let Some(mut s) = stderr {
-            let _ = std::io::Read::read_to_string(&mut s, &mut text);
+) -> Result<(), EngineError> {
+    use std::os::unix::process::CommandExt;
+    let mut log = std::fs::File::create(log_path).map_err(io(log_path))?;
+    let mut cmd = command(launcher, dir, program, args);
+    cmd.process_group(0).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| message(format!("cannot start {program}: {e}")))?;
+    let pgid = child.id();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let out = child.stdout.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>);
+    let err = child.stderr.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>);
+    for stream in [out, err].into_iter().flatten() {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    drop(tx);
+    let mut follow = follow.map(|(path, offset)| Follow { path, offset, partial: String::new() });
+    let mut step = String::new();
+    let note = |line: &str, log: &mut std::fs::File, step: &mut String| {
+        let _ = writeln!(log, "{line}");
+        if let Some(s) = line.strip_prefix("vortek: step ") {
+            *step = s.trim().to_owned();
         }
-        text
-    });
-    if let Some(out) = child.stdout.take() {
-        for line in BufReader::new(out).lines() {
-            let line = line.map_err(io(&log_path))?;
-            writeln!(log, "{line}").map_err(io(&log_path))?;
-            each_line(&line);
-            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(message(format!("{application} stopped")));
+    };
+    let status = loop {
+        while let Ok(line) = rx.try_recv() {
+            note(&line, &mut log, &mut step);
+        }
+        if let Some(f) = follow.as_mut() {
+            for line in f.new_lines() {
+                each_line(&line);
             }
         }
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            stop_group(pgid, &mut child);
+            return Err(message(format!("{program} stopped")));
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(200)),
+            Err(e) => return Err(message(format!("{program}: {e}"))),
+        }
+    };
+    for line in rx.iter() {
+        note(&line, &mut log, &mut step);
     }
-    let status = child.wait().map_err(|e| message(format!("{application}: {e}")))?;
-    let err = err_thread.join().unwrap_or_default();
-    log.write_all(err.as_bytes()).map_err(io(&log_path))?;
+    if let Some(f) = follow.as_mut() {
+        for line in f.new_lines() {
+            each_line(&line);
+        }
+        if !f.partial.is_empty() {
+            each_line(&std::mem::take(&mut f.partial));
+        }
+    }
     if !status.success() {
-        let tail: Vec<&str> = err.lines().filter(|l| !l.trim().is_empty()).collect();
-        let tail = tail[tail.len().saturating_sub(12)..].join("\n");
-        return Err(message(format!("{application} failed ({status}); the end of {}:\n{tail}", log_path.display())));
+        let at = if step.is_empty() { String::new() } else { format!(" at step {step}") };
+        let tail = newest_log_tail(dir, log_path)
+            .map(|(p, t)| format!("; the end of {}:\n{t}", p.display()))
+            .unwrap_or_default();
+        return Err(message(format!("{program} failed{at} ({status}){tail}")));
     }
-    Ok(log_path)
+    Ok(())
+}
+
+/// The processor folders of a decomposed case.
+pub fn processor_dirs(dir: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map(|r| {
+            r.flatten()
+                .filter(|e| e.path().is_dir() && e.file_name().to_string_lossy().strip_prefix("processor").is_some_and(|n| n.parse::<u32>().is_ok()))
+                .map(|e| e.path())
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort_by_key(|p| p.file_name().and_then(|n| n.to_string_lossy().strip_prefix("processor").and_then(|n| n.parse::<u32>().ok())));
+    out
+}
+
+/// The logs of getting a case ready to run (`Allrun.pre`): without them
+/// `Allrun` gets it ready again.
+pub(crate) fn remove_preparation_logs(dir: &Path) -> Result<(), EngineError> {
+    for name in ["log.redistributePar.decompose", "log.renumberMesh", "log.potentialFoam"] {
+        let p = dir.join(name);
+        if p.exists() {
+            std::fs::remove_file(&p).map_err(io(&p))?;
+        }
+    }
+    Ok(())
 }
 
 /// Reads time steps and residuals from solver output.
@@ -239,70 +366,67 @@ pub fn run_with(
         .unwrap_or(1)
         .max(1);
     let launcher = launcher(&solver)?;
-    // An interrupted run goes on from its last saved time: in the
-    // processor folders if it ran in parallel (they are removed when the
-    // mesh or the initial fields change), else in the case folder.
-    let resumed_from = if processes > 1 {
-        let complete = (0..processes).all(|i| dir.join(format!("processor{i}")).is_dir())
-            && !dir.join(format!("processor{processes}")).exists();
-        if complete { latest_time(&dir.join("processor0")) } else { None }
-    } else {
-        latest_time(dir)
-    };
-
-    let mut watch = Watch::default();
-    let mut last = Progress::default();
-    let log = {
-        let mut each_line = |line: &str| {
-            if let Some(p) = watch.line(line) {
-                progress(&p);
-                last = p;
-            }
-        };
-        if processes > 1 {
-            if resumed_from.is_none() {
-                run_logged(&launcher, dir, "decomposePar", "decomposePar", &["-force"], false, Some(cancel), |_| {})?;
-            }
-            let np = processes.to_string();
-            let args = ["-np", &np, &solver, "-parallel"];
-            let log = run_logged(
-                &launcher,
-                dir,
-                &solver,
-                "mpirun",
-                &args,
-                resumed_from.is_some(),
-                Some(cancel),
-                &mut each_line,
-            )?;
-            run_logged(
-                &launcher,
-                dir,
-                "reconstructPar",
-                "reconstructPar",
-                &["-latestTime"],
-                false,
-                Some(cancel),
-                |_| {},
-            )?;
-            // The results are whole again; the pieces are only in the way.
-            if let Ok(entries) = std::fs::read_dir(dir) {
-                for e in entries.flatten() {
-                    if e.file_name().to_string_lossy().starts_with("processor") {
-                        std::fs::remove_dir_all(e.path()).map_err(io(&e.path()))?;
-                    }
+    // Pieces of a decomposition for another number of processes (or one
+    // not wanted any more) are of no use: the case gets ready again.
+    let pieces = processor_dirs(dir);
+    let fits = if processes > 1 { pieces.len() == processes } else { pieces.is_empty() };
+    if !fits {
+        // Another number of processes than the results were computed on:
+        // their latest time put together first (with as many processes as
+        // there are pieces), so that the run goes on from it.
+        if latest_time(&dir.join("processor0")).is_some() {
+            let cmd = format!(
+                "runParallel -np {} -s reconstruct -o redistributePar -reconstruct -latestTime -overwrite",
+                pieces.len()
+            );
+            run_script(&launcher, dir, "sh", &["-c", &with_run_functions(&cmd)], &dir.join("log.Allrun.reconstruct"), None, Some(cancel), |_| {})?;
+        }
+        for p in &pieces {
+            std::fs::remove_dir_all(p).map_err(io(p))?;
+        }
+        remove_preparation_logs(dir)?;
+    }
+    // An interrupted run goes on from its last saved time (startFrom
+    // latestTime): in the processor folders if it runs in parallel.
+    let resumed_from = if processes > 1 { latest_time(&dir.join("processor0")) } else { latest_time(dir) };
+    let script = dir.join("Allrun");
+    if !script.is_file() {
+        return Err(message("no Allrun: set the case up first"));
+    }
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for s in [script.clone(), dir.join("Allrun.pre")] {
+            if let Ok(meta) = std::fs::metadata(&s) {
+                let mut perm = meta.permissions();
+                if perm.mode() & 0o100 == 0 {
+                    perm.set_mode(perm.mode() | 0o755);
+                    std::fs::set_permissions(&s, perm).map_err(io(&s))?;
                 }
             }
-            log
-        } else {
-            run_logged(&launcher, dir, &solver, &solver, &[], resumed_from.is_some(), Some(cancel), &mut each_line)?
+        }
+    }
+    // The solver's log: read from where it ends when the run goes on,
+    // from the start otherwise (Allrun writes it anew then).
+    let log = dir.join(format!("log.{solver}"));
+    let offset = match &resumed_from {
+        Some(_) => std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0),
+        None => {
+            let _ = std::fs::remove_file(&log);
+            0
         }
     };
-    // The last step ends with the solver, not with a new step.
-    let done = std::mem::take(&mut watch.current);
-    if !done.time.is_empty() {
-        progress(&done);
-        last = done;
+    let mut watch = Watch::default();
+    let mut last = Progress::default();
+    run_script(&launcher, dir, "./Allrun", &[], &dir.join("log.Allrun"), Some((log.clone(), offset)), Some(cancel), |line| {
+        if let Some(p) = watch.line(line) {
+            progress(&p);
+            last = p;
+        }
+    })?;
+    if !watch.current.time.is_empty() {
+        let p = std::mem::take(&mut watch.current);
+        progress(&p);
+        last = p;
     }
     Ok(RunReport { solver, processes, log, last, resumed_from })
 }

@@ -24,7 +24,16 @@ from `[forces.<name>]` tables in `case.toml`; `vortek report` shows them.
 Meshing needs nothing else (the mesher has its own tet mesher; TetGen is
 only used if asked for with `HCM_TET=tetgen`). Running needs OpenFOAM (ESI,
 openfoam.com): its solvers on the `PATH`, or the `openfoam` launcher.
-The case folder is a plain OpenFOAM case; open `case.foam` in ParaView.
+
+The case folder is a plain OpenFOAM case, and Vortek runs it the way a
+tutorial would: the set-up writes `Allrun.pre` and `Allrun` in OpenFOAM's
+style (its RunFunctions), and `vortek run` runs `./Allrun`, which works
+without Vortek too. With more than one process the mesh is decomposed in
+parallel (`redistributePar`), the cells are renumbered, a steady run starts
+from a potential flow, and the results stay decomposed: open `case.foam`
+in ParaView with Case Type "Decomposed Case". Vortek runs one process per
+50,000 cells, at most the machine's physical cores (`[run] processes`
+sets it).
 
 Files Vortek generated and you changed by hand are kept as they are
 (`vortek setup --force` replaces them). To make a change that lasts

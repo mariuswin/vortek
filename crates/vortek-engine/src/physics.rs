@@ -120,7 +120,7 @@ fn turbulence_fields(t: Turbulence) -> &'static [&'static str] {
 }
 
 /// Every file of the set-up, by path in the case folder.
-pub fn files(case: &Case, patches: &[Patch], geometry: &Geometry) -> Result<BTreeMap<String, String>, EngineError> {
+pub fn files(case: &Case, patches: &[Patch], geometry: &Geometry, cells: Option<usize>) -> Result<BTreeMap<String, String>, EngineError> {
     let bounds = &geometry.surface.bbox().ok_or_else(|| message("the geometry has no triangles"))?;
     let bcs = boundary_conditions(case, patches)?;
     let r = reference(case, bounds);
@@ -315,18 +315,138 @@ pub fn files(case: &Case, patches: &[Patch], geometry: &Geometry) -> Result<BTre
             &control(case, steady, &solved, &bcs, bounds, r.speed, &reports),
         ),
     );
+    let n = processes(case, cells);
     let mut decompose = Dict::new();
-    decompose.set("numberOfSubdomains", processes(case).to_string()).set("method", "scotch");
+    decompose.set("numberOfSubdomains", n.to_string()).set("method", "scotch");
     out.insert("system/decomposeParDict".into(), foam_file("dictionary", "system", "decomposeParDict", &decompose));
+    let (pre, all) = run_scripts(n, steady);
+    out.insert("Allrun.pre".into(), pre);
+    out.insert("Allrun".into(), all);
     Ok(out)
 }
 
 /// How many processes to run on: as the case says, or half the logical
 /// cores (the physical ones on most machines).
-pub fn processes(case: &Case) -> usize {
-    case.run
-        .processes
-        .map_or_else(|| std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1)), |n| n.max(1) as usize)
+/// Cells per process when Vortek chooses: OpenFOAM's rule of thumb on
+/// CPUs is 50,000 to 100,000; much fewer and the processes mostly talk to
+/// each other.
+pub const CELLS_PER_PROCESS: usize = 50_000;
+
+/// How many processes to run on: as many as `[run] processes` says, else
+/// one per `CELLS_PER_PROCESS` cells of the mesh (`cells`, if known), at
+/// most the machine's physical cores (more hardware threads do not help a
+/// solver whose speed is set by memory).
+pub fn processes(case: &Case, cells: Option<usize>) -> usize {
+    if let Some(n) = case.run.processes {
+        return n.max(1) as usize;
+    }
+    let cores = physical_cores();
+    match cells {
+        Some(c) => (c / CELLS_PER_PROCESS).clamp(1, cores),
+        None => cores,
+    }
+}
+
+/// The machine's physical cores: distinct (package, core) pairs in
+/// /proc/cpuinfo on Linux, else the hardware threads.
+pub fn physical_cores() -> usize {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let Ok(info) = std::fs::read_to_string("/proc/cpuinfo") else { return threads };
+    let (mut package, mut cores) = (String::new(), std::collections::BTreeSet::new());
+    for line in info.lines() {
+        let Some((key, value)) = line.split_once(':') else { continue };
+        match key.trim() {
+            "physical id" => package = value.trim().to_owned(),
+            "core id" => {
+                cores.insert((package.clone(), value.trim().to_owned()));
+            }
+            _ => {}
+        }
+    }
+    if cores.is_empty() { threads } else { cores.len().min(threads) }
+}
+
+/// `text` as shell comment lines of at most 78 characters.
+fn comment(text: &str) -> String {
+    let mut out = String::new();
+    let mut line = String::from("#");
+    for word in text.split_whitespace() {
+        if line.len() + 1 + word.len() > 78 {
+            out += &line;
+            out += "\n";
+            line = String::from("#");
+        }
+        line.push(' ');
+        line += word;
+    }
+    out += &line;
+    out += "\n";
+    out
+}
+
+/// The run scripts, in OpenFOAM's own style (its RunFunctions): `Allrun.pre`
+/// gets the case ready, `Allrun` runs it. With more than one process the
+/// mesh is decomposed in parallel (redistributePar) and the results stay
+/// decomposed.
+fn run_scripts(processes: usize, steady: bool) -> (String, String) {
+    let head = "#!/bin/sh\n\
+cd \"${0%/*}\" || exit                                # Run from this directory\n\
+. ${WM_PROJECT_DIR:?}/bin/tools/RunFunctions        # Tutorial run functions\n\
+#------------------------------------------------------------------------------\n\
+# Written by Vortek; files changed by hand are kept as they are.\n";
+    let parallel = processes > 1;
+    let run = if parallel { "runParallel" } else { "runApplication" };
+    let mut pre = String::from(head);
+    let mut what = if parallel {
+        format!("Gets the case ready to run on {processes} processes: the mesh and its times decomposed, in parallel; the cells renumbered")
+    } else {
+        "Gets the case ready to run: the cells renumbered".to_owned()
+    };
+    what += " so that neighbours lie close together in memory (the solver runs faster)";
+    if steady {
+        what += "; and the flow started from a potential flow, unless there is a saved time to go on from or -mapped (vortek refine maps the old solution onto the new mesh)";
+    }
+    what += ".";
+    pre += "#\n";
+    pre += &comment(&what);
+    pre += "\n";
+    if steady {
+        pre += "if [ -n \"$(foamListTimes -noZero -latestTime 2>/dev/null)\" ]\nthen\n    saved=yes\nfi\n\n";
+    }
+    if parallel {
+        pre += "echo \"vortek: step decompose\"\n";
+        pre += "runParallel -s decompose -o \\\n    redistributePar -decompose -overwrite -withZero || exit 1\n\n";
+    }
+    pre += "echo \"vortek: step renumber\"\n";
+    pre += &format!("{run} -o renumberMesh -overwrite -latestTime || exit 1\n");
+    if steady {
+        pre += "\nif [ \"$1\" != \"-mapped\" ] && [ -z \"$saved\" ]\nthen\n    echo \"vortek: step potential\"\n";
+        pre += &format!("    {run} -o potentialFoam -writephi || \\\n        echo \"potentialFoam failed: starting from the set-up's fields\"\nfi\n");
+    }
+    pre += "\n#------------------------------------------------------------------------------\n";
+
+    let mut all = String::from(head);
+    let mut what = format!(
+        "Runs the case{}, getting it ready first (Allrun.pre) unless that is done. An interrupted run goes on from its latest saved time.",
+        if parallel { format!(" on {processes} processes") } else { String::new() }
+    );
+    all += "#\n";
+    all += &comment(&what);
+    if parallel {
+        what = "The results stay in the processor folders: ParaView reads them as they are (case.foam, Case Type: Decomposed Case), and".to_owned();
+        all += "#\n";
+        all += &comment(&what);
+        all += "#     runParallel -s reconstruct redistributePar -reconstruct -latestTime\n# puts them together if needed.\n";
+    }
+    all += "\n";
+    let ready = if parallel { "[ -d processor0 ] && [ -f log.renumberMesh ]" } else { "[ -f log.renumberMesh ]" };
+    all += &format!("if ! {{ {ready}; }}\nthen\n    ./Allrun.pre || exit 1\nfi\n\n");
+    let times = if parallel { "foamListTimes -processor -noZero -latestTime" } else { "foamListTimes -noZero -latestTime" };
+    all += &format!("# Going on from a saved time: the solver's log goes on as well.\nif [ -n \"$({times} 2>/dev/null)\" ]\nthen\n    log=-append\nelse\n    log=-overwrite\nfi\n\n");
+    all += "echo \"vortek: step solve\"\n";
+    all += &format!("{run} $log $(getApplication) || exit 1\n");
+    all += "\n#------------------------------------------------------------------------------\n";
+    (pre, all)
 }
 
 fn boundary_conditions<'a>(
@@ -420,6 +540,14 @@ fn solution(steady: bool, solved: &[&str], turb: &[&str], group: &dyn Fn(&[&str]
     };
     smooth(solvers.dict(group(solved, "")), 0.1);
     if steady {
+        // For potentialFoam, which starts the flow (Allrun.pre).
+        d.dict("solvers")
+            .dict("Phi")
+            .set("solver", "GAMG")
+            .set("smoother", "GaussSeidel")
+            .set("tolerance", num(1e-6))
+            .set("relTol", num(0.01));
+        d.dict("potentialFlow").set("nNonOrthogonalCorrectors", "10");
         let simple = d.dict("SIMPLE");
         simple.set("nNonOrthogonalCorrectors", "1").set("consistent", "yes");
         let rc = simple.dict("residualControl");
@@ -528,9 +656,11 @@ mod tests {
 
     fn generate(case_toml: &str, patches: &[Patch]) -> BTreeMap<String, Document> {
         let case = CaseFile::parse(case_toml).unwrap();
-        files(case.case(), patches, &box_geometry([1.0, 0.5, 0.25]))
+        files(case.case(), patches, &box_geometry([1.0, 0.5, 0.25]), None)
             .unwrap_or_else(|e| panic!("{e}"))
             .into_iter()
+            // The run scripts are not dictionaries.
+            .filter(|(k, _)| !k.starts_with("Allrun"))
             .map(|(k, v)| (k, Document::parse(&v).unwrap_or_else(|e| panic!("{e}\n{v}"))))
             .collect()
     }
@@ -658,11 +788,12 @@ mod tests {
             case.case(),
             &[patch("body", "wall", 4), patch("inlet", "patch", 4), patch("domain", "patch", 0)],
             &bounds,
+            None,
         )
         .unwrap_err()
         .to_string();
         assert!(e.starts_with("no boundary condition for inlet;"), "{e}");
-        let e = files(case.case(), &[patch("body", "patch", 4)], &bounds).unwrap_err().to_string();
+        let e = files(case.case(), &[patch("body", "patch", 4)], &bounds, None).unwrap_err().to_string();
         assert!(e.contains("body (patch in the mesh)"), "{e}");
     }
 }

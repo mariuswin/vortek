@@ -57,7 +57,7 @@ const MESH_FIELDS: &[Field] = &[
 const RUN_FIELDS: &[Field] = &[
     Field { keys: &["run", "iterations"], label: "Iterations", hint: "2000", integer: true },
     Field { keys: &["run", "end_time"], label: "End time", hint: "transient runs", integer: false },
-    Field { keys: &["run", "processes"], label: "Processes", hint: "half the cores", integer: true },
+    Field { keys: &["run", "processes"], label: "Processes", hint: "automatic: one per 50,000 cells", integer: true },
 ];
 
 /// The boundary condition of the selected part, being edited.

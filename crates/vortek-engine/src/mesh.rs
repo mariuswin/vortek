@@ -167,5 +167,7 @@ pub(crate) fn remove_results(project: &Project) -> Result<Vec<String>, EngineErr
         }
     }
     removed.sort();
+    // Getting ready to run belongs to the results too.
+    crate::run::remove_preparation_logs(&project.dir)?;
     Ok(removed)
 }

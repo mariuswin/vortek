@@ -95,6 +95,17 @@ impl Project {
     }
 }
 
+/// The number of cells of the case's mesh, from the note in the header of
+/// its `owner` file (`nCells:...`, as OpenFOAM and the mesher write it).
+pub fn mesh_cells(project: &Project) -> Option<usize> {
+    use std::io::Read;
+    let mut head = vec![0u8; 4096];
+    let n = std::fs::File::open(project.path("constant/polyMesh/owner")).ok()?.read(&mut head).ok()?;
+    let text = String::from_utf8_lossy(&head[..n]);
+    let at = text.find("nCells:")? + "nCells:".len();
+    text[at..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().ok()
+}
+
 /// Fields, physics and numerics for the case's mesh, written to the case
 /// folder; files edited by hand are kept unless `force`.
 pub fn setup(project: &Project, force: bool) -> Result<WriteReport, EngineError> {
@@ -104,8 +115,18 @@ pub fn setup(project: &Project, force: bool) -> Result<WriteReport, EngineError>
     let patches =
         vortek_foam::boundary::read_boundary(&text).map_err(|e| message(format!("{}: {e}", boundary.display())))?;
     let geometry = geometry::load(project)?;
-    let files = physics::files(project.case(), &patches, &geometry)?;
+    let files = physics::files(project.case(), &patches, &geometry, mesh_cells(project))?;
     let mut report = tracking::write_files(&project.dir, &files, &project.case().openfoam, force)?;
+    // The run scripts are programs.
+    for script in ["Allrun", "Allrun.pre"] {
+        let path = project.path(script);
+        if path.is_file() {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perm = std::fs::metadata(&path).map_err(io(&path))?.permissions();
+            perm.set_mode(perm.mode() | 0o755);
+            std::fs::set_permissions(&path, perm).map_err(io(&path))?;
+        }
+    }
     // Results start from the initial fields: when those change, carrying on
     // from the latest time would quietly keep the old ones.
     if report.written.iter().any(|f| f.starts_with("0/")) {
