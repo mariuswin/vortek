@@ -1,0 +1,19 @@
+[package]
+name = "vortek-service"
+description = "The Vortek engine behind its protocol: in the same process, or for vortek serve"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+vortek-case = { path = "../vortek-case" }
+vortek-engine = { path = "../vortek-engine" }
+vortek-protocol = { path = "../vortek-protocol" }
+hexcoremesher = { path = "../../hexcoremesher" }
+toml_edit = "0.25"

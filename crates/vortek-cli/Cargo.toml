@@ -18,6 +18,8 @@ workspace = true
 [dependencies]
 vortek-case = { path = "../vortek-case" }
 vortek-engine = { path = "../vortek-engine" }
+vortek-protocol = { path = "../vortek-protocol" }
+vortek-service = { path = "../vortek-service" }
 hexcoremesher = { path = "../../hexcoremesher" }
 clap = { version = "4.6.10", features = ["derive"] }
 ctrlc = "3"

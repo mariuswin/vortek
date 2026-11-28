@@ -56,6 +56,21 @@ on the left (they go straight into `case.toml`, comments kept), and mesh,
 set up, run or refine from the top, with residuals and forces live below.
 It needs a GPU with Vulkan, Metal, DirectX 12 or OpenGL.
 
+## Scripts and agents
+
+Studio does everything through a small protocol, JSON commands in and
+events out, and `vortek protocol` offers the same on standard input and
+output, one message per line:
+
+```
+vortek protocol
+{"id":1,"command":"open","dir":"/home/me/mycase"}
+{"id":2,"command":"edit","edits":[{"op":"set","keys":["run","iterations"],"value":"3000"}]}
+{"id":3,"command":"start","job":{"kind":"run"}}
+```
+
+[docs/PROTOCOL.md](docs/PROTOCOL.md) lists the commands and events.
+
 ## Layout
 
 | path | contents |
@@ -63,9 +78,12 @@ It needs a GPU with Vulkan, Metal, DirectX 12 or OpenGL.
 | `crates/vortek-foam` | OpenFOAM input and output: a lossless dictionary parser and editor, a dictionary writer, the patch list of a mesh |
 | `crates/vortek-case` | the case model: `case.toml` read and edited without losing comments, values with units, boundary conditions in physical terms |
 | `crates/vortek-engine` | the pipeline: geometry, meshing through the poly-hexcore mesher, the OpenFOAM set-up, keeping hand edits, running the solver |
+| `crates/vortek-protocol` | the protocol between clients and the engine: commands, events, their JSON |
+| `crates/vortek-service` | the engine as a service: one case, commands in, events out |
 | `crates/vortek-cli` | the `vortek` command |
 | `crates/vortek-client` | Vortek Studio, the graphical client (egui and wgpu) |
 | `docs/ARCHITECTURE.md` | the design |
+| `docs/PROTOCOL.md` | the protocol |
 | `docs/TODO.md` | what is planned next |
 
 ## Building

@@ -2,7 +2,7 @@
 //! the part of each, and the box round it when the flow is outside.
 
 use glam::Vec3;
-use vortek_engine::geometry::Geometry;
+use vortek_protocol::Geometry;
 
 pub struct Scene {
     /// Three corners per triangle.
@@ -31,12 +31,10 @@ pub enum Show {
 }
 
 impl Scene {
-    pub fn new(g: &Geometry, domain_box: Option<([f64; 3], [f64; 3])>) -> Scene {
-        let p = |i: u32| {
-            let v = g.surface.points[i as usize];
-            Vec3::new(v[0] as f32, v[1] as f32, v[2] as f32)
-        };
-        let corners: Vec<[Vec3; 3]> = g.surface.tris.iter().map(|t| [p(t[0]), p(t[1]), p(t[2])]).collect();
+    pub fn new(g: &Geometry) -> Scene {
+        let domain_box = g.domain_box;
+        let p = |i: u32| Vec3::from_array(g.points[i as usize]);
+        let corners: Vec<[Vec3; 3]> = g.triangles.iter().map(|t| [p(t[0]), p(t[1]), p(t[2])]).collect();
         let (mut min, mut max) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
         for c in corners.iter().flatten() {
             min = min.min(*c);
@@ -46,10 +44,10 @@ impl Scene {
         // Bounds per part; a part reaching three or more faces of the whole
         // geometry's box encloses the others (only in internal flow: with a
         // box round the geometry, the geometry is what is inside).
-        let n = g.part_names.len();
+        let n = g.parts.len();
         let mut lo = vec![Vec3::splat(f32::INFINITY); n];
         let mut hi = vec![Vec3::splat(f32::NEG_INFINITY); n];
-        for (tri, &p) in corners.iter().zip(&g.parts) {
+        for (tri, &p) in corners.iter().zip(&g.triangle_part) {
             for c in tri {
                 lo[p as usize] = lo[p as usize].min(*c);
                 hi[p as usize] = hi[p as usize].max(*c);
@@ -74,8 +72,8 @@ impl Scene {
         }
         Scene {
             corners,
-            part: g.parts.clone(),
-            part_names: g.part_names.clone(),
+            part: g.triangle_part.clone(),
+            part_names: g.parts.clone(),
             min,
             max,
             domain_box: domain_box.map(|(lo, hi)| (to(lo), to(hi))),

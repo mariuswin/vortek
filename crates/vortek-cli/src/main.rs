@@ -91,6 +91,10 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
+    /// Speak Vortek's protocol on standard input and output: one command
+    /// per line of JSON in, one event per line out. For scripts and AI
+    /// agents; Vortek Studio says the same things.
+    Protocol,
 }
 
 fn main() -> ExitCode {
@@ -100,6 +104,7 @@ fn main() -> ExitCode {
         Command::Mesh { dir } => do_mesh(&dir),
         Command::Setup { dir, force } => do_setup(&dir, force),
         Command::Run { dir } => do_run(&dir),
+        Command::Protocol => protocol(),
         Command::Refine { dir, factor, yplus, no_map, no_run } => {
             do_refine(&dir, factor, yplus, !no_map).and_then(|()| if no_run { Ok(()) } else { do_run(&dir) })
         }
@@ -275,6 +280,41 @@ fn do_setup(dir: &Path, force: bool) -> Result<()> {
         println!(
             "  (vortek setup --force replaces them; to keep a change through every set-up, put it in\n   [openfoam.overrides.\"<file>\"] in case.toml, e.g. \"relaxationFactors/equations/U\" = \"0.5\")"
         );
+    }
+    Ok(())
+}
+
+/// The protocol on standard input and output. A line that is not a
+/// command is answered with a `rejected` event without `reply_to`.
+fn protocol() -> Result<()> {
+    use std::io::{BufRead, Write};
+    let (tx, rx) = std::sync::mpsc::channel();
+    let requests = vortek_service::spawn(tx.clone());
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines().map_while(std::result::Result::ok) {
+            if line.trim().is_empty() {
+                continue;
+            }
+            match vortek_protocol::decode_request(&line) {
+                Ok(r) => {
+                    if requests.send(r).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let event = vortek_protocol::Event::Rejected { reason: format!("not a command: {e}") };
+                    let _ = tx.send(vortek_protocol::Message { reply_to: None, event });
+                }
+            }
+        }
+        // End of input: the service ends once its jobs have.
+    });
+    let mut out = std::io::stdout().lock();
+    for m in rx {
+        // The reader went away: nothing more to say.
+        if writeln!(out, "{}", vortek_protocol::encode_message(&m)).and_then(|()| out.flush()).is_err() {
+            break;
+        }
     }
     Ok(())
 }

@@ -21,11 +21,13 @@ fn screens() {
         .with_size(egui::vec2(1480.0, 920.0))
         .wgpu()
         .build_eframe(|cc| vortek_client::App::new(cc, case.clone()));
-    h.run();
+    // The engine answers on a thread of its own.
+    h.state_mut().wait_loaded(std::time::Duration::from_secs(60));
+    h.run_steps(4);
     h.render().unwrap().save(out.join("main.png")).unwrap();
     if let Ok(part) = std::env::var("VORTEK_SCREEN_SELECT") {
         h.state_mut().select(&part);
-        h.run();
+        h.run_steps(4);
         h.render().unwrap().save(out.join("selected.png")).unwrap();
     }
 }

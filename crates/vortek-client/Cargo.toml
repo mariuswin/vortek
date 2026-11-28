@@ -17,9 +17,10 @@ workspace = true
 
 [dependencies]
 vortek-case = { path = "../vortek-case" }
-vortek-engine = { path = "../vortek-engine" }
-vortek-foam = { path = "../vortek-foam" }
-hexcoremesher = { path = "../../hexcoremesher" }
+vortek-protocol = { path = "../vortek-protocol" }
+# The engine in the same process; the browser build will talk to
+# `vortek serve` instead.
+vortek-service = { path = "../vortek-service" }
 eframe = { version = "0.33.3", default-features = false, features = ["wgpu", "wayland", "x11", "default_fonts", "accesskit"] }
 egui_plot = "0.34.1"
 glam = "0.34.3"

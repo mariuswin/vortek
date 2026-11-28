@@ -1,0 +1,607 @@
+//! The engine behind Vortek's protocol (`vortek-protocol`).
+//!
+//! A service runs on a thread of its own: it takes commands in order,
+//! answers them with events, and runs jobs (mesh, set-up, run, refinement)
+//! on threads of their own, whose progress comes as events as well. It
+//! also watches the open case: when `case.toml` changes on disk (by hand,
+//! or through another client) the new state goes out, and while a run
+//! goes on, its results every few seconds.
+//!
+//! [`Local`] is the service in the same process, for Vortek Studio on the
+//! desktop; `vortek serve` puts the same service behind a WebSocket.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::time::{Duration, Instant, SystemTime};
+
+use hexcoremesher::pipeline::{Observer, Stage};
+use vortek_case::{Around, CaseFile, TimeMode};
+use vortek_engine::refine::{RefineOptions, refine};
+use vortek_engine::{CASE_FILE, Progress, Project, forces, mesh, run_with, setup};
+use vortek_protocol::{
+    Command, Connection, Edit, Event, ForceSummary, Forces, Geometry, Job, Message, Request, Results, State, Step,
+};
+
+/// Starts a service; it sends its events to `events` and ends when the
+/// returned sender is dropped.
+pub fn spawn(events: Sender<Message>) -> Sender<Request> {
+    let (tx, rx) = channel::<Request>();
+    std::thread::spawn(move || Service::new(events).serve(rx));
+    tx
+}
+
+/// The service in the same process.
+pub struct Local {
+    requests: Sender<Request>,
+    events: Receiver<Message>,
+    next: u64,
+}
+
+impl Local {
+    pub fn new() -> Local {
+        let (tx, rx) = channel();
+        Local { requests: spawn(tx), events: rx, next: 1 }
+    }
+}
+
+impl Default for Local {
+    fn default() -> Local {
+        Local::new()
+    }
+}
+
+impl Connection for Local {
+    fn send(&mut self, command: Command) -> u64 {
+        let id = self.next;
+        self.next += 1;
+        let _ = self.requests.send(Request { id, command });
+        id
+    }
+
+    fn poll(&mut self) -> Vec<Message> {
+        self.events.try_iter().collect()
+    }
+}
+
+/// A job at work.
+struct Running {
+    job: Job,
+    cancel: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+struct Service {
+    out: Sender<Message>,
+    dir: Option<PathBuf>,
+    /// The geometry, and the case text it was loaded for.
+    geometry: Option<(String, Result<vortek_engine::geometry::Geometry, String>)>,
+    /// When `case.toml` was last seen changed, to notice changes on disk.
+    seen: Option<SystemTime>,
+    running: Option<Running>,
+    results_sent: Instant,
+}
+
+/// FNV-1a, 64 bits, as hex: the revision of a text.
+fn revision(text: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+fn modified(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+impl Service {
+    fn new(out: Sender<Message>) -> Service {
+        Service { out, dir: None, geometry: None, seen: None, running: None, results_sent: Instant::now() }
+    }
+
+    fn send(&self, reply_to: Option<u64>, event: Event) {
+        let _ = self.out.send(Message { reply_to, event });
+    }
+
+    fn serve(mut self, requests: Receiver<Request>) {
+        loop {
+            match requests.recv_timeout(Duration::from_millis(250)) {
+                Ok(r) => self.handle(r),
+                Err(RecvTimeoutError::Timeout) => self.tick(),
+                Err(RecvTimeoutError::Disconnected) => {
+                    if let Some(r) = &self.running {
+                        r.cancel.store(true, Ordering::Relaxed);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    fn reject(&self, id: u64, reason: impl Into<String>) {
+        self.send(Some(id), Event::Rejected { reason: reason.into() });
+    }
+
+    fn handle(&mut self, r: Request) {
+        let id = Some(r.id);
+        match r.command {
+            Command::Open { dir } => {
+                let dir = PathBuf::from(dir);
+                if !dir.join(CASE_FILE).is_file() {
+                    return self.reject(r.id, format!("no {CASE_FILE} in {}", dir.display()));
+                }
+                self.dir = Some(dir);
+                self.geometry = None;
+                self.send_state(id);
+                self.send_geometry(id);
+                self.send_results(id);
+            }
+            _ if self.dir.is_none() => self.reject(r.id, "no case open: open one first"),
+            Command::GetState => self.send_state(id),
+            Command::GetGeometry => self.send_geometry(id),
+            Command::GetResults => self.send_results(id),
+            Command::Edit { base, edits } => match self.edit(base, |file| apply(file, &edits)) {
+                Ok(()) => self.send_state(id),
+                Err(e) => self.reject(r.id, e),
+            },
+            Command::Replace { base, text } => match self.edit(base, |file| {
+                *file = CaseFile::parse(&text).map_err(|e| e.to_string())?;
+                Ok(())
+            }) {
+                Ok(()) => self.send_state(id),
+                Err(e) => self.reject(r.id, e),
+            },
+            Command::Start { job } => {
+                if let Some(run) = &self.running {
+                    return self.reject(r.id, format!("busy {}: one job at a time", run.job.doing()));
+                }
+                self.start(r.id, job);
+            }
+            Command::Stop => match &self.running {
+                Some(run) => run.cancel.store(true, Ordering::Relaxed),
+                None => self.reject(r.id, "no job is running"),
+            },
+        }
+    }
+
+    fn case_path(&self) -> PathBuf {
+        self.dir.as_ref().expect("a case is open").join(CASE_FILE)
+    }
+
+    /// Applies `change` to `case.toml`, if it is still at revision `base`,
+    /// and writes it.
+    fn edit(
+        &mut self,
+        base: Option<String>,
+        change: impl FnOnce(&mut CaseFile) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let path = self.case_path();
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if let Some(b) = base
+            && b != revision(&text)
+        {
+            return Err(format!(
+                "{CASE_FILE} changed since revision {b} (now {}): get the state and make the change again",
+                revision(&text)
+            ));
+        }
+        let mut file = CaseFile::parse(&text).map_err(|e| e.to_string())?;
+        change(&mut file)?;
+        let new = file.to_string();
+        let tmp = path.with_extension("toml.vortek-tmp");
+        std::fs::write(&tmp, &new).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(())
+    }
+
+    /// The geometry for the case's text as it is now, loaded if needed.
+    fn geometry_for(&mut self, project: &Project, text: &str) -> Result<&vortek_engine::geometry::Geometry, String> {
+        // Reloaded when the geometry section of the case changed.
+        let key = project.file.raw_value(&["geometry"]).unwrap_or_else(|| text.to_owned());
+        if self.geometry.as_ref().is_none_or(|(k, _)| *k != key) {
+            let g = vortek_engine::geometry::load(project).map_err(|e| e.to_string());
+            self.geometry = Some((key, g));
+        }
+        self.geometry.as_ref().unwrap().1.as_ref().map_err(Clone::clone)
+    }
+
+    fn state(&mut self) -> State {
+        let dir = self.dir.clone().expect("a case is open");
+        let path = dir.join(CASE_FILE);
+        self.seen = modified(&path);
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let name = dir
+            .canonicalize()
+            .unwrap_or(dir.clone())
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut state = State {
+            dir: dir.display().to_string(),
+            name,
+            revision: revision(&text),
+            text: text.clone(),
+            job: self.running.as_ref().map(|r| r.job),
+            ..State::default()
+        };
+        let project = match Project::open(&dir) {
+            Ok(p) => p,
+            Err(e) => {
+                state.problem = Some(e.to_string());
+                state.sizes_problem = Some("the case cannot be read".into());
+                return state;
+            }
+        };
+        state.cells = vortek_engine::mesh_cells(&project);
+        let around = project.case().domain.around.is_some();
+        match self.geometry_for(&project, &text) {
+            Ok(g) => {
+                state.parts = g.part_names.clone();
+                if around {
+                    state.parts.extend(vortek_engine::mesh::BOX_SIDES.iter().map(|s| (*s).to_owned()));
+                }
+                match g.surface.bbox().map(|b| vortek_engine::mesh::plan(project.case(), &b)) {
+                    Some(Ok(plan)) => {
+                        let s = &plan.sizing;
+                        state.sizes = vec![
+                            ("layer stack".into(), s.stack_height),
+                            ("cell at the wall".into(), s.wall_cell),
+                            ("cell at bare walls".into(), s.bare_cell),
+                            ("largest cell".into(), s.coarse_cell),
+                        ];
+                    }
+                    Some(Err(e)) => state.sizes_problem = Some(e.to_string()),
+                    None => state.sizes_problem = Some("the geometry has no triangles".into()),
+                }
+            }
+            Err(e) => {
+                state.problem = Some(e.clone());
+                state.sizes_problem = Some(e);
+            }
+        }
+        state
+    }
+
+    fn send_state(&mut self, reply_to: Option<u64>) {
+        let s = self.state();
+        self.send(reply_to, Event::State(s));
+    }
+
+    fn send_geometry(&mut self, reply_to: Option<u64>) {
+        let dir = self.dir.clone().expect("a case is open");
+        let Ok(project) = Project::open(&dir) else { return };
+        let text = std::fs::read_to_string(dir.join(CASE_FILE)).unwrap_or_default();
+        let around = project.case().domain.around.clone();
+        let Ok(g) = self.geometry_for(&project, &text) else { return };
+        let domain_box = g.surface.bbox().and_then(|b| match around {
+            Some(Around::Factor(f)) => {
+                let (c, half) = (b.center(), 0.5 * f * b.size());
+                Some(([0, 1, 2].map(|i| c[i] - half), [0, 1, 2].map(|i| c[i] + half)))
+            }
+            Some(Around::Box { min, max }) => Some((min.0, max.0)),
+            None => None,
+        });
+        let geometry = Geometry {
+            parts: g.part_names.clone(),
+            points: g.surface.points.iter().map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]).collect(),
+            triangles: g.surface.tris.clone(),
+            triangle_part: g.parts.clone(),
+            domain_box,
+        };
+        self.send(reply_to, Event::Geometry(geometry));
+    }
+
+    fn results(&self) -> Results {
+        let dir = self.dir.clone().expect("a case is open");
+        let Ok(project) = Project::open(&dir) else { return Results::default() };
+        let solver = if project.case().physics.time == TimeMode::Steady { "simpleFoam" } else { "pimpleFoam" };
+        let steps = std::fs::read_to_string(dir.join(format!("log.{solver}")))
+            .map(|t| vortek_engine::run::residual_history(&t).into_iter().map(step).collect())
+            .unwrap_or_default();
+        let summaries = forces::summaries(&project);
+        let forces = project
+            .case()
+            .forces
+            .iter()
+            .map(|(name, f)| {
+                let history = forces::history(&project, name);
+                Forces {
+                    name: name.clone(),
+                    patches: f.patches.clone(),
+                    summary: summaries.iter().find(|s| &s.name == name).map(|s| ForceSummary {
+                        iterations: s.iterations,
+                        cd: s.cd,
+                        cl: s.cl,
+                        cd_mean: s.cd_mean,
+                        cl_mean: s.cl_mean,
+                        cd_range: s.cd_range,
+                    }),
+                    columns: history.as_ref().map(|h| h.columns.clone()).unwrap_or_default(),
+                    rows: history.map(|h| h.rows).unwrap_or_default(),
+                }
+            })
+            .collect();
+        Results { steps, forces }
+    }
+
+    fn send_results(&mut self, reply_to: Option<u64>) {
+        self.results_sent = Instant::now();
+        let r = self.results();
+        self.send(reply_to, Event::Results(r));
+    }
+
+    /// Between commands: a job that ended, a case changed on disk, results
+    /// of a run going on.
+    fn tick(&mut self) {
+        if self.dir.is_none() {
+            return;
+        }
+        if self.running.as_ref().is_some_and(|r| r.thread.is_finished()) {
+            self.running = None;
+            self.send_state(None);
+            self.send_results(None);
+            return;
+        }
+        if modified(&self.case_path()) != self.seen {
+            let before = self.geometry.as_ref().map(|(k, _)| k.clone());
+            self.send_state(None);
+            if self.geometry.as_ref().map(|(k, _)| k.clone()) != before {
+                self.send_geometry(None);
+            }
+        }
+        if self.running.is_some() && self.results_sent.elapsed() > Duration::from_secs(3) {
+            self.send_results(None);
+        }
+    }
+
+    fn start(&mut self, id: u64, job: Job) {
+        let dir = self.dir.clone().expect("a case is open");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (out, stop) = (self.out.clone(), cancel.clone());
+        let thread = std::thread::spawn(move || {
+            let send = |event: Event| {
+                let _ = out.send(Message { reply_to: Some(id), event });
+            };
+            let result = work(job, &dir, &out, id, &stop);
+            let (ok, summary) = match result {
+                Ok(s) => (true, s),
+                Err(e) => (false, e),
+            };
+            send(Event::JobFinished { job, ok, summary });
+        });
+        self.running = Some(Running { job, cancel, thread });
+        self.send(Some(id), Event::JobStarted { job });
+        self.send_state(Some(id));
+    }
+}
+
+fn step(p: Progress) -> Step {
+    Step { time: p.time, residuals: p.residuals }
+}
+
+/// Applies protocol edits to a case file, all of them or none.
+fn apply(file: &mut CaseFile, edits: &[Edit]) -> Result<(), String> {
+    let before = file.to_string();
+    let value = |text: &str| -> Result<toml_edit::Value, String> {
+        text.parse::<toml_edit::Value>().map_err(|e| format!("`{text}` is not a TOML value: {}", e.to_string().trim()))
+    };
+    let result = edits.iter().try_for_each(|e| match e {
+        Edit::Set { keys, value: v } => {
+            let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+            file.set_value(&keys, value(v)?).map_err(|e| e.to_string())
+        }
+        Edit::SetTable { keys, entries } => {
+            let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+            let values: Vec<(String, toml_edit::Value)> =
+                entries.iter().map(|(k, v)| Ok((k.clone(), value(v)?))).collect::<Result<_, String>>()?;
+            let entries: Vec<(&str, toml_edit::Value)> = values.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+            file.set_table(&keys, &entries).map_err(|e| e.to_string())
+        }
+        Edit::Remove { keys } => {
+            let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+            file.remove_value(&keys).map(|_| ()).map_err(|e| e.to_string())
+        }
+    });
+    if result.is_err() {
+        *file = CaseFile::parse(&before).expect("it was valid before");
+    }
+    result
+}
+
+/// Passes the mesher's report on as events.
+struct Forward<'a> {
+    out: &'a Sender<Message>,
+    id: u64,
+    cancel: &'a AtomicBool,
+}
+
+impl Forward<'_> {
+    fn send(&self, event: Event) {
+        let _ = self.out.send(Message { reply_to: Some(self.id), event });
+    }
+}
+
+impl Observer for Forward<'_> {
+    fn start(&mut self, stage: Stage) {
+        self.send(Event::JobStage { stage: stage.name().to_owned() });
+    }
+
+    fn step(&mut self, stage: Stage, elapsed: Duration, detail: &str) {
+        self.send(Event::JobLog { line: format!("{:>10}  {elapsed:>7.2?}  {detail}", stage.name()) });
+    }
+
+    fn log(&mut self, line: &str) {
+        for l in line.lines() {
+            self.send(Event::JobLog { line: l.to_owned() });
+        }
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+}
+
+fn work(job: Job, dir: &Path, out: &Sender<Message>, id: u64, cancel: &AtomicBool) -> Result<String, String> {
+    let project = Project::open(dir).map_err(|e| e.to_string())?;
+    let mut forward = Forward { out, id, cancel };
+    let run = |forward: &Forward| {
+        forward.send(Event::JobStage { stage: "solver".into() });
+        let mut progress = |p: &Progress| forward.send(Event::JobProgress { step: step(p.clone()) });
+        run_with(&project, &mut progress, cancel)
+            .map(|r| format!("{} finished on {} process(es)", r.solver, r.processes))
+    };
+    let result = match job {
+        Job::Mesh => mesh(&project, &mut forward).map(|m| {
+            format!(
+                "meshed: {} cells, non-orthogonality max {:.1} deg, skewness max {:.2}",
+                m.cells, m.max_non_ortho_deg, m.max_skewness
+            )
+        }),
+        Job::Setup { force } => setup(&project, force).map(|r| {
+            let mut s = format!("set up: {} written, {} unchanged", r.written.len(), r.unchanged.len());
+            if !r.kept.is_empty() {
+                s += &format!("; kept as changed by hand: {}", r.kept.join(", "));
+            }
+            s
+        }),
+        Job::Run => run(&forward),
+        Job::Refine { factor, yplus, map, then_run } => {
+            let options = RefineOptions { factor, yplus, map };
+            refine(&project, &options, &mut forward).and_then(|r| {
+                let refined = format!("refined: {} cells to {}", r.cells_before, r.mesh.cells);
+                forward.send(Event::JobLog { line: refined.clone() });
+                if then_run { run(&forward) } else { Ok(refined) }
+            })
+        }
+    };
+    result.map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Dir(PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A case without geometry files: enough for state and edits.
+    fn case() -> Dir {
+        let d = std::env::temp_dir().join(format!(
+            "vortek-service-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join(CASE_FILE), "# my case\n[run]\niterations = 100\n").unwrap();
+        Dir(d)
+    }
+
+    /// Sends a command and waits for the events answering it.
+    fn ask(c: &mut Local, command: Command, until: impl Fn(&Event) -> bool) -> Vec<Event> {
+        let id = c.send(command);
+        let mut got = Vec::new();
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(10) {
+            for m in c.poll() {
+                if m.reply_to == Some(id) {
+                    let done = until(&m.event);
+                    got.push(m.event);
+                    if done {
+                        return got;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("no answer: {got:?}");
+    }
+
+    fn state_of(events: &[Event]) -> State {
+        events.iter().find_map(|e| if let Event::State(s) = e { Some(s.clone()) } else { None }).expect("a state")
+    }
+
+    #[test]
+    fn open_edit_and_conflict() {
+        let dir = case();
+        let mut c = Local::new();
+        let e = ask(&mut c, Command::Open { dir: dir.0.display().to_string() }, |e| matches!(e, Event::Results(_)));
+        let s = state_of(&e);
+        assert!(s.text.contains("iterations = 100"));
+        // No geometry: a problem, but the case is open.
+        assert!(s.problem.is_some());
+        // An edit on the current revision goes in, comments stay.
+        let e = ask(
+            &mut c,
+            Command::Edit {
+                base: Some(s.revision.clone()),
+                edits: vec![Edit::Set { keys: vec!["run".into(), "iterations".into()], value: "3000".into() }],
+            },
+            |e| matches!(e, Event::State(_) | Event::Rejected { .. }),
+        );
+        let s2 = state_of(&e);
+        assert!(s2.text.contains("iterations = 3000") && s2.text.contains("# my case"), "{}", s2.text);
+        assert_ne!(s2.revision, s.revision);
+        // An edit on the old revision is rejected: the file changed since.
+        let e = ask(
+            &mut c,
+            Command::Edit { base: Some(s.revision), edits: vec![Edit::Remove { keys: vec!["run".into()] }] },
+            |e| matches!(e, Event::State(_) | Event::Rejected { .. }),
+        );
+        assert!(matches!(&e[0], Event::Rejected { reason } if reason.contains("changed since")), "{e:?}");
+        // A value that is no TOML, or a case that is no case: rejected,
+        // the file as it was.
+        let e = ask(
+            &mut c,
+            Command::Edit {
+                base: None,
+                edits: vec![Edit::Set { keys: vec!["run".into(), "iterations".into()], value: "lots of".into() }],
+            },
+            |e| matches!(e, Event::State(_) | Event::Rejected { .. }),
+        );
+        assert!(matches!(&e[0], Event::Rejected { .. }), "{e:?}");
+        let e = ask(
+            &mut c,
+            Command::Edit {
+                base: None,
+                edits: vec![Edit::Set { keys: vec!["run".into(), "iterations".into()], value: "\"many\"".into() }],
+            },
+            |e| matches!(e, Event::State(_) | Event::Rejected { .. }),
+        );
+        assert!(matches!(&e[0], Event::Rejected { .. }), "{e:?}");
+        assert!(std::fs::read_to_string(dir.0.join(CASE_FILE)).unwrap().contains("iterations = 3000"));
+    }
+
+    #[test]
+    fn changes_on_disk_come_as_state() {
+        let dir = case();
+        let mut c = Local::new();
+        ask(&mut c, Command::Open { dir: dir.0.display().to_string() }, |e| matches!(e, Event::Results(_)));
+        std::thread::sleep(Duration::from_millis(1100));
+        std::fs::write(dir.0.join(CASE_FILE), "[run]\niterations = 7\n").unwrap();
+        let t = Instant::now();
+        loop {
+            let got = c.poll().into_iter().find_map(|m| if let Event::State(s) = m.event { Some(s) } else { None });
+            if let Some(s) = got {
+                assert!(s.text.contains("iterations = 7"));
+                break;
+            }
+            assert!(t.elapsed() < Duration::from_secs(5), "no state after the change");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn nothing_before_a_case_is_open() {
+        let mut c = Local::new();
+        let e = ask(&mut c, Command::GetState, |_| true);
+        assert!(matches!(&e[0], Event::Rejected { .. }));
+    }
+}

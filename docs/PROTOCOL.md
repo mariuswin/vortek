@@ -1,0 +1,87 @@
+# The Vortek protocol
+
+Everything Vortek does goes through one small protocol: commands in, events
+out, as JSON. Vortek Studio speaks it (with the engine in the same process),
+`vortek protocol` speaks it on standard input and output (for scripts and AI
+agents), and `vortek serve` will speak it over a WebSocket (for the browser
+and the hosted service). The types are in `crates/vortek-protocol`.
+
+Try it:
+
+```sh
+vortek protocol <<'EOF'
+{"id":1,"command":"open","dir":"/home/me/cases/ahmed"}
+{"id":2,"command":"start","job":{"kind":"run"}}
+EOF
+```
+
+One message per line. Every command carries an `id`; the events it causes
+carry it as `reply_to`. Events without `reply_to` come on their own: the case
+changed on disk, results of a run going on.
+
+## The case
+
+A case is a folder with a `case.toml`, the truth about it. Clients read the
+settings from the file's text (`state.text`); the case model
+(`crates/vortek-case`) knows their meaning and defaults. Changes are edits of
+that file. The engine writes every OpenFOAM file from it when the case is set
+up.
+
+Every state has a `revision`. An edit names the revision it was made on in
+`base`; if the file changed since (by hand, in Studio, by another agent), the
+edit is rejected rather than overwriting the other change. Get the state again
+and make the edit anew. Without `base` an edit applies to whatever is there.
+
+## Commands
+
+| command | fields | answered with |
+|---|---|---|
+| `open` | `dir`: the case folder, on the machine the engine runs on | `state`, `geometry`, `results` |
+| `get_state` | | `state` |
+| `get_geometry` | | `geometry` |
+| `get_results` | | `results` |
+| `edit` | `base`, `edits`: a list, applied all or none | `state` or `rejected` |
+| `replace` | `base`, `text`: the whole `case.toml` | `state` or `rejected` |
+| `start` | `job` | `job_started`, `job_*` events, `job_finished` |
+| `stop` | | the job's `job_finished` |
+
+Edits; keys go from the top of `case.toml`, values are TOML as written in
+the file (so a string carries its quotes):
+
+```json
+{"op":"set","keys":["run","iterations"],"value":"3000"}
+{"op":"set","keys":["boundary","inlet","velocity"],"value":"\"(40 0 0) m/s\""}
+{"op":"set_table","keys":["boundary","outlet"],"entries":[["type","\"pressure-outlet\""]]}
+{"op":"remove","keys":["run","processes"]}
+```
+
+Jobs, one at a time:
+
+```json
+{"kind":"mesh"}
+{"kind":"setup","force":false}
+{"kind":"run"}
+{"kind":"refine","factor":2.0,"yplus":null,"map":true,"then_run":true}
+```
+
+`setup` keeps files changed by hand unless `force`. A `run` goes on from the
+latest saved time; `stop` ends it, and the next `run` goes on again.
+
+## Events
+
+| event | fields |
+|---|---|
+| `state` | `dir`, `name`, `revision`, `text` (the `case.toml`), `problem` (why the case cannot be meshed, if so), `parts` (every part a condition can be set on), `sizes` (what the mesher derives, in metres, by name) or `sizes_problem`, `cells` (of the mesh, if any), `job` (running, if any) |
+| `geometry` | `parts`, `points`, `triangles`, `triangle_part`, `domain_box` (lowest and highest corner of the box round the geometry, if any) |
+| `results` | `steps` (time and initial residuals per field), `forces` (per `[forces.<name>]`: `patches`, `summary` with `cd`, `cl`, their means over the last third and the range of Cd, and the history as `columns` and `rows`) |
+| `rejected` | `reason` |
+| `job_started` | `job` |
+| `job_stage` | `stage`: "wall", "layers", "hex core", ..., "solver" |
+| `job_log` | `line` of the job's report |
+| `job_progress` | `step`: `time` and `residuals` of one time step |
+| `job_finished` | `job`, `ok`, `summary` (or why it failed) |
+
+A typical agent loop: `open`, read `state` (parts without a condition show
+in `parts` but not in the case's `[boundary]` tables), `edit` until the case
+says what is wanted, `start` mesh, setup and run, follow `job_progress`, and
+read `results` at the end.

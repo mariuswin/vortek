@@ -60,10 +60,11 @@ The crates of this workspace:
 |---|---|
 | `vortek-foam` | OpenFOAM input and output: a lossless dictionary parser and editor, a dictionary writer, the patch list of a mesh (built). Readers for `polyMesh` and fields are planned. |
 | `vortek-case` | The case model: `case.toml`, validation, units, the high-level boundary conditions. Saving keeps the user's comments and layout (built). |
-| `vortek-engine` | The pipeline (built): geometry, meshing through the mesher library, the physics template (incompressible, one region) that turns the case model into OpenFOAM files, keeping hand edits, running the solver with live residuals. Planned: stage caching, the command and event protocol. The physics template may become a crate of its own when there are several. |
-| `vortek-cli` | The `vortek` command (built): `init`, `check`, `mesh`, `setup`, `run`, `all`. |
-| `vortek-server` | `vortek serve`: the engine behind a WebSocket, single user. This is the self-hosted mode (planned). |
-| `vortek-client` | Vortek Studio, the egui application (built, native): the geometry in 3D coloured by boundary condition, picking parts to set their conditions, the case's values edited in place, mesh, set-up, run and refinement on a thread with live residuals and forces. It calls the engine in the same process for now; the WebAssembly build follows with the command and event protocol. |
+| `vortek-engine` | The pipeline (built): geometry, meshing through the mesher library, the physics template (incompressible, one region) that turns the case model into OpenFOAM files, keeping hand edits, running the solver through generated `Allrun` scripts with live residuals. Planned: stage caching. The physics template may become a crate of its own when there are several. |
+| `vortek-protocol` | The command and event protocol: the types and their JSON, nothing else, so it also compiles to WebAssembly (built; see [PROTOCOL.md](PROTOCOL.md)). |
+| `vortek-service` | The engine as a service (built): one open case, commands in, events out, jobs on their own threads, `case.toml` watched for changes by hand. Studio runs it in the same process; `vortek serve` will put it behind a WebSocket, single user, the self-hosted mode (planned). |
+| `vortek-cli` | The `vortek` command (built): `init`, `check`, `mesh`, `setup`, `run`, `all`, `refine`, `report`, and `protocol`, the protocol on standard input and output for scripts and agents. |
+| `vortek-client` | Vortek Studio, the egui application (built, native): the geometry in 3D coloured by boundary condition, picking parts to set their conditions, the case's values edited in place, mesh, set-up, run and refinement with live residuals and forces. It talks to the engine only through the protocol, so the WebAssembly build only needs another connection. |
 
 Separate repositories:
 

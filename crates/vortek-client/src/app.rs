@@ -5,21 +5,22 @@
 //! `case.toml` at once, through the case model, which keeps comments and
 //! refuses what is not valid; changes made to the file elsewhere are read
 //! back within a second.
+//!
+//! The window talks to the engine only through the protocol
+//! (`vortek-protocol`): commands out, events in. On the desktop the engine
+//! runs in the same process (`vortek_service::Local`); in the browser it
+//! will be `vortek serve`, over a WebSocket.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText};
 use egui_plot::{Legend, Line, Plot, PlotPoints};
-use hexcoremesher::Aabb;
-use hexcoremesher::pipeline::Plan;
 use toml_edit::{InlineTable, Value};
 use vortek_case::{Around, Boundary, CaseError, CaseFile, Fluid, Inflow, TimeMode, Turbulence};
-use vortek_engine::mesh::BOX_SIDES;
-use vortek_engine::{CASE_FILE, Progress, Project, forces};
+use vortek_protocol::{Command, Connection, Event, Job, Results, State, Step};
 
-use crate::jobs::{Event, Job, Kind};
 use crate::scene::{Scene, Show};
 use crate::theme::{self, ACCENT, DIM, ERROR, GOOD};
 use crate::viewport::Viewport;
@@ -76,58 +77,58 @@ struct BcEdit {
     dirty: bool,
 }
 
+/// The job going on, as the window shows it.
+struct Working {
+    job: Job,
+    stage: String,
+    started: Instant,
+}
+
 pub struct App {
     dir: PathBuf,
-    project: Option<Project>,
-    problem: Option<String>,
+    connection: Box<dyn Connection>,
+    /// The case as the engine last said, and its file read with the case
+    /// model.
+    state: Option<State>,
+    file: Option<CaseFile>,
     scene: Option<Scene>,
-    bounds: Option<Aabb>,
     uploaded: bool,
     viewport: Option<Viewport>,
     selected: Option<String>,
     hovered: Option<usize>,
     /// How each part of the scene is drawn.
     show: Vec<Show>,
-    job: Option<Job>,
+    job: Option<Working>,
     last: Option<Result<String, String>>,
     log: Vec<String>,
-    residuals: Vec<Progress>,
+    residuals: Vec<Step>,
+    results: Results,
     tab: Tab,
     text: HashMap<&'static str, String>,
     error: Option<(String, String)>,
-    plan: Option<Result<Plan, String>>,
-    seen: Option<SystemTime>,
-    checked: Instant,
+    /// Edits sent, by request: what they were about, for their errors.
+    pending: HashMap<u64, String>,
     bc: Option<BcEdit>,
-    cells: Option<usize>,
-    force_summaries: Vec<forces::Summary>,
-    force_histories: Vec<(String, forces::History)>,
-    forces_read: Instant,
     fluid_custom: [String; 2],
-}
-
-fn modified(path: &Path) -> Option<SystemTime> {
-    std::fs::metadata(path).and_then(|m| m.modified()).ok()
-}
-
-/// The cell count from the header of `owner`, which the mesher writes there.
-fn cell_count(dir: &Path) -> Option<usize> {
-    let bytes = std::fs::read(dir.join("constant/polyMesh/owner")).ok()?;
-    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(2048)]).into_owned();
-    let i = head.find("nCells:")? + 7;
-    head[i..].split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, dir: PathBuf) -> App {
+        Self::with_connection(cc, dir, Box::new(vortek_service::Local::new()))
+    }
+
+    /// The window on a case, talking to the engine through `connection`.
+    pub fn with_connection(cc: &eframe::CreationContext<'_>, dir: PathBuf, mut connection: Box<dyn Connection>) -> App {
         theme::apply(&cc.egui_ctx);
         let viewport = cc.wgpu_render_state.as_ref().map(Viewport::new);
-        let mut app = App {
+        let absolute = std::path::absolute(&dir).unwrap_or_else(|_| dir.clone());
+        connection.send(Command::Open { dir: absolute.display().to_string() });
+        App {
             dir,
-            project: None,
-            problem: None,
+            connection,
+            state: None,
+            file: None,
             scene: None,
-            bounds: None,
             uploaded: false,
             viewport,
             selected: None,
@@ -137,22 +138,29 @@ impl App {
             last: None,
             log: Vec::new(),
             residuals: Vec::new(),
+            results: Results::default(),
             tab: Tab::Residuals,
             text: HashMap::new(),
             error: None,
-            plan: None,
-            seen: None,
-            checked: Instant::now(),
+            pending: HashMap::new(),
             bc: None,
-            cells: None,
-            force_summaries: Vec::new(),
-            force_histories: Vec::new(),
-            forces_read: Instant::now(),
             fluid_custom: [String::new(), String::new()],
-        };
-        app.load();
-        app.load_residuals();
-        app
+        }
+    }
+
+    /// Waits until the case and its geometry have come in (for pictures
+    /// taken without a window).
+    pub fn wait_loaded(&mut self, timeout: Duration) {
+        let t = Instant::now();
+        while t.elapsed() < timeout {
+            self.take_events();
+            if self.state.is_some()
+                && (self.scene.is_some() || self.state.as_ref().is_some_and(|s| s.problem.is_some()))
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// Selects a part by name, as a click on it would.
@@ -161,161 +169,125 @@ impl App {
         self.bc = None;
     }
 
-    fn case_path(&self) -> PathBuf {
-        self.dir.join(CASE_FILE)
-    }
-
-    fn load(&mut self) {
-        self.seen = modified(&self.case_path());
-        match Project::open(&self.dir) {
-            Ok(p) => {
-                let around = p.case().domain.around.clone();
-                match vortek_engine::geometry::load(&p) {
-                    Ok(g) => {
-                        let bounds = g.surface.bbox();
-                        let corners = bounds.and_then(|b| match around {
-                            Some(Around::Factor(f)) => {
-                                let (c, half) = (b.center(), 0.5 * f * b.size());
-                                Some(([0, 1, 2].map(|i| c[i] - half), [0, 1, 2].map(|i| c[i] + half)))
-                            }
-                            Some(Around::Box { min, max }) => Some((min.0, max.0)),
-                            None => None,
-                        });
-                        let geometry_changed = self
-                            .scene
-                            .as_ref()
-                            .is_none_or(|s| s.part_names != g.part_names || s.corners.len() != g.surface.tris.len());
-                        if geometry_changed {
-                            let scene = Scene::new(&g, corners);
-                            self.show = scene.default_show();
-                            self.scene = Some(scene);
-                            self.uploaded = false;
-                        }
-                        self.bounds = bounds;
-                        self.problem = None;
-                    }
-                    Err(e) => {
-                        self.scene = None;
-                        self.problem = Some(e.to_string());
-                    }
-                }
-                self.project = Some(p);
-            }
-            Err(e) => {
-                self.project = None;
-                self.problem = Some(e.to_string());
-            }
-        }
-        self.refresh();
-    }
-
-    /// Recomputes what follows from the case: sizes, buffers, results.
-    fn refresh(&mut self) {
+    /// A new state of the case: its file read, the fields filled.
+    fn apply_state(&mut self, state: State) {
         self.text.clear();
         self.bc = None;
-        if let Some(p) = &self.project {
-            for f in MESH_FIELDS.iter().chain(RUN_FIELDS) {
-                self.text.insert(f.label, p.file.raw_value(f.keys).unwrap_or_default());
+        self.file = CaseFile::parse(&state.text).ok();
+        if let Some(f) = &self.file {
+            for field in MESH_FIELDS.iter().chain(RUN_FIELDS) {
+                self.text.insert(field.label, f.raw_value(field.keys).unwrap_or_default());
             }
-            self.plan = self.bounds.map(|b| vortek_engine::mesh::plan(p.case(), &b).map_err(|e| e.to_string()));
             self.fluid_custom = [
-                p.file.raw_value(&["physics", "fluid", "density"]).unwrap_or_default(),
-                p.file.raw_value(&["physics", "fluid", "viscosity"]).unwrap_or_default(),
+                f.raw_value(&["physics", "fluid", "density"]).unwrap_or_default(),
+                f.raw_value(&["physics", "fluid", "viscosity"]).unwrap_or_default(),
             ];
         }
-        self.cells = cell_count(&self.dir);
-        self.read_forces();
+        self.state = Some(state);
     }
 
-    fn read_forces(&mut self) {
-        self.forces_read = Instant::now();
-        let Some(p) = &self.project else { return };
-        self.force_summaries = forces::summaries(p);
-        self.force_histories =
-            p.case().forces.keys().filter_map(|n| forces::history(p, n).map(|h| (n.clone(), h))).collect();
-    }
-
-    /// The residuals of the last run, from its log.
-    fn load_residuals(&mut self) {
-        let Some(p) = &self.project else { return };
-        let solver = if p.case().physics.time == TimeMode::Steady { "simpleFoam" } else { "pimpleFoam" };
-        if let Ok(text) = std::fs::read_to_string(self.dir.join(format!("log.{solver}"))) {
-            self.residuals = vortek_engine::run::residual_history(&text);
-        }
-    }
-
-    /// Applies a change to the case file and saves it, or shows why not.
+    /// Applies a change to the case file, here first (so that it shows at
+    /// once and errors come without a round trip), then sends the file to
+    /// the engine, which writes it.
     fn commit(&mut self, what: &str, change: impl FnOnce(&mut CaseFile) -> Result<(), CaseError>) {
-        let path = self.case_path();
-        let Some(p) = &mut self.project else { return };
-        match change(&mut p.file) {
-            Ok(()) => match std::fs::write(&path, p.file.to_string()) {
-                Ok(()) => {
-                    self.error = None;
-                    self.load();
-                }
-                Err(e) => self.error = Some((what.to_owned(), e.to_string())),
-            },
+        let (Some(file), Some(state)) = (&self.file, &self.state) else { return };
+        let mut file = file.clone();
+        match change(&mut file) {
+            Ok(()) => {
+                self.error = None;
+                let id = self
+                    .connection
+                    .send(Command::Replace { base: Some(state.revision.clone()), text: file.to_string() });
+                self.pending.insert(id, what.to_owned());
+                self.file = Some(file);
+            }
             Err(e) => self.error = Some((what.to_owned(), e.message)),
         }
     }
 
-    fn start(&mut self, kind: Kind) {
+    fn start(&mut self, job: Job) {
         self.log.clear();
-        if matches!(kind, Kind::Run | Kind::Refine) {
+        if matches!(job, Job::Run | Job::Refine { .. }) {
             self.residuals.clear();
         }
         self.last = None;
-        self.job = Some(Job::start(kind, self.dir.clone()));
+        self.connection.send(Command::Start { job });
     }
 
-    fn poll(&mut self, ctx: &egui::Context) {
-        if self.checked.elapsed() > Duration::from_secs(1) {
-            self.checked = Instant::now();
-            if self.job.is_none() && modified(&self.case_path()) != self.seen {
-                self.load();
-            }
-        }
-        let Some(job) = &mut self.job else { return };
-        let mut finished = None;
-        for e in job.events() {
-            match e {
-                Event::Log(l) => self.log.push(l),
-                Event::Stage(_) => {}
-                Event::Progress(p) => self.residuals.push(p),
-                Event::Finished(r) => finished = Some(r),
+    /// What came from the engine since the last frame.
+    fn take_events(&mut self) {
+        for m in self.connection.poll() {
+            match m.event {
+                Event::State(s) => {
+                    if let Some(id) = m.reply_to {
+                        self.pending.remove(&id);
+                    }
+                    self.apply_state(s);
+                }
+                Event::Geometry(g) => {
+                    let changed = self
+                        .scene
+                        .as_ref()
+                        .is_none_or(|s| s.part_names != g.parts || s.corners.len() != g.triangles.len());
+                    if changed {
+                        let scene = Scene::new(&g);
+                        self.show = scene.default_show();
+                        self.scene = Some(scene);
+                        self.uploaded = false;
+                    }
+                }
+                Event::Results(r) => {
+                    // While a run goes on its steps come one by one.
+                    if self.job.is_none() {
+                        self.residuals = r.steps.clone();
+                    }
+                    self.results = r;
+                }
+                Event::Rejected { reason } => match m.reply_to.and_then(|id| self.pending.remove(&id)) {
+                    Some(what) => {
+                        self.error = Some((what, reason));
+                        // The file as the engine has it.
+                        self.connection.send(Command::GetState);
+                    }
+                    None => self.log.push(format!("error: {reason}")),
+                },
+                Event::JobStarted { job } => {
+                    self.job = Some(Working { job, stage: String::new(), started: Instant::now() })
+                }
+                Event::JobStage { stage } => {
+                    if let Some(w) = &mut self.job {
+                        w.stage = stage;
+                    }
+                }
+                Event::JobLog { line } => self.log.push(line),
+                Event::JobProgress { step } => self.residuals.push(step),
+                Event::JobFinished { ok, summary, .. } => {
+                    if !ok {
+                        self.log.push(format!("error: {summary}"));
+                    }
+                    self.last = Some(if ok { Ok(summary) } else { Err(summary) });
+                    self.job = None;
+                }
             }
         }
         if self.log.len() > 5000 {
             self.log.drain(..self.log.len() - 5000);
         }
-        if self.forces_read.elapsed() > Duration::from_secs(3) {
-            self.read_forces();
-        }
-        match finished {
-            Some(r) => {
-                if let Err(e) = &r {
-                    self.log.push(format!("error: {e}"));
-                }
-                self.last = Some(r);
-                self.job = None;
-                self.load();
-            }
-            None => ctx.request_repaint_after(Duration::from_millis(100)),
-        }
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        self.take_events();
+        // The engine tells about changes as they happen; look again soon.
+        ctx.request_repaint_after(Duration::from_millis(if self.job.is_some() { 100 } else { 250 }));
     }
 
     /// Every part: those of the geometry, then the box's sides.
     fn parts(&self) -> Vec<String> {
-        let mut parts: Vec<String> = self.scene.as_ref().map(|s| s.part_names.clone()).unwrap_or_default();
-        if self.project.as_ref().is_some_and(|p| p.case().domain.around.is_some()) {
-            parts.extend(BOX_SIDES.iter().map(|s| (*s).to_owned()));
-        }
-        parts
+        self.state.as_ref().map(|s| s.parts.clone()).unwrap_or_default()
     }
 
     fn boundary_of(&self, part: &str) -> Option<&Boundary> {
-        self.project.as_ref()?.case().boundary_for(part).map(|(_, b)| b)
+        self.file.as_ref()?.case().boundary_for(part).map(|(_, b)| b)
     }
 
     fn part_color(&self, part: &str) -> Color32 {
@@ -328,19 +300,19 @@ impl App {
         ui.horizontal_centered(|ui| {
             ui.label(RichText::new("vortek").color(ACCENT).strong().size(17.0));
             ui.add_space(6.0);
-            let name = self.project.as_ref().map_or_else(|| self.dir.display().to_string(), Project::name);
+            let name = self.state.as_ref().map_or_else(|| self.dir.display().to_string(), |s| s.name.clone());
             ui.label(RichText::new(name).color(DIM));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let idle = self.job.is_none() && self.project.is_some();
+                let idle = self.job.is_none() && self.file.is_some();
                 if let Some(job) = &self.job {
                     if ui.button("Stop").clicked() {
-                        job.stop();
+                        self.connection.send(Command::Stop);
                     }
-                    let mut status = format!("{} {:.0} s", job.kind.doing(), job.started.elapsed().as_secs_f32());
+                    let mut status = format!("{} {:.0} s", job.job.doing(), job.started.elapsed().as_secs_f32());
                     if !job.stage.is_empty() {
                         status = format!(
                             "{} · {} · {:.0} s",
-                            job.kind.doing(),
+                            job.job.doing(),
                             job.stage,
                             job.started.elapsed().as_secs_f32()
                         );
@@ -355,12 +327,16 @@ impl App {
                     ui.label(RichText::new(text).color(color));
                 }
                 ui.add_space(10.0);
-                for (label, kind) in
-                    [("Refine", Kind::Refine), ("Run", Kind::Run), ("Set up", Kind::Setup), ("Mesh", Kind::Mesh)]
-                {
+                let refine = Job::Refine { factor: 2.0, yplus: None, map: true, then_run: true };
+                for (label, job) in [
+                    ("Refine", refine),
+                    ("Run", Job::Run),
+                    ("Set up", Job::Setup { force: false }),
+                    ("Mesh", Job::Mesh),
+                ] {
                     let button = egui::Button::new(label).min_size(egui::vec2(64.0, 26.0));
                     if ui.add_enabled(idle, button).clicked() {
-                        self.start(kind);
+                        self.start(job);
                     }
                 }
             });
@@ -370,13 +346,18 @@ impl App {
     // ---- side panel
 
     fn side_panel(&mut self, ui: &mut egui::Ui) {
-        if let Some(problem) = &self.problem {
+        if self.state.is_none() {
+            ui.add_space(8.0);
+            ui.label(RichText::new("opening the case…").color(DIM));
+            return;
+        }
+        if let Some(problem) = self.state.as_ref().and_then(|s| s.problem.clone()) {
             ui.add_space(8.0);
             ui.label(RichText::new(problem).color(ERROR));
-            if self.project.is_none() {
-                ui.label(RichText::new("Start a case with `vortek init <dir> <stl files>`.").color(DIM));
-                return;
-            }
+        }
+        if self.file.is_none() {
+            ui.label(RichText::new("Start a case with `vortek init <dir> <stl files>`.").color(DIM));
+            return;
         }
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.add_space(4.0);
@@ -450,8 +431,8 @@ impl App {
                 self.select(part);
             }
         }
-        if let Some(p) = &self.project
-            && let Some(around) = &p.case().domain.around
+        if let Some(f) = &self.file
+            && let Some(around) = &f.case().domain.around
         {
             let text = match around {
                 Around::Factor(f) => format!("flow round the geometry, in a box {f} times its size"),
@@ -462,14 +443,14 @@ impl App {
     }
 
     fn bc_edit_for(&self, part: &str) -> BcEdit {
-        let p = self.project.as_ref().expect("a case is open");
+        let p = self.file.as_ref().expect("a case is open");
         let found = p.case().boundary_for(part);
         let source = found.map(|(k, _)| k.to_owned());
         let raw = |field: &[&str]| -> String {
             let Some(key) = &source else { return String::new() };
             let mut keys = vec!["boundary", key.as_str()];
             keys.extend_from_slice(field);
-            p.file.raw_value(&keys).unwrap_or_default()
+            p.raw_value(&keys).unwrap_or_default()
         };
         BcEdit {
             part: part.to_owned(),
@@ -591,8 +572,8 @@ impl App {
             }
         });
         if let Some((f, value)) = commit {
-            let p = self.project.as_ref().expect("a case is open");
-            if p.file.raw_value(f.keys).unwrap_or_default() == value {
+            let p = self.file.as_ref().expect("a case is open");
+            if p.raw_value(f.keys).unwrap_or_default() == value {
                 return;
             }
             self.commit(f.label, |file| {
@@ -626,37 +607,27 @@ impl App {
     fn mesh_section(&mut self, ui: &mut egui::Ui) {
         Self::heading(ui, "Mesh");
         self.field_rows(ui, MESH_FIELDS, "mesh");
-        match &self.plan {
-            Some(Ok(plan)) => {
-                let s = &plan.sizing;
-                let mm = |x: f64| format!("{:.2} mm", x * 1e3);
-                egui::Grid::new("sizes").num_columns(2).spacing([10.0, 2.0]).show(ui, |ui| {
-                    for (k, v) in [
-                        ("layer stack", mm(s.stack_height)),
-                        ("cell at the wall", mm(s.wall_cell)),
-                        ("cell at bare walls", mm(s.bare_cell)),
-                        ("largest cell", mm(s.coarse_cell)),
-                    ] {
-                        ui.label(RichText::new(k).small().color(DIM));
-                        ui.label(RichText::new(v).small().monospace());
-                        ui.end_row();
-                    }
-                });
-            }
-            Some(Err(e)) => {
-                ui.label(RichText::new(e).small().color(ERROR));
-            }
-            None => {}
+        let Some(state) = &self.state else { return };
+        if !state.sizes.is_empty() {
+            egui::Grid::new("sizes").num_columns(2).spacing([10.0, 2.0]).show(ui, |ui| {
+                for (k, v) in &state.sizes {
+                    ui.label(RichText::new(k).small().color(DIM));
+                    ui.label(RichText::new(format!("{:.2} mm", v * 1e3)).small().monospace());
+                    ui.end_row();
+                }
+            });
+        } else if let Some(e) = &state.sizes_problem {
+            ui.label(RichText::new(e).small().color(ERROR));
         }
-        if let Some(n) = self.cells {
+        if let Some(n) = state.cells {
             ui.label(RichText::new(format!("meshed: {} cells", thousands(n))).small().color(GOOD));
         }
     }
 
     fn physics_section(&mut self, ui: &mut egui::Ui) {
         Self::heading(ui, "Physics");
-        let Some(p) = &self.project else { return };
-        let case = p.case();
+        let Some(p) = &self.file else { return };
+        let case = p.case().clone();
         let (mut time, mut turbulence) = (case.physics.time, case.physics.turbulence);
         let fluid = case.physics.fluid;
         let mut fluid_choice = if fluid == Fluid::AIR {
@@ -732,14 +703,14 @@ impl App {
     }
 
     fn forces_section(&mut self, ui: &mut egui::Ui) {
-        let Some(p) = &self.project else { return };
+        let Some(p) = &self.file else { return };
         if p.case().forces.is_empty() {
             return;
         }
         Self::heading(ui, "Forces");
         for (name, f) in &p.case().forces {
             ui.label(RichText::new(format!("{name}  ·  {}", f.patches.join(", "))).small().color(DIM));
-            if let Some(s) = self.force_summaries.iter().find(|s| &s.name == name) {
+            if let Some(s) = self.results.forces.iter().find(|r| &r.name == name).and_then(|r| r.summary.as_ref()) {
                 ui.label(
                     RichText::new(format!(
                         "Cd {:.4}  (mean {:.4} over the last third)\nCl {:.4}  (mean {:.4})",
@@ -801,11 +772,11 @@ impl App {
             }
             Tab::Forces => {
                 Plot::new("forces").legend(Legend::default()).show(ui, |plot| {
-                    for (name, h) in &self.force_histories {
+                    for f in &self.results.forces {
                         for col in ["Cd", "Cl"] {
-                            if let Some(v) = h.column(col) {
-                                let pts: Vec<[f64; 2]> = h.rows.iter().zip(v).map(|((t, _), y)| [*t, y]).collect();
-                                plot.line(Line::new(format!("{name} {col}"), PlotPoints::from(pts)));
+                            if let Some(i) = f.columns.iter().position(|c| c == col) {
+                                let pts: Vec<[f64; 2]> = f.rows.iter().map(|(t, v)| [*t, v[i]]).collect();
+                                plot.line(Line::new(format!("{} {col}", f.name), PlotPoints::from(pts)));
                             }
                         }
                     }
