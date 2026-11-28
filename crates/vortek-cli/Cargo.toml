@@ -20,6 +20,8 @@ vortek-case = { path = "../vortek-case" }
 vortek-engine = { path = "../vortek-engine" }
 vortek-protocol = { path = "../vortek-protocol" }
 vortek-service = { path = "../vortek-service" }
+vortek-server = { path = "../vortek-server" }
 hexcoremesher = { path = "../../hexcoremesher" }
 clap = { version = "4.6.10", features = ["derive"] }
 ctrlc = "3"
+tungstenite = "0.29"

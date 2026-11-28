@@ -1,0 +1,22 @@
+[package]
+name = "vortek-server"
+description = "vortek serve: the Vortek service behind a WebSocket"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+axum = { version = "0.8.9", features = ["ws"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "signal", "sync", "macros", "time"] }
+vortek-protocol = { path = "../vortek-protocol" }
+vortek-service = { path = "../vortek-service" }
+
+[dev-dependencies]
+tungstenite = "0.29"

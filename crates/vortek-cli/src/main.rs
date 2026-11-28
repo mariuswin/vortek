@@ -8,6 +8,8 @@
 //!     vortek refine [dir] [--factor F]          refine from the solution, map it, run
 //!     vortek report [dir]                       the force reports of the run
 //!     vortek all [dir] [--force]                mesh, set up and run
+//!     vortek protocol [--connect ADDRESS]       the protocol on stdin and stdout
+//!     vortek serve [dir] [--listen ADDR]        serve the cases to a browser
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -94,7 +96,26 @@ enum Command {
     /// Speak Vortek's protocol on standard input and output: one command
     /// per line of JSON in, one event per line out. For scripts and AI
     /// agents; Vortek Studio says the same things.
-    Protocol,
+    Protocol {
+        /// Talk to a vortek serve instead of working here: the address it
+        /// printed.
+        #[arg(long, value_name = "ADDRESS")]
+        connect: Option<String>,
+    },
+    /// Serve Vortek to a browser: the cases are the folders under DIR, at
+    /// the address printed.
+    Serve {
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+        /// Where to listen. Only this machine can connect unless this is
+        /// 0.0.0.0:PORT; across a network, put a proxy with TLS in front.
+        #[arg(long, default_value_t = std::net::SocketAddr::from(([127, 0, 0, 1], vortek_server::PORT)))]
+        listen: std::net::SocketAddr,
+        /// The token in the address, instead of a new random one each time
+        /// (also from VORTEK_TOKEN).
+        #[arg(long)]
+        token: Option<String>,
+    },
 }
 
 fn main() -> ExitCode {
@@ -104,7 +125,9 @@ fn main() -> ExitCode {
         Command::Mesh { dir } => do_mesh(&dir),
         Command::Setup { dir, force } => do_setup(&dir, force),
         Command::Run { dir } => do_run(&dir),
-        Command::Protocol => protocol(),
+        Command::Protocol { connect: None } => protocol(),
+        Command::Protocol { connect: Some(address) } => connect(&address),
+        Command::Serve { dir, listen, token } => serve(&dir, listen, token),
         Command::Refine { dir, factor, yplus, no_map, no_run } => {
             do_refine(&dir, factor, yplus, !no_map).and_then(|()| if no_run { Ok(()) } else { do_run(&dir) })
         }
@@ -317,6 +340,81 @@ fn protocol() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn serve(dir: &Path, listen: std::net::SocketAddr, token: Option<String>) -> Result<()> {
+    let token = match token.or_else(|| std::env::var("VORTEK_TOKEN").ok()) {
+        Some(t) if t.is_empty() || !t.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.~".contains(&b)) => {
+            return Err(fail("a token has letters, digits and - _ . ~ only"));
+        }
+        Some(t) => t,
+        None => vortek_server::new_token().map_err(|e| fail(format!("no random token: {e}")))?,
+    };
+    let root = dir.canonicalize().map_err(|e| fail(format!("{}: {e}", dir.display())))?;
+    let options = vortek_server::Options { listen, root: root.clone(), token: token.clone() };
+    vortek_server::serve(options, |addr| {
+        let host = if addr.ip().is_unspecified() { "<this machine>".to_owned() } else { addr.ip().to_string() };
+        println!("Vortek serves the cases in {}", root.display());
+        println!("    http://{host}:{}/?token={token}", addr.port());
+        println!("Ctrl-C stops it, and the jobs at work.");
+    })
+    .map_err(|e| fail(format!("{listen}: {e}")))?;
+    Ok(())
+}
+
+/// The protocol on standard input and output, passed to a `vortek serve`.
+fn connect(address: &str) -> Result<()> {
+    use std::io::{BufRead, Write};
+    use tungstenite::Message as Frame;
+    // The address vortek serve printed is its page; the protocol is at /ws.
+    let url = match address.split_once("://") {
+        Some(("http", rest)) => format!("ws://{}", rest.replacen("/?", "/ws?", 1)),
+        Some(("https", rest)) => format!("wss://{}", rest.replacen("/?", "/ws?", 1)),
+        _ => address.to_owned(),
+    };
+    let (mut socket, _) = tungstenite::connect(&url).map_err(|e| fail(format!("{address}: {e}")))?;
+    if let tungstenite::stream::MaybeTlsStream::Plain(s) = socket.get_ref() {
+        s.set_read_timeout(Some(Duration::from_millis(50))).map_err(|e| fail(e.to_string()))?;
+    }
+    let (tx, lines) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines().map_while(std::result::Result::ok) {
+            if !line.trim().is_empty() && tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut out = std::io::stdout().lock();
+    let mut input_open = true;
+    loop {
+        loop {
+            match lines.try_recv() {
+                Ok(line) => socket.send(Frame::Text(line.into())).map_err(|e| fail(e.to_string()))?,
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    // End of input: what is at work goes on on the server.
+                    if input_open {
+                        input_open = false;
+                        let _ = socket.close(None);
+                    }
+                    break;
+                }
+            }
+        }
+        match socket.read() {
+            Ok(Frame::Text(t)) => {
+                if writeln!(out, "{t}").and_then(|()| out.flush()).is_err() {
+                    return Ok(());
+                }
+            }
+            Ok(Frame::Close(Some(f))) if !f.reason.is_empty() => eprintln!("closed: {}", f.reason),
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(e))
+                if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+            Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => return Ok(()),
+            Err(e) => return Err(fail(e.to_string())),
+        }
+    }
 }
 
 fn do_run(dir: &Path) -> Result<()> {

@@ -62,8 +62,9 @@ The crates of this workspace:
 | `vortek-case` | The case model: `case.toml`, validation, units, the high-level boundary conditions. Saving keeps the user's comments and layout (built). |
 | `vortek-engine` | The pipeline (built): geometry, meshing through the mesher library, the physics template (incompressible, one region) that turns the case model into OpenFOAM files, keeping hand edits, running the solver through generated `Allrun` scripts with live residuals. Planned: stage caching. The physics template may become a crate of its own when there are several. |
 | `vortek-protocol` | The command and event protocol: the types and their JSON, nothing else, so it also compiles to WebAssembly (built; see [PROTOCOL.md](PROTOCOL.md)). |
-| `vortek-service` | The engine as a service (built): one open case, commands in, events out, jobs on their own threads, `case.toml` watched for changes by hand. Studio runs it in the same process; `vortek serve` will put it behind a WebSocket, single user, the self-hosted mode (planned). |
-| `vortek-cli` | The `vortek` command (built): `init`, `check`, `mesh`, `setup`, `run`, `all`, `refine`, `report`, and `protocol`, the protocol on standard input and output for scripts and agents. |
+| `vortek-service` | The engine as a service (built): one open case, commands in, events out, jobs on their own threads, `case.toml` watched for changes by hand. Studio runs it in the same process; `vortek serve` puts it behind a WebSocket, single user, the self-hosted mode. |
+| `vortek-server` | `vortek serve` (built): the service behind a WebSocket, the cases the folders under the root, the address with a token as with Jupyter. |
+| `vortek-cli` | The `vortek` command (built): `init`, `check`, `mesh`, `setup`, `run`, `all`, `refine`, `report`, `protocol` (on standard input and output, or over a WebSocket with `--connect`), and `serve`. |
 | `vortek-client` | Vortek Studio, the egui application (built, native): the geometry in 3D coloured by boundary condition, picking parts to set their conditions, the case's values edited in place, mesh, set-up, run and refinement with live residuals and forces. It talks to the engine only through the protocol, so the WebAssembly build only needs another connection. |
 
 Separate repositories:

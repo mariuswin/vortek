@@ -64,8 +64,6 @@ over (`manual`) or switched off (`removed`). The full design
 - **Open and new:** a case chooser and `init` in the window (today the
   case comes from the command line).
 - **Several rounds of refinement** with their forces side by side.
-- **`vortek serve`:** the service behind a WebSocket, single user (the
-  protocol is done, and Studio uses only it).
 - **Studio in the browser:** the WebAssembly build, connecting to
   `vortek serve`.
 - **An MCP server on the protocol,** so AI agents can drive cases with

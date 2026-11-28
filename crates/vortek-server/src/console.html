@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Vortek</title>
+<style>
+  body { font: 14px system-ui, sans-serif; margin: 2em; background: #1b1d21; color: #d8dade; }
+  h1 { font-weight: 500; margin: 0 0 0.2em; }
+  #status { color: #8a8f98; margin: 0 0 1.5em; }
+  form { display: flex; gap: 0.5em; }
+  input { flex: 1; font: 13px ui-monospace, monospace; padding: 0.5em; background: #24272c; color: inherit;
+          border: 1px solid #3a3e45; border-radius: 4px; }
+  button { padding: 0.5em 1.2em; background: #3d6fd8; color: white; border: 0; border-radius: 4px; cursor: pointer; }
+  .examples { margin: 0.6em 0 1.5em; color: #8a8f98; }
+  .examples a { color: #8fb0f0; margin-right: 1em; cursor: pointer; }
+  pre { font: 12px ui-monospace, monospace; white-space: pre-wrap; word-break: break-all; }
+  .out { color: #9fd49f; }
+  .in { color: #d8dade; }
+  .no { color: #f09a8f; }
+</style>
+</head>
+<body>
+<h1>Vortek</h1>
+<p id="status">connecting</p>
+<form id="form">
+  <input id="command" autocomplete="off" spellcheck="false" value='{"command":"open","dir":"."}'>
+  <button>Send</button>
+</form>
+<p class="examples">Commands:
+  <a data-c='{"command":"open","dir":"."}'>open</a>
+  <a data-c='{"command":"get_state"}'>get_state</a>
+  <a data-c='{"command":"get_results"}'>get_results</a>
+  <a data-c='{"command":"edit","edits":[{"op":"set","keys":["run","iterations"],"value":"500"}]}'>edit</a>
+  <a data-c='{"command":"start","job":{"kind":"mesh"}}'>mesh</a>
+  <a data-c='{"command":"start","job":{"kind":"setup","force":false}}'>setup</a>
+  <a data-c='{"command":"start","job":{"kind":"run"}}'>run</a>
+  <a data-c='{"command":"stop"}'>stop</a>
+  (the protocol: docs/PROTOCOL.md)
+</p>
+<pre id="log"></pre>
+<script>
+"use strict";
+const token = new URLSearchParams(location.search).get("token") || "";
+const scheme = location.protocol === "https:" ? "wss://" : "ws://";
+const socket = new WebSocket(scheme + location.host + "/ws?token=" + encodeURIComponent(token));
+const status = document.getElementById("status");
+const log = document.getElementById("log");
+const input = document.getElementById("command");
+let next = 1;
+
+function show(text, kind) {
+  const line = document.createElement("div");
+  line.className = kind;
+  line.textContent = text;
+  log.prepend(line);
+}
+
+// Big events shortened: the geometry's arrays, a case's text.
+function brief(m) {
+  if (m.event === "geometry") {
+    return { ...m, points: m.points.length + " points", triangles: m.triangles.length + " triangles",
+             triangle_part: "..." };
+  }
+  if (m.event === "state") return { ...m, text: m.text.length + " characters" };
+  return m;
+}
+
+socket.onopen = () => { status.textContent = "connected to " + location.host; };
+socket.onclose = () => { status.textContent = "not connected (is vortek serve running, and the address the one it printed?)"; };
+socket.onmessage = (e) => {
+  const m = JSON.parse(e.data);
+  show(JSON.stringify(brief(m)), m.event === "rejected" ? "no" : "out");
+};
+
+document.getElementById("form").onsubmit = (e) => {
+  e.preventDefault();
+  let c;
+  try { c = JSON.parse(input.value); } catch (err) { show("not JSON: " + err.message, "no"); return; }
+  if (c.id === undefined) c.id = next++;
+  const text = JSON.stringify(c);
+  socket.send(text);
+  show("> " + text, "in");
+};
+for (const a of document.querySelectorAll("[data-c]")) {
+  a.onclick = () => { input.value = a.dataset.c; input.focus(); };
+}
+</script>
+</body>
+</html>
