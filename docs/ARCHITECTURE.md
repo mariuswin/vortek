@@ -204,7 +204,7 @@ The browser never receives whole volume meshes or fields. The engine extracts wh
 
 ## Command line
 
-`vortek new | mesh | setup | run | refine | status | diff | serve`
+`vortek init | check | mesh | setup | run | refine | report | all | protocol | serve`
 
 The command line works on the same `case.toml`, so a case set up in the client runs headless on a
 cluster. Every command can print JSON for scripts. The command line is its own binary, without
