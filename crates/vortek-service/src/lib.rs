@@ -19,17 +19,24 @@ use std::time::{Duration, Instant, SystemTime};
 use hexcoremesher::pipeline::{Observer, Stage};
 use vortek_case::{Around, CaseFile, TimeMode};
 use vortek_engine::refine::{RefineOptions, refine};
-use vortek_engine::{CASE_FILE, Progress, Project, forces, mesh, run_with, setup};
+use vortek_engine::{Progress, Project, forces, mesh, run_with, setup};
 use vortek_protocol::{
     Command, Connection, Edit, Event, ForceSummary, Forces, Geometry, Job, Message, Request, Results, State, Step,
 };
 
+pub use vortek_engine::CASE_FILE;
+
 /// Starts a service; it sends its events to `events` and ends when the
-/// returned sender is dropped.
+/// returned sender is dropped (a job still at work is stopped first).
 pub fn spawn(events: Sender<Message>) -> Sender<Request> {
+    spawn_joinable(events).0
+}
+
+/// [`spawn`], with the service's thread to wait for its end.
+pub fn spawn_joinable(events: Sender<Message>) -> (Sender<Request>, std::thread::JoinHandle<()>) {
     let (tx, rx) = channel::<Request>();
-    std::thread::spawn(move || Service::new(events).serve(rx));
-    tx
+    let thread = std::thread::spawn(move || Service::new(events).serve(rx));
+    (tx, thread)
 }
 
 /// The service in the same process.
@@ -75,7 +82,7 @@ struct Running {
 struct Service {
     out: Sender<Message>,
     dir: Option<PathBuf>,
-    /// The geometry, and the case text it was loaded for.
+    /// The geometry, and what it was loaded from (see `geometry_for`).
     geometry: Option<(String, Result<vortek_engine::geometry::Geometry, String>)>,
     /// When `case.toml` was last seen changed, to notice changes on disk.
     seen: Option<SystemTime>,
@@ -112,8 +119,11 @@ impl Service {
                 Ok(r) => self.handle(r),
                 Err(RecvTimeoutError::Timeout) => self.tick(),
                 Err(RecvTimeoutError::Disconnected) => {
-                    if let Some(r) = &self.running {
+                    // Nobody left to ask: stop the job, and wait until it
+                    // has (the solver killed), so nothing runs on unseen.
+                    if let Some(r) = self.running.take() {
                         r.cancel.store(true, Ordering::Relaxed);
+                        let _ = r.thread.join();
                     }
                     return;
                 }
@@ -133,8 +143,13 @@ impl Service {
                 if !dir.join(CASE_FILE).is_file() {
                     return self.reject(r.id, format!("no {CASE_FILE} in {}", dir.display()));
                 }
-                self.dir = Some(dir);
-                self.geometry = None;
+                if self.dir.as_ref() != Some(&dir) {
+                    if let Some(run) = &self.running {
+                        return self.reject(r.id, format!("busy {}: stop it first", run.job.doing()));
+                    }
+                    self.dir = Some(dir);
+                    self.geometry = None;
+                }
                 self.send_state(id);
                 self.send_geometry(id);
                 self.send_results(id);
@@ -144,14 +159,14 @@ impl Service {
             Command::GetGeometry => self.send_geometry(id),
             Command::GetResults => self.send_results(id),
             Command::Edit { base, edits } => match self.edit(base, |file| apply(file, &edits)) {
-                Ok(()) => self.send_state(id),
+                Ok(()) => self.send_changed(id),
                 Err(e) => self.reject(r.id, e),
             },
             Command::Replace { base, text } => match self.edit(base, |file| {
                 *file = CaseFile::parse(&text).map_err(|e| e.to_string())?;
                 Ok(())
             }) {
-                Ok(()) => self.send_state(id),
+                Ok(()) => self.send_changed(id),
                 Err(e) => self.reject(r.id, e),
             },
             Command::Start { job } => {
@@ -197,10 +212,13 @@ impl Service {
         Ok(())
     }
 
-    /// The geometry for the case's text as it is now, loaded if needed.
-    fn geometry_for(&mut self, project: &Project, text: &str) -> Result<&vortek_engine::geometry::Geometry, String> {
-        // Reloaded when the geometry section of the case changed.
-        let key = project.file.raw_value(&["geometry"]).unwrap_or_else(|| text.to_owned());
+    /// The geometry for the case as it is now, loaded if needed.
+    fn geometry_for(&mut self, project: &Project) -> Result<&vortek_engine::geometry::Geometry, String> {
+        // Reloaded when what it is made of changed: the files, their
+        // contents, or the box round them (which goes with it to clients).
+        let case = project.case();
+        let stamps: Vec<_> = case.geometry.files.iter().map(|f| modified(&project.path(&f.path))).collect();
+        let key = format!("{:?} {stamps:?} {:?}", case.geometry.files, case.domain.around);
         if self.geometry.as_ref().is_none_or(|(k, _)| *k != key) {
             let g = vortek_engine::geometry::load(project).map_err(|e| e.to_string());
             self.geometry = Some((key, g));
@@ -237,7 +255,7 @@ impl Service {
         };
         state.cells = vortek_engine::mesh_cells(&project);
         let around = project.case().domain.around.is_some();
-        match self.geometry_for(&project, &text) {
+        match self.geometry_for(&project) {
             Ok(g) => {
                 state.parts = g.part_names.clone();
                 if around {
@@ -270,12 +288,21 @@ impl Service {
         self.send(reply_to, Event::State(s));
     }
 
+    /// The state after a change of `case.toml`, and the geometry if the
+    /// change was to it.
+    fn send_changed(&mut self, reply_to: Option<u64>) {
+        let before = self.geometry.as_ref().map(|(k, _)| k.clone());
+        self.send_state(reply_to);
+        if self.geometry.as_ref().map(|(k, _)| k.clone()) != before {
+            self.send_geometry(reply_to);
+        }
+    }
+
     fn send_geometry(&mut self, reply_to: Option<u64>) {
         let dir = self.dir.clone().expect("a case is open");
         let Ok(project) = Project::open(&dir) else { return };
-        let text = std::fs::read_to_string(dir.join(CASE_FILE)).unwrap_or_default();
         let around = project.case().domain.around.clone();
-        let Ok(g) = self.geometry_for(&project, &text) else { return };
+        let Ok(g) = self.geometry_for(&project) else { return };
         let domain_box = g.surface.bbox().and_then(|b| match around {
             Some(Around::Factor(f)) => {
                 let (c, half) = (b.center(), 0.5 * f * b.size());
@@ -346,11 +373,7 @@ impl Service {
             return;
         }
         if modified(&self.case_path()) != self.seen {
-            let before = self.geometry.as_ref().map(|(k, _)| k.clone());
-            self.send_state(None);
-            if self.geometry.as_ref().map(|(k, _)| k.clone()) != before {
-                self.send_geometry(None);
-            }
+            self.send_changed(None);
         }
         if self.running.is_some() && self.results_sent.elapsed() > Duration::from_secs(3) {
             self.send_results(None);
@@ -596,6 +619,40 @@ mod tests {
             assert!(t.elapsed() < Duration::from_secs(5), "no state after the change");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn the_geometry_comes_again_only_when_it_changed() {
+        let dir = case();
+        let corners = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let mut stl = String::from("solid body\n");
+        for [a, b, c] in [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]] {
+            stl += "facet normal 0 0 0\nouter loop\n";
+            for p in [corners[a], corners[b], corners[c]] {
+                stl += &format!("vertex {} {} {}\n", p[0], p[1], p[2]);
+            }
+            stl += "endloop\nendfacet\n";
+        }
+        std::fs::write(dir.0.join("body.stl"), stl + "endsolid body\n").unwrap();
+        let text = "[geometry]\nfiles = [\"body.stl\"]\n[domain]\naround = { factor = 4 }\n[run]\niterations = 100\n";
+        std::fs::write(dir.0.join(CASE_FILE), text).unwrap();
+        let mut c = Local::new();
+        let e = ask(&mut c, Command::Open { dir: dir.0.display().to_string() }, |e| matches!(e, Event::Results(_)));
+        let first = e.iter().find_map(|e| if let Event::Geometry(g) = e { Some(g.clone()) } else { None });
+        assert_eq!(first.expect("the geometry").triangles.len(), 4);
+
+        let set = |keys: [&str; 2], value: &str| Command::Edit {
+            base: None,
+            edits: vec![Edit::Set { keys: keys.map(String::from).to_vec(), value: value.into() }],
+        };
+        ask(&mut c, set(["run", "iterations"], "200"), |e| matches!(e, Event::State(_)));
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(c.poll().iter().all(|m| !matches!(m.event, Event::Geometry(_))), "the geometry came again");
+
+        let e = ask(&mut c, set(["domain", "around"], "{ factor = 8 }"), |e| matches!(e, Event::Geometry(_)));
+        let Some(Event::Geometry(g)) = e.last() else { unreachable!() };
+        let (lo, hi) = g.domain_box.expect("a box");
+        assert!((hi[0] - lo[0] - 8.0).abs() < 1e-9, "{lo:?} {hi:?}");
     }
 
     #[test]
