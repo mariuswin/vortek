@@ -303,6 +303,8 @@ pub struct LayerReport {
     /// Unlayered triangles still folded after making room for the layers.
     /// Must be zero.
     pub shrink_folds: usize,
+    /// Unlayered vertices `relax_folded` moved.
+    pub shrink_relaxed: usize,
     pub n_prisms: usize,
     /// Prisms with a non-positive corner tetrahedron.
     pub n_bad_prisms: usize,
@@ -337,7 +339,11 @@ impl std::fmt::Display for LayerReport {
             writeln!(f, "fan columns round convex sharp edges: {}", self.n_fan_columns)?;
         }
         if self.n_sliding > 0 {
-            writeln!(f, "sliding columns: {}, unlayered triangles still folded: {}", self.n_sliding, self.shrink_folds)?;
+            write!(f, "sliding columns: {}", self.n_sliding)?;
+            if self.shrink_relaxed > 0 {
+                write!(f, ", {} unlayered vertices laid out afresh where they folded", self.shrink_relaxed)?;
+            }
+            writeln!(f, ", unlayered triangles still folded: {}", self.shrink_folds)?;
         }
         writeln!(
             f,
@@ -378,6 +384,160 @@ fn visibility(n: [f64; 3], faces: &[[f64; 3]]) -> f64 {
     faces.iter().map(|f| dot(n, *f)).fold(f64::INFINITY, f64::min)
 }
 
+/// Lays out afresh the pieces of the unlayered parts that `shrink` left
+/// folded (at level `n` of `points`, all levels moved alike): a piece is
+/// the movable vertices at most `rings` rings from one of a folded
+/// triangle, connected, and each of them goes to the mean of its
+/// neighbours, all at once (a linear solve); the columns and every vertex
+/// outside the piece are held. On a flat part whose held vertices round a
+/// piece make a convex outline that is Tutte's embedding, which has no
+/// folds; elsewhere it is still the smoothest layout there is. Marks the
+/// vertices it moved in `touched`.
+#[allow(clippy::too_many_arguments)]
+fn relax_folded(
+    wall: &TriSurface,
+    unl: &[usize],
+    vt: &[Vec<usize>],
+    movable: &[usize],
+    bvh: &crate::bvh::TriangleBvh,
+    ref_n: &[[f64; 3]],
+    points: &mut [[f64; 3]],
+    n: usize,
+    rings: usize,
+    touched: &mut [bool],
+) {
+    let nv = wall.points.len();
+    let top = |points: &[[f64; 3]], v: usize| points[n * nv + v];
+    let mut is_movable = vec![false; nv];
+    for &v in movable {
+        is_movable[v] = true;
+    }
+    let neighbours = |v: usize| -> Vec<usize> {
+        let mut s: Vec<usize> =
+            vt[v].iter().flat_map(|&i| wall.tris[unl[i]]).map(|x| x as usize).filter(|&x| x != v).collect();
+        s.sort_unstable();
+        s.dedup();
+        s
+    };
+    let mut seeds = Vec::new();
+    for (i, &t) in unl.iter().enumerate() {
+        let tri = wall.tris[t];
+        let p = tri.map(|x| top(points, x as usize));
+        if dot(cross(sub(p[1], p[0]), sub(p[2], p[0])), ref_n[i]) <= 0.0 {
+            seeds.extend(tri.iter().map(|&x| x as usize).filter(|&x| is_movable[x]));
+        }
+    }
+    // Only the movable vertices near the folds take part.
+    let mut ring = vec![usize::MAX; nv];
+    let mut frontier = seeds.clone();
+    for &v in &frontier {
+        ring[v] = 0;
+    }
+    let mut r = 0;
+    while !frontier.is_empty() && r < rings {
+        r += 1;
+        let mut next = Vec::new();
+        for v in frontier {
+            for w in neighbours(v) {
+                if is_movable[w] && ring[w] == usize::MAX {
+                    ring[w] = r;
+                    next.push(w);
+                }
+            }
+        }
+        frontier = next;
+    }
+    for v in 0..nv {
+        is_movable[v] &= ring[v] != usize::MAX;
+    }
+    let mut piece_of = vec![usize::MAX; nv];
+    let mut pieces: Vec<Vec<usize>> = Vec::new();
+    for s in seeds {
+        if piece_of[s] != usize::MAX {
+            continue;
+        }
+        let id = pieces.len();
+        piece_of[s] = id;
+        let mut list = vec![s];
+        let mut k = 0;
+        while k < list.len() {
+            let v = list[k];
+            k += 1;
+            for w in neighbours(v) {
+                if is_movable[w] && piece_of[w] == usize::MAX {
+                    piece_of[w] = id;
+                    list.push(w);
+                }
+            }
+        }
+        pieces.push(list);
+    }
+    for list in &pieces {
+        let m = list.len();
+        let index: crate::HashMap<usize, usize> = list.iter().enumerate().map(|(i, &v)| (v, i)).collect();
+        // deg_i x_i - (sum of the neighbours in the piece) = (sum of the
+        // held ones): symmetric and positive definite, as every piece
+        // touches a column.
+        let mut deg = vec![0.0; m];
+        let mut inner: Vec<Vec<usize>> = vec![Vec::new(); m];
+        let mut rhs = vec![[0.0; 3]; m];
+        for (i, &v) in list.iter().enumerate() {
+            for w in neighbours(v) {
+                deg[i] += 1.0;
+                match index.get(&w) {
+                    Some(&j) => inner[i].push(j),
+                    None => rhs[i] = add(rhs[i], top(points, w)),
+                }
+            }
+        }
+        let apply = |x: &[f64], out: &mut [f64]| {
+            for i in 0..m {
+                out[i] = deg[i] * x[i] - inner[i].iter().map(|&j| x[j]).sum::<f64>();
+            }
+        };
+        let mut x: Vec<[f64; 3]> = list.iter().map(|&v| top(points, v)).collect();
+        for c in 0..3 {
+            // Conjugate gradients, from where the vertices are now.
+            let b: Vec<f64> = rhs.iter().map(|p| p[c]).collect();
+            let mut xc: Vec<f64> = x.iter().map(|p| p[c]).collect();
+            let mut ax = vec![0.0; m];
+            apply(&xc, &mut ax);
+            let mut r: Vec<f64> = (0..m).map(|i| b[i] - ax[i]).collect();
+            let mut d = r.clone();
+            let mut rr: f64 = r.iter().map(|v| v * v).sum();
+            let bb = b.iter().map(|v| v * v).sum::<f64>().max(1e-300);
+            let mut ad = vec![0.0; m];
+            for _ in 0..(10 * m).clamp(100, 20_000) {
+                if rr <= 1e-24 * bb {
+                    break;
+                }
+                apply(&d, &mut ad);
+                let alpha = rr / d.iter().zip(&ad).map(|(a, b)| a * b).sum::<f64>();
+                for i in 0..m {
+                    xc[i] += alpha * d[i];
+                    r[i] -= alpha * ad[i];
+                }
+                let rr_new: f64 = r.iter().map(|v| v * v).sum();
+                let beta = rr_new / rr;
+                rr = rr_new;
+                for i in 0..m {
+                    d[i] = r[i] + beta * d[i];
+                }
+            }
+            for i in 0..m {
+                x[i][c] = xc[i];
+            }
+        }
+        for (i, &v) in list.iter().enumerate() {
+            let at = bvh.closest_point(x[i]).map_or(x[i], |h| h.point);
+            for lvl in 0..=n {
+                points[lvl * nv + v] = at;
+            }
+            touched[v] = true;
+        }
+    }
+}
+
 /// Make room for sliding columns on the unlayered parts.
 ///
 /// An unlayered triangle at a sliding column now starts at the top of that
@@ -388,14 +548,23 @@ fn visibility(n: [f64; 3], faces: &[[f64; 3]]) -> f64 {
 /// column, fading out), then smoothed along their surface, Gauss-Seidel,
 /// moving only where that improves the worst triangle around them. This is
 /// what SALOME calls shrinking the neighbouring mesh. Vertices on sharp
-/// edges of the unlayered parts (a box edge) stay put. Returns the number
-/// of unlayered triangles still folded.
-fn shrink(wall: &mut TriSurface, layered: &[bool], tri_normal: &[[f64; 3]], column: &[bool], points: &mut [[f64; 3]], n: usize) -> usize {
+/// edges of the unlayered parts (a box edge) stay put. Where folds are
+/// left after untangling, the vertices round them are laid out afresh
+/// (`relax_folded`) and untangled again. Returns the number of unlayered
+/// triangles still folded, and how many vertices were laid out afresh.
+fn shrink(
+    wall: &mut TriSurface,
+    layered: &[bool],
+    tri_normal: &[[f64; 3]],
+    column: &[bool],
+    points: &mut [[f64; 3]],
+    n: usize,
+) -> (usize, usize) {
     let nv = wall.points.len();
     let top = |points: &[[f64; 3]], v: usize| points[n * nv + v];
     let unl: Vec<usize> = (0..wall.num_tris()).filter(|&t| !layered[t]).collect();
     if unl.is_empty() {
-        return 0;
+        return (0, 0);
     }
     let ref_n: Vec<[f64; 3]> = unl.iter().map(|&t| tri_normal[t]).collect();
     let surf = TriSurface { points: wall.points.clone(), tris: unl.iter().map(|&t| wall.tris[t]).collect() };
@@ -547,48 +716,92 @@ fn shrink(wall: &mut TriSurface, layered: &[bool], tri_normal: &[[f64; 3]], colu
     // Untangle what smoothing could not: a vertex of a folded triangle
     // tries positions on a few circles around it (in the plane of its
     // surface) and keeps the best. Where columns fan out round a tight
-    // bend the right spot can be a few triangles away.
-    for _ in 0..SHRINK_ITERATIONS {
-        let mut any = false;
-        for &v in &movable {
-            if quality(points, v) > 0.0 {
-                continue;
-            }
-            any = true;
-            let old = top(points, v);
-            let mut best = (quality(points, v), old);
-            let nrm = vt[v].iter().map(|&i| ref_n[i]).fold([0.0; 3], add);
-            let Some(nrm) = normalize(nrm) else { continue };
-            let Some(u) = normalize(cross(nrm, if nrm[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] })) else { continue };
-            let w = cross(nrm, u);
-            let mut el = 0.0;
-            for &i in &vt[v] {
-                for &x in &wall.tris[unl[i]] {
-                    el = f64::max(el, norm(sub(top(points, x as usize), old)));
+    // bend the right spot can be a few triangles away. A spot on top of
+    // another point is no spot: its triangles have no area, and a fold
+    // traded for that leaves the gap with two points at one place.
+    let untangle = |points: &mut [[f64; 3]]| {
+        for _ in 0..SHRINK_ITERATIONS {
+            let mut any = false;
+            for &v in &movable {
+                if quality(points, v) > 0.0 {
+                    continue;
                 }
-            }
-            for r in [0.25, 0.5, 1.0, 1.5, 2.0] {
-                for k in 0..16 {
-                    let a = k as f64 * std::f64::consts::PI / 8.0;
-                    let c = add(old, add(scale(u, r * el * a.cos()), scale(w, r * el * a.sin())));
-                    let Some(hit) = bvh.closest_point(c) else { continue };
-                    for lvl in 0..=n {
-                        points[lvl * nv + v] = hit.point;
-                    }
-                    let q = quality(points, v);
-                    if q > best.0 {
-                        best = (q, hit.point);
+                any = true;
+                let old = top(points, v);
+                let mut best = (quality(points, v), old);
+                let nrm = vt[v].iter().map(|&i| ref_n[i]).fold([0.0; 3], add);
+                let Some(nrm) = normalize(nrm) else { continue };
+                let Some(u) = normalize(cross(nrm, if nrm[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] })) else { continue };
+                let w = cross(nrm, u);
+                let mut el = 0.0;
+                let mut near = 0.0;
+                for &i in &vt[v] {
+                    for &x in &wall.tris[unl[i]] {
+                        el = f64::max(el, norm(sub(top(points, x as usize), old)));
+                        near = f64::max(near, norm(sub(wall.points[x as usize], wall.points[v])));
                     }
                 }
+                // Closer than this to a neighbour is on top of it.
+                let near = 1e-3 * near;
+                for r in [0.25, 0.5, 1.0, 1.5, 2.0] {
+                    for k in 0..16 {
+                        let a = k as f64 * std::f64::consts::PI / 8.0;
+                        let c = add(old, add(scale(u, r * el * a.cos()), scale(w, r * el * a.sin())));
+                        let Some(hit) = bvh.closest_point(c) else { continue };
+                        let on_top = vt[v].iter().any(|&i| {
+                            wall.tris[unl[i]]
+                                .iter()
+                                .any(|&x| x as usize != v && norm(sub(top(points, x as usize), hit.point)) < near)
+                        });
+                        if on_top {
+                            continue;
+                        }
+                        for lvl in 0..=n {
+                            points[lvl * nv + v] = hit.point;
+                        }
+                        let q = quality(points, v);
+                        if q > best.0 {
+                            best = (q, hit.point);
+                        }
+                    }
+                }
+                for lvl in 0..=n {
+                    points[lvl * nv + v] = best.1;
+                }
             }
-            for lvl in 0..=n {
-                points[lvl * nv + v] = best.1;
+            if !any {
+                break;
             }
         }
-        if !any {
+    };
+    let folded = |points: &[[f64; 3]]| {
+        unl.iter()
+            .enumerate()
+            .filter(|&(i, &t)| {
+                let tri = wall.tris[t];
+                let p = [top(points, tri[0] as usize), top(points, tri[1] as usize), top(points, tri[2] as usize)];
+                dot(cross(sub(p[1], p[0]), sub(p[2], p[0])), ref_n[i]) <= 0.0
+            })
+            .count()
+    };
+    untangle(points);
+    // Where folds are left, the vertices round them are laid out afresh:
+    // each at the mean of its neighbours, the columns and the vertices
+    // further out held. That is Tutte's embedding, without folds wherever
+    // the held vertices round a flat piece make a convex outline: an inlet
+    // whose border all carries columns, its outline the column tops,
+    // whatever the pushes before did. A few rings round the folds first,
+    // so that what is fine elsewhere stays as it is; wider while folds
+    // are left, up to the whole piece of movable vertices.
+    let mut touched = vec![false; nv];
+    for rings in [2, 4, 8, 16, usize::MAX] {
+        if folded(points) == 0 {
             break;
         }
+        relax_folded(wall, &unl, &vt, &movable, &bvh, &ref_n, points, n, rings, &mut touched);
+        untangle(points);
     }
+    let relaxed = touched.iter().filter(|&&t| t).count();
     if std::env::var_os("HCM_SHRINK").is_some() {
         for (i, &t) in unl.iter().enumerate() {
             let tri = wall.tris[t];
@@ -627,14 +840,7 @@ fn shrink(wall: &mut TriSurface, layered: &[bool], tri_normal: &[[f64; 3]], colu
             wall.points[v] = points[v];
         }
     }
-    unl.iter()
-        .enumerate()
-        .filter(|&(i, &t)| {
-            let tri = wall.tris[t];
-            let p = [top(points, tri[0] as usize), top(points, tri[1] as usize), top(points, tri[2] as usize)];
-            dot(cross(sub(p[1], p[0]), sub(p[2], p[0])), ref_n[i]) <= 0.0
-        })
-        .count()
+    (folded(points), relaxed)
 }
 
 /// Vertices within `radius` (along the wall) of a concave sharp edge.
@@ -1096,7 +1302,8 @@ pub fn grow_on_scaled(
     // 5. Make room on the unlayered parts next to sliding columns.
     let mut wall_out = wall.clone();
     if report.n_sliding > 0 {
-        report.shrink_folds = shrink(&mut wall_out, layered, &tri_normal, &column, &mut points, n_layers);
+        (report.shrink_folds, report.shrink_relaxed) =
+            shrink(&mut wall_out, layered, &tri_normal, &column, &mut points, n_layers);
     }
 
     (
@@ -1323,6 +1530,66 @@ mod tests {
             }
         }
         assert!(crate::check::check(&layer_mesh(&layers)).is_ok());
+    }
+
+    #[test]
+    fn a_small_unlayered_inlet_makes_room_without_folds() {
+        // Flow inside a channel, a four-sided prism, whose slanted end (the
+        // inlet, 73 and 107 deg to its sides) has no layers: every border
+        // of it carries sliding columns, and the stack is a sixth of its
+        // width, so it shrinks to a rounded quadrilateral. Its vertices
+        // must neither fold nor land on each other (two points at one
+        // place stop the gap fill). Before the inlet was laid out afresh
+        // where folded, 111 triangles stayed folded here. (With a stack of
+        // a third of its width some still do: the stack is compressed
+        // towards the corners, and the outline of the column tops comes
+        // out far from convex.)
+        let poly = [[0.0, 0.0], [4.0, 0.0], [4.3, 1.0], [0.0, 1.0]];
+        let h = 1.25;
+        let mut pts: Vec<[f64; 3]> = Vec::new();
+        let mut tris: Vec<[u32; 3]> = Vec::new();
+        let mut parts: Vec<u32> = Vec::new();
+        // Normals into the channel.
+        let mut add = |q: [[f64; 3]; 4], part: u32| {
+            let b = pts.len() as u32;
+            pts.extend(q);
+            tris.push([b, b + 2, b + 1]);
+            tris.push([b, b + 3, b + 2]);
+            parts.extend([part, part]);
+        };
+        let at = |k: usize, z: f64| [poly[k % 4][0], poly[k % 4][1], z];
+        add([at(0, 0.), at(3, 0.), at(2, 0.), at(1, 0.)], 0);
+        add([at(0, h), at(1, h), at(2, h), at(3, h)], 0);
+        for k in 0..4 {
+            add([at(k, 0.), at(k + 1, 0.), at(k + 1, h), at(k, h)], if k == 1 { 1 } else { 0 });
+        }
+        let soup = TriSurface { points: pts, tris };
+        let (mut wall, wparts, rs) = crate::remesh::remesh_parts(&soup, &parts, &RemeshSettings::new(0.045));
+        assert_eq!(rs.folds, 0);
+        // The remesher turns the wall outwards; the fluid is inside.
+        for t in &mut wall.tris {
+            t.swap(1, 2);
+        }
+        let layered: Vec<bool> = wparts.iter().map(|&p| p == 0).collect();
+        let spec = LayerSpec { first_height: 0.0134, layers: 7, growth: 1.2, offset: LayerOffset::Face };
+        let (lay, rep) = grow_on(&wall, &spec, &layered);
+        assert!(rep.n_sliding > 0, "{rep}");
+        let nv = lay.wall.points.len();
+        let top = |v: u32| lay.points[lay.n_layers * nv + v as usize];
+        assert_eq!(rep.shrink_folds, 0, "{rep}");
+        let mut seen: crate::HashMap<[u64; 3], u32> = crate::HashMap::default();
+        for (t, tri) in lay.wall.tris.iter().enumerate() {
+            if lay.layered[t] {
+                continue;
+            }
+            for &v in tri {
+                let at = top(v).map(f64::to_bits);
+                if let Some(&w) = seen.get(&at) {
+                    assert_eq!(w, v, "unlayered points {w} and {v} both at {:?}", top(v));
+                }
+                seen.insert(at, v);
+            }
+        }
     }
 
     #[test]

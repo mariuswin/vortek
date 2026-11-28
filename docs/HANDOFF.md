@@ -152,6 +152,28 @@ volume term in the quality pass, are the two ideas not tried yet.
   rounds the corner with a 10 mm fillet (80 failed face pyramids down to
   1); the mesher itself still has no answer. Layers that terminate in
   tight concave corners, instead of only getting thinner, would be one.
+- **Ducts whose ends have no layers** (found through Vortek: flow inside a
+  bent duct 29 mm high, its inlet and outlet end faces without layers, a
+  first layer of 1/250 of its size). Fixed: the shrink's last untangling
+  put inlet vertices on top of each other at the inlet's corners (a
+  collapsed triangle scored better than a folded one), and the gap fill
+  stopped on "points ... coincide" at every cell size but the coarsest;
+  folds left are now laid out afresh first (`relax_folded`), see the test
+  `a_small_unlayered_inlet_makes_room_without_folds`. Open:
+  - with finer cells on the inlet (0.5 mm, a 4 mm stack) about 90 folds
+    stay and the boundary recovery fails: the column tops along the
+    inlet's border are compressed unevenly towards its corners, and their
+    outline comes out jagged and far from convex, which no layout of the
+    inlet's inner vertices can fix. The fix belongs to the columns: tops
+    along the border of an unlayered part in order, their compression
+    smoothed along that border.
+  - cells that do not close (the dual's edge check) where an inlet corner
+    meets two layered walls, the column there sliding along the inlet:
+    about 35 at 2 mm cells, 23 at 5 mm.
+  - an acute concave edge in the duct (a 26 deg pocket): the layers are
+    squashed to almost nothing and the face pyramids fail along the whole
+    edge; "layers that terminate in tight concave corners" (above) is the
+    answer there too.
 - **Corners where three layer fans meet** (the car's boxy corners) give
   bent layer cells; most of the layer faces `-allGeometry` still flags.
 - **Big inputs.** The DrivAer wall has 11 million input triangles and the

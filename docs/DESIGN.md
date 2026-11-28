@@ -305,7 +305,14 @@ own normal. The unlayered triangles next to them then start at the top of
 those columns, which leaves some of them squashed or folded, so the
 unlayered mesh around the border is pushed back like a rubber sheet (the
 displacement of the nearest column, fading out) and smoothed. SALOME calls
-this shrinking.
+this shrinking. Where that leaves folds, the pieces with them are laid out
+afresh: every vertex at the mean of its neighbours, the column tops held,
+in one linear solve. That is Tutte's embedding, which has no folds on a
+flat part whose held outline is convex: an inlet of a duct whose whole
+border carries columns, say, shrunk to a rounded quadrilateral. What is
+still folded after that gets a local search, which never puts a vertex on
+top of another: a fold traded for two points at one place stops the gap
+fill.
 
 In the dual, unlayered walls bound the gap directly: the polyhedra there
 have faces on the wall patch. Columns on the border have open cross

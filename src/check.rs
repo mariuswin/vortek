@@ -219,7 +219,10 @@ pub fn check(mesh: &PolyMesh) -> CheckReport {
         let open = norm(sum) / mag.max(f64::MIN_POSITIVE);
         r.max_open_ratio = r.max_open_ratio.max(open);
         if open > 1e-9 {
-            r.error(format!("cell {c} is not closed: open ratio {open:.2e}"));
+            // Where it is: the mean of its face centres.
+            let at = faces.iter().fold([0.0; 3], |s, &(f, _)| add(s, face_centre(&mesh.points, &mesh.faces[f])));
+            let at = scale(at, 1.0 / faces.len() as f64);
+            r.error(format!("cell {c} at [{:.4}, {:.4}, {:.4}] is not closed: open ratio {open:.2e}", at[0], at[1], at[2]));
         }
         for (&(p, q), &e) in edges.iter() {
             if e != 2000 {
