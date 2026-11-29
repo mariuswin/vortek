@@ -107,18 +107,6 @@ fn centroid(ps: &[[f64; 3]]) -> [f64; 3] {
     scale(c, 1.0 / ps.len() as f64)
 }
 
-fn newell(pos: &[[f64; 3]], pts: &[u32]) -> [f64; 3] {
-    crate::check::face_area(pos, pts)
-}
-
-/// Reverse `pts` unless its normal points along `dir`.
-fn orient(pos: &[[f64; 3]], mut pts: Vec<u32>, dir: [f64; 3]) -> Vec<u32> {
-    if dot(newell(pos, &pts), dir) < 0.0 {
-        pts.reverse();
-    }
-    pts
-}
-
 fn sorted2(a: u32, b: u32) -> (u32, u32) {
     if a < b {
         (a, b)
@@ -551,10 +539,6 @@ pub fn assemble(
     }
     let n_layer = nl * n_col;
     let layer_cell = |k: u32, v: u32, s: u32| n_core + k * n_col + col_base[v as usize] + s;
-    let layer_centroid_pos = |k: u32, t: u32| {
-        let tri = wall.tris[t as usize];
-        centroid(&[lpos(k, tri[0]), lpos(k, tri[1]), lpos(k, tri[2])])
-    };
     let mut node_bfaces: Vec<Vec<u32>> = vec![Vec::new(); fill.points.len()];
     let mut bkeys: Vec<u32> = bfaces.keys().copied().collect();
     bkeys.sort_unstable();
@@ -970,12 +954,25 @@ pub fn assemble(
     }
 
     // ---- layer columns (their tops come with the boundary quads below)
+    //
+    // Every layer face is wound from the wall's topology, not from where
+    // its points ended up: the wall triangles face the fluid, and the
+    // fans round a vertex run the way they do, so a cross-section in fan
+    // order faces up its column, and a side face's way round follows
+    // from which way its triangle runs along the edge. Next to concave
+    // edges the columns lean and the cross-sections of the upper levels
+    // are squeezed and sheared; a winding from their normal could come
+    // out backwards and leave a cell open.
     b.tag(1);
+    // Does triangle `t` run along the edge from `v` to `w`?
+    let runs = |t: u32, v: u32, w: u32| {
+        let tri = wall.tris[t as usize];
+        (0..3).any(|i| tri[i] == v && tri[(i + 1) % 3] == w)
+    };
     for v in 0..nv {
         let tris = &around[v as usize];
         let order = &col_order[v as usize];
         let sectors = &col_sectors[v as usize];
-        let n = layers.normals[v as usize];
         if sectors.is_empty() {
             continue;
         }
@@ -988,7 +985,6 @@ pub fn assemble(
                     poly.push(layer_m(&mut pts, k, v, x));
                     poly.push(layer_c(&mut pts, k, t));
                 }
-                let poly = orient(&pts.pos, poly, n);
                 if k == 0 {
                     // A fan column stands on an edge: no wall face.
                     if order.iter().all(|&i| layers.fan_tri[tris[i].2 as usize]) {
@@ -1005,18 +1001,13 @@ pub fn assemble(
             for (si, sec) in sectors.iter().enumerate() {
                 let si = si as u32;
                 let mut poly = vec![layer_v(&mut pts, k, v)];
-                let mut sn = [0.0; 3];
                 for &i in sec {
                     let (x, _, t) = tris[i];
                     poly.push(layer_m(&mut pts, k, v, x));
                     poly.push(layer_c(&mut pts, k, t));
-                    if !layers.fan_tri[t as usize] {
-                        sn = add(sn, layers.tri_normal[t as usize]);
-                    }
                 }
                 let last = tris[*sec.last().unwrap()].1;
                 poly.push(layer_m(&mut pts, k, v, last));
-                let poly = orient(&pts.pos, poly, if sn == [0.0; 3] { n } else { sn });
                 if k == 0 {
                     if sec.iter().all(|&i| layers.fan_tri[tris[i].2 as usize]) {
                         continue;
@@ -1045,25 +1036,28 @@ pub fn assemble(
             // the unlayered part, which the columns slide along.
             let t = ts[0];
             let Some(&other) = all.iter().find(|&&o| !layers.layered[o as usize]) else { continue };
-            let out_of_column = scale(layers.tri_normal[other as usize], -1.0);
             for k in 0..nl {
-                let dir = sub(add(lpos(k, w), lpos(k + 1, w)), add(lpos(k, v), lpos(k + 1, v)));
-                let poly = vec![
+                let mut poly = vec![
                     layer_c(&mut pts, k, t),
                     layer_m(&mut pts, k, v, w),
                     layer_m(&mut pts, k + 1, v, w),
                     layer_c(&mut pts, k + 1, t),
                 ];
-                let poly = orient(&pts.pos, poly, dir);
+                if runs(t, v, w) {
+                    poly.reverse();
+                }
                 b.internal(poly, layer_cell(k, v, sv(v, t)), layer_cell(k, w, sv(w, t)));
                 for u in [v, w] {
-                    let poly = vec![
+                    // Out of the column, away from its triangle.
+                    let mut poly = vec![
                         layer_v(&mut pts, k, u),
                         layer_m(&mut pts, k, v, w),
                         layer_m(&mut pts, k + 1, v, w),
                         layer_v(&mut pts, k + 1, u),
                     ];
-                    let poly = orient(&pts.pos, poly, out_of_column);
+                    if (u == v) != runs(t, v, w) {
+                        poly.reverse();
+                    }
                     b.boundary(poly, layer_cell(k, u, sv(u, t)), patch_of(other));
                 }
             }
@@ -1075,9 +1069,10 @@ pub fn assemble(
         let (t0, t1) = (ts[0], ts[1]);
         let sharp = wall_feature.contains(&(v, w));
         for k in 0..nl {
-            let dir = sub(add(lpos(k, w), lpos(k + 1, w)), add(lpos(k, v), lpos(k + 1, v)));
+            // From the column of v to that of w: reversed where the path
+            // from the first triangle's centre runs the other way round.
             if !sharp {
-                let poly = vec![
+                let mut poly = vec![
                     layer_c(&mut pts, k, t0),
                     layer_m(&mut pts, k, v, w),
                     layer_c(&mut pts, k, t1),
@@ -1085,18 +1080,22 @@ pub fn assemble(
                     layer_m(&mut pts, k + 1, v, w),
                     layer_c(&mut pts, k + 1, t0),
                 ];
-                let poly = orient(&pts.pos, poly, dir);
+                if runs(t0, v, w) {
+                    poly.reverse();
+                }
                 b.internal(poly, layer_cell(k, v, sv(v, t0)), layer_cell(k, w, sv(w, t0)));
                 continue;
             }
             for t in [t0, t1] {
-                let poly = vec![
+                let mut poly = vec![
                     layer_c(&mut pts, k, t),
                     layer_m(&mut pts, k, v, w),
                     layer_m(&mut pts, k + 1, v, w),
                     layer_c(&mut pts, k + 1, t),
                 ];
-                let poly = orient(&pts.pos, poly, dir);
+                if runs(t, v, w) {
+                    poly.reverse();
+                }
                 b.internal(poly, layer_cell(k, v, sv(v, t)), layer_cell(k, w, sv(w, t)));
             }
             for u in [v, w] {
@@ -1104,14 +1103,16 @@ pub fn assemble(
                 if layer_cell(k, u, s0) == layer_cell(k, u, s1) {
                     continue;
                 }
-                let poly = vec![
+                // From the sector of t0 to that of t1.
+                let mut poly = vec![
                     layer_v(&mut pts, k, u),
                     layer_m(&mut pts, k, v, w),
                     layer_m(&mut pts, k + 1, v, w),
                     layer_v(&mut pts, k + 1, u),
                 ];
-                let d = sub(layer_centroid_pos(k, t1), layer_centroid_pos(k, t0));
-                let poly = orient(&pts.pos, poly, d);
+                if (u == v) != runs(t0, v, w) {
+                    poly.reverse();
+                }
                 b.internal(poly, layer_cell(k, u, s0), layer_cell(k, u, s1));
             }
         }
@@ -1121,13 +1122,36 @@ pub fn assemble(
     // layers) and interior ones between two sectors of the same node.
     // Key: (node, from cell, to cell); quads wound out of `from`.
     let mut quads: HashMap<(u32, u32, u32), Vec<Quad>> = HashMap::default();
-    let wind = |a: u32, x: u32, y: u32, dir: [f64; 3]| {
-        let n = cross(sub(npos(x), npos(a)), sub(npos(y), npos(a)));
-        if dot(n, dir) >= 0.0 {
-            (x, y)
-        } else {
-            (y, x)
-        }
+    // Which way round a face (a, x, y) of tet `t` faces out of `t`, from
+    // the order of the tet's corners: the fill's tets all run the same
+    // way, which their signed volumes, summed, say. The centroid of a
+    // sliver lies all but on its own faces (four points of the layer top
+    // nearly in a plane), and a test against it would wind neighbouring
+    // quads round a node either way and leave the cell open.
+    let way = {
+        let total: f64 = fill
+            .tets
+            .iter()
+            .map(|t| {
+                let p = t.map(npos);
+                dot(sub(p[1], p[0]), cross(sub(p[2], p[0]), sub(p[3], p[0])))
+            })
+            .sum();
+        if total >= 0.0 { 1.0 } else { -1.0 }
+    };
+    // The sign of the volume of tet `t` with its corners in the order `o`.
+    let signed = |t: u32, o: [u32; 4]| {
+        let tet = fill.tets[t as usize];
+        let at = |v: u32| tet.iter().position(|&w| w == v).unwrap();
+        let perm = o.map(at);
+        let inversions = (0..4).flat_map(|i| (i + 1..4).map(move |j| (i, j))).filter(|&(i, j)| perm[i] > perm[j]).count();
+        if inversions % 2 == 0 { way } else { -way }
+    };
+    let wind = |a: u32, x: u32, y: u32, t: u32| {
+        let d = *fill.tets[t as usize].iter().find(|&&v| v != a && v != x && v != y).unwrap();
+        // (a, x, y, d) with a positive volume has d in front of (a, x, y),
+        // so (a, x, y) faces into the tet.
+        if signed(t, [a, x, y, d]) > 0.0 { (y, x) } else { (x, y) }
     };
     for (f, nodes) in face_nodes.iter().enumerate() {
         let f = f as u32;
@@ -1144,14 +1168,14 @@ pub fn assemble(
                 } else {
                     core.owner[bf.core_face as usize]
                 };
-                let (x, y) = wind(a, x, y, scale(bf.n_in, -1.0));
+                let (x, y) = wind(a, x, y, bf.tet);
                 quads.entry((a, from, to)).or_default().push(Quad { x, y, f });
             } else {
                 let [t1, t2] = face_tets[f as usize];
                 let (c1, c2) = (cell_at(t1, a), cell_at(t2, a));
                 if c1 != c2 {
-                    let (from, to, tf, tt) = if c1 < c2 { (c1, c2, t1, t2) } else { (c2, c1, t2, t1) };
-                    let (x, y) = wind(a, x, y, sub(tet_centre(tt), tet_centre(tf)));
+                    let (from, to, tf) = if c1 < c2 { (c1, c2, t1) } else { (c2, c1, t2) };
+                    let (x, y) = wind(a, x, y, tf);
                     quads.entry((a, from, to)).or_default().push(Quad { x, y, f });
                 }
             }
@@ -1200,18 +1224,15 @@ pub fn assemble(
         for (ring_tets, ring_faces) in &rings[e as usize] {
             let pair = |t: u32| (cell_at(t, a), cell_at(t, c));
             let k = ring_tets.len();
-            let dir = sub(npos(c), npos(a));
-            // Which way the ring turns round a -> c: the sign of the tets'
-            // volumes, summed over the ring. A face that follows the ring
+            // Which way the ring turns round a -> c: the sign of the volume
+            // of its first tet, with its corners as (a, c, then the one on
+            // the face before it, then the one on the face after it), from
+            // the tet's corner order alone. A face that follows the ring
             // then points along a -> c or against it, whatever its shape;
-            // its own normal can flip where it is squashed flat (a ring of
-            // one tet lying on the layer top).
-            let turn: f64 = (0..k)
-                .map(|i| {
-                    let fc = |f: u32| centroid(&face_nodes[f as usize].map(npos));
-                    dot(dir, cross(sub(fc(ring_faces[i]), npos(a)), sub(fc(ring_faces[i + 1]), npos(a))))
-                })
-                .sum();
+            // its own normal can flip where it is squashed flat, and a sum
+            // of volumes over a ring of slivers on the layer top can too.
+            let third = |f: u32| *face_nodes[f as usize].iter().find(|&&v| v != a && v != c).unwrap();
+            let turn = signed(ring_tets[0], [a, c, third(ring_faces[0]), third(ring_faces[1])]);
             let wind = |mut poly: Vec<u32>| {
                 if turn < 0.0 {
                     poly.reverse();
