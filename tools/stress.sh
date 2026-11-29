@@ -36,7 +36,7 @@ if [ "$1" = "--one" ]; then
     log="tests/output/$out.log"
     mkdir -p "$(dirname "$log")"
     start=$(date +%s)
-    timeout "${minutes}m" "$bin" "$2" --outside 4 --out "$out" $STRESS_ARGS > "$log" 2>&1
+    timeout "${minutes}m" "$bin" "$2" --outside 4 -o "tests/output/$out" $STRESS_ARGS > "$log" 2>&1
     code=$?
     secs=$(( $(date +%s) - start ))
     quality=$(grep -E '^non-orthogonality max' "$log" | sed -E 's/non-orthogonality max ([0-9.]+) mean ([0-9.]+) deg, skewness max ([0-9.]+), failed face pyramids ([0-9]+).*/\1\t\2\t\3\t\4/')

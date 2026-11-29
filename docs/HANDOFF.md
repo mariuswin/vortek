@@ -13,6 +13,12 @@ short list of what to do next, most useful first.
   `onera_m6_box 0.005 --layers wing`. All five pass the
   standard checks today; keep it that way. The example prints max/mean
   non-orthogonality, skewness and where the bad faces are.
+- The stress shapes: `tools/stress.sh 6` (then `checkMesh` per case, see
+  "The stress test" below). For the layers or the dual alone,
+  `cargo run --release --example until_layers -- surface.stl FIRST
+  MAX_CELL PART[,PART] [polyhedra]` meshes a flow inside up to that
+  stage and stops; `HCM_SHRINK=1` and `HCM_OPEN=1` say what the shrink
+  left folded and which cells do not close.
 - Look at it: `pvbatch tools/snapshot.py <case dir> <png> --normal y
   --origin x,y,z --at x,y,z --width w` gives a cut like the one the user
   looks at in ParaView.
@@ -74,7 +80,13 @@ volume term in the quality pass, are the two ideas not tried yet.
   prints unlayered triangles the shrink leaves folded.
 
 - **The stress test** (`examples/stress.rs`, `tools/stress.sh`, README
-  "Stress test"). Seed 1, 36 cases: 20 pass, 12 fail `checkMesh`, 4 stop
+  "Stress test"). 2026-11-29, with the concave lean and the windings from
+  topology: 25 of 36 pass `checkMesh`, against 18 the same day before
+  them; the seven that changed had open cells (OpenFOAM's check) or a
+  few failed face pyramids at concave edges. `tools/stress.sh` wrote the
+  meshes where it did not look for them and called every case a check
+  failure; it writes them under `tests/output/stress/` again. Earlier,
+  seed 1, 36 cases: 20 pass, 12 fail `checkMesh`, 4 stop
   with an error (`--layer-offset smooth`: 23, 8, 5; with
   `--noisy-surface` as well: 22, 6, 8). Smooth is not the default because
   of one stilt fillet on the Ahmed body (DESIGN.md, step 3); making that
@@ -159,21 +171,21 @@ volume term in the quality pass, are the two ideas not tried yet.
   collapsed triangle scored better than a folded one), and the gap fill
   stopped on "points ... coincide" at every cell size but the coarsest;
   folds left are now laid out afresh first (`relax_folded`), see the test
-  `a_small_unlayered_inlet_makes_room_without_folds`. Open:
-  - with finer cells on the inlet (0.5 mm, a 4 mm stack) about 90 folds
-    stay and the boundary recovery fails: the column tops along the
-    inlet's border are compressed unevenly towards its corners, and their
-    outline comes out jagged and far from convex, which no layout of the
-    inlet's inner vertices can fix. The fix belongs to the columns: tops
-    along the border of an unlayered part in order, their compression
-    smoothed along that border.
-  - cells that do not close (the dual's edge check) where an inlet corner
-    meets two layered walls, the column there sliding along the inlet:
-    about 35 at 2 mm cells, 23 at 5 mm.
+  `a_small_unlayered_inlet_makes_room_without_folds`. Then fixed as
+  well: the lean next to concave edges, set from the distance to them
+  rather than smoothed (the stack had been squashed to an eighth along
+  every concave edge of the duct, and the inlet's corners with it,
+  which no layout of the inlet could untangle at 0.5 mm cells; see
+  `concave_edges_keep_the_full_stack_however_fine_the_wall`), and the
+  dual's windings, now from topology (cells that did not close next to
+  slivers on the layer top). The duct now meshes at 5 and 2 mm cells
+  with every cell closed (mesh OK but for the pocket below); at 1 mm the
+  gap fill and the polyhedra go through with every cell closed too (the
+  quality pass on its million cells took over an hour). Open:
   - an acute concave edge in the duct (a 26 deg pocket): the layers are
-    squashed to almost nothing and the face pyramids fail along the whole
-    edge; "layers that terminate in tight concave corners" (above) is the
-    answer there too.
+    squashed to almost nothing and about 60 face pyramids fail along the
+    whole edge; "layers that terminate in tight concave corners" (above)
+    is the answer there too.
 - **Corners where three layer fans meet** (the car's boxy corners) give
   bent layer cells; most of the layer faces `-allGeometry` still flags.
 - **Big inputs.** The DrivAer wall has 11 million input triangles and the

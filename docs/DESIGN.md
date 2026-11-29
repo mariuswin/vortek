@@ -109,6 +109,24 @@ the tet fill a boundary it cannot mesh. Each round also tests every top
 triangle against the top triangles near it (not those sharing a vertex)
 and thins the stack where they cross.
 
+Next to concave sharp edges between layered faces the columns have to
+lean away from the edge, or the stacks of the two walls grow into each
+other. The lean is set from the distance to the edge, not left to the
+smoothing: a column at distance d turns from its normal towards the
+edge's bisector by an angle a with tan a = tan a0 (1 - d/w), a0 being half
+the turn between the two faces and w one and a half stacks (more where a0
+is steep). The tops of the columns along a straight edge then stay in
+order at every height, whatever the size of the wall triangles. Left to
+ten smoothing passes, the lean died within three triangles, a fraction of
+the stack on a fine wall; the columns crossed, and the compression
+squashed the stack along the whole edge (to an eighth of it in a duct
+whose wall had eight triangles to a stack). The edges are taken as
+chains, split where three meet or one turns by more than 45 degrees, and
+each chain pulls once, from its nearest point, so a corner where three
+walls meet leans two ways. Chains shorter than a stack (creases the
+remesher leaves at a tip) do not pull, nor do chains past their end
+(round a knife edge standing on a wall).
+
 How long each column is follows one of SALOME's three extrusion methods
 (`--layer-offset`): *face* offset stretches the column so that the stack
 is its full height above every adjacent face (what is described above),
@@ -184,6 +202,16 @@ OpenFOAM rightly rejects. So such nodes get one cell per side of the edge.
 The same thing happens in the layers at sharp wall edges, and it is solved
 the same way: one column per side, with the wall vertex itself as a corner
 of both, so the sharp edge stays sharp.
+
+The other detail is which way round each face goes, and that comes from
+topology, never from where the points ended up. Layer faces follow the
+wall's winding; the quads of corner regions and the faces round tet edges
+follow the order of the tets' corners (all tets of the fill run the same
+way). Geometry used to decide it, a face's normal against a tet's
+centroid, and on slivers of four layer-top points nearly in a plane the
+centroid lies all but on its own face: the quads round one node came out
+wound both ways, and the cell did not close (105 of them in a duct with
+leaning layers).
 
 **7. Optimise** (`optimize`). The points the dual created inside the
 transition can move freely without touching any boundary. The optimiser
