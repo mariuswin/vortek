@@ -895,6 +895,206 @@ fn concave_zone(wall: &TriSurface, fnorm: &[[f64; 3]], radius: f64) -> Vec<bool>
     dist.iter().map(|d| d.is_finite()).collect()
 }
 
+/// Leans the columns next to concave edges between layered faces away
+/// from them, from the distance alone. A column at distance `d` from such
+/// an edge turns from its own normal towards the edge's other face by an
+/// angle `a` with `tan a = tan(a0) (1 - d / w)`, where `a0` is half the
+/// turn between the two faces (the bisector at the edge) and `w` at least
+/// `CONCAVE_ZONE_STACKS` stacks and at least `stack tan(a0)`: so the tops of
+/// the columns along a straight edge stay in order at every height, however
+/// fine the wall is. The edges are taken as chains, split where three
+/// meet or one turns by more than 45 deg; each chain pulls once, from its
+/// nearest point, so a corner where three walls meet leans two ways and a
+/// straight or gently curved edge one; chains shorter than the stack are
+/// left alone, and nothing well past the end of a chain leans (round a
+/// knife edge, past the end of the concave edges at its foot, there is no
+/// other wall). Columns on an edge keep its bisector. Returns the columns set
+/// this way.
+fn concave_lean(
+    wall: &TriSurface,
+    layered: &[bool],
+    fnorm: &[[f64; 3]],
+    vfaces: &[Vec<[f64; 3]>],
+    copy: &[crate::fan::Copy],
+    stack: f64,
+    normals: &mut [[f64; 3]],
+) -> Vec<bool> {
+    let nv = wall.points.len();
+    let mut held = vec![false; nv];
+    let cos_sharp = CONCAVE_ANGLE_DEG.to_radians().cos();
+    let max_lean = CONCAVE_MIN_VISIBILITY.acos();
+    let mut by_edge: crate::HashMap<(u32, u32), Vec<usize>> = crate::HashMap::default();
+    for (t, tri) in wall.tris.iter().enumerate() {
+        for k in 0..3 {
+            let (a, b) = (tri[k], tri[(k + 1) % 3]);
+            by_edge.entry((a.min(b), a.max(b))).or_default().push(t);
+        }
+    }
+    // The edges: ends, tan of the lean at them, reach.
+    let mut edges: Vec<([f64; 3], [f64; 3], f64, f64)> = Vec::new();
+    let mut ends: Vec<(u32, u32)> = Vec::new();
+    for (&(a, b), ts) in &by_edge {
+        if ts.len() != 2 || !layered[ts[0]] || !layered[ts[1]] {
+            continue;
+        }
+        let (n0, n1) = (fnorm[ts[0]], fnorm[ts[1]]);
+        if norm(n0) == 0.0 || norm(n1) == 0.0 || dot(n0, n1) > cos_sharp {
+            continue;
+        }
+        let far = *wall.tris[ts[1]].iter().find(|&&x| x != a && x != b).unwrap();
+        if dot(n0, sub(wall.points[far as usize], wall.points[a as usize])) <= 0.0 {
+            continue;
+        }
+        let lean = (0.5 * dot(n0, n1).clamp(-1.0, 1.0).acos()).min(max_lean);
+        let tan0 = lean.tan();
+        let reach = stack * CONCAVE_ZONE_STACKS.max(1.05 * tan0);
+        edges.push((wall.points[a as usize], wall.points[b as usize], tan0, reach));
+        ends.push((a, b));
+    }
+    if edges.is_empty() {
+        return held;
+    }
+    // Chains: edges joined at vertices where exactly two meet, turning by
+    // less than 45 deg.
+    let mut at: crate::HashMap<u32, Vec<usize>> = crate::HashMap::default();
+    for (i, &(a, b)) in ends.iter().enumerate() {
+        at.entry(a).or_default().push(i);
+        at.entry(b).or_default().push(i);
+    }
+    let dir = |i: usize| normalize(sub(edges[i].1, edges[i].0)).unwrap_or([0.0; 3]);
+    let mut chain = vec![usize::MAX; edges.len()];
+    let mut n_chains = 0;
+    for start in 0..edges.len() {
+        if chain[start] != usize::MAX {
+            continue;
+        }
+        chain[start] = n_chains;
+        let mut stack = vec![start];
+        while let Some(i) = stack.pop() {
+            for v in [ends[i].0, ends[i].1] {
+                let here = &at[&v];
+                if here.len() != 2 {
+                    continue;
+                }
+                let j = if here[0] == i { here[1] } else { here[0] };
+                if chain[j] == usize::MAX && dot(dir(i), dir(j)).abs() > std::f64::consts::FRAC_1_SQRT_2 {
+                    chain[j] = n_chains;
+                    stack.push(j);
+                }
+            }
+        }
+        n_chains += 1;
+    }
+    // A chain shorter than the stack is no edge to lean from but a crease
+    // the remesher left (a tip of many thin triangles): its columns are
+    // smoothed as any others.
+    let mut length = vec![0.0; n_chains];
+    for (i, e) in edges.iter().enumerate() {
+        length[chain[i]] += norm(sub(e.1, e.0));
+    }
+    let keep: Vec<usize> = (0..edges.len()).filter(|&i| length[chain[i]] >= stack).collect();
+    // The ends of each piece that are ends of its chain: past them there
+    // is no other wall to lean from (a corner's other chains pull for
+    // themselves).
+    let chain_end = |i: usize, v: u32| at[&v].iter().filter(|&&j| chain[j] == chain[i]).count() < 2;
+    let open: Vec<[bool; 2]> = keep.iter().map(|&i| [chain_end(i, ends[i].0), chain_end(i, ends[i].1)]).collect();
+    let edges: Vec<_> = keep.iter().map(|&i| edges[i]).collect();
+    let chain: Vec<usize> = keep.iter().map(|&i| chain[i]).collect();
+    for &i in &keep {
+        held[ends[i].0 as usize] = true;
+        held[ends[i].1 as usize] = true;
+    }
+    if edges.is_empty() {
+        return held;
+    }
+    // A grid of cells as big as the longest reach, holding every edge that
+    // comes within reach of a cell.
+    let cell = edges.iter().map(|e| e.3).fold(0.0, f64::max);
+    let key = |p: [f64; 3]| p.map(|x| (x / cell).floor() as i64);
+    let mut grid: crate::HashMap<[i64; 3], Vec<usize>> = crate::HashMap::default();
+    for (i, &(a, b, _, reach)) in edges.iter().enumerate() {
+        let lo = key([0, 1, 2].map(|k| a[k].min(b[k]) - reach));
+        let hi = key([0, 1, 2].map(|k| a[k].max(b[k]) + reach));
+        for x in lo[0]..=hi[0] {
+            for y in lo[1]..=hi[1] {
+                for z in lo[2]..=hi[2] {
+                    grid.entry([x, y, z]).or_default().push(i);
+                }
+            }
+        }
+    }
+    for v in 0..nv {
+        if vfaces[v].is_empty() || copy[v] != crate::fan::Copy::Wall {
+            continue;
+        }
+        let p = wall.points[v];
+        let n = normals[v];
+        let Some(list) = grid.get(&key(p)) else { continue };
+        // Per chain, the nearest piece: (distance, tan of the lean,
+        // direction away from the edge).
+        let mut nearest: crate::HashMap<usize, (f64, f64, [f64; 3])> = crate::HashMap::default();
+        for &i in list {
+            let (a, b, tan0, reach) = edges[i];
+            let ab = sub(b, a);
+            let len2 = dot(ab, ab).max(1e-300);
+            let t = dot(sub(p, a), ab) / len2;
+            // Past an open end only just (a wall meeting the end at a
+            // hair over 90 deg), not round it.
+            let past = (if t < 0.0 { -t } else { t - 1.0 }).max(0.0) * len2.sqrt();
+            let beside = norm(sub(p, add(a, scale(ab, t))));
+            if past > PAST_END * beside && ((t < 0.0 && open[i][0]) || (t > 1.0 && open[i][1])) {
+                continue;
+            }
+            let r = sub(p, add(a, scale(ab, t.clamp(0.0, 1.0))));
+            let d = norm(r);
+            if d >= reach {
+                continue;
+            }
+            // On the chain: it does not pull (the bisector is kept).
+            let away = if d <= 1e-9 * reach { None } else { normalize(sub(r, scale(n, dot(r, n)))) };
+            let Some(away) = away else {
+                nearest.insert(chain[i], (0.0, 0.0, [0.0; 3]));
+                continue;
+            };
+            let e = nearest.entry(chain[i]).or_insert((f64::INFINITY, 0.0, away));
+            if d < e.0 {
+                *e = (d, tan0 * (1.0 - d / reach), away);
+            }
+        }
+        // Strongest first; two chains pulling the same way count once.
+        let mut pulls: Vec<(f64, [f64; 3])> = nearest.values().filter(|e| e.1 > 0.0).map(|&(_, w, u)| (w, u)).collect();
+        if pulls.is_empty() {
+            continue;
+        }
+        pulls.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap());
+        let mut taken: Vec<(f64, [f64; 3])> = Vec::new();
+        for (w, away) in pulls {
+            if taken.iter().all(|&(_, u)| dot(u, away) < 0.7) {
+                taken.push((w, away));
+            }
+        }
+        let lean = taken.iter().fold([0.0; 3], |s, &(w, u)| add(s, scale(u, w)));
+        // As much of it as the faces round v can see.
+        let floor = (SMOOTH_KEEP * visibility(n, &vfaces[v])).min(CONCAVE_MIN_VISIBILITY).max(MIN_VISIBILITY);
+        let mut f = 1.0;
+        while f > 0.01 {
+            if let Some(d) = normalize(add(n, scale(lean, f))) {
+                if visibility(d, &vfaces[v]) >= floor {
+                    normals[v] = d;
+                    held[v] = true;
+                    break;
+                }
+            }
+            f *= 0.75;
+        }
+    }
+    held
+}
+
+/// How far past the open end of a concave edge a column still leans away
+/// from it, against how far it is to the side: tan 30 deg.
+const PAST_END: f64 = 0.577;
+
 /// Spherical interpolation between unit vectors `a` and `b`.
 fn slerp(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
     let ang = dot(a, b).clamp(-1.0, 1.0).acos();
@@ -1007,12 +1207,24 @@ pub fn grow_on_scaled(
     //    other. Inside that zone the smoothed normal may tilt until the
     //    worst adjacent face sees it at CONCAVE_MIN_VISIBILITY; elsewhere it
     //    keeps SMOOTH_KEEP of the vertex's own visibility.
-    let zone = concave_zone(wall, &fnorm, CONCAVE_ZONE_STACKS * spec.heights()[spec.layers as usize]);
+    //    Next to concave edges between layered faces the lean is not left
+    //    to smoothing (ten passes reach three triangles, a fraction of the
+    //    stack on a fine wall, and columns that turn that fast cross): it
+    //    is set from the distance to the edge (`concave_lean`), and those
+    //    columns are held while the others are smoothed.
+    let stack = spec.heights()[spec.layers as usize];
+    let zone = concave_zone(wall, &fnorm, CONCAVE_ZONE_STACKS * stack);
     report.n_concave_zone = zone.iter().filter(|&&z| z).count();
+    let held = concave_lean(wall, layered, &fnorm, &vfaces, &split.copy, stack, &mut normals);
+    for v in 0..nv {
+        if held[v] {
+            normals[v] = in_plane(v, normals[v]);
+        }
+    }
     for _ in 0..SMOOTH_ITERATIONS {
         let old = normals.clone();
         for v in 0..nv {
-            if vnb[v].is_empty() {
+            if vnb[v].is_empty() || held[v] {
                 continue;
             }
             let mut s = old[v];
@@ -1532,19 +1744,12 @@ mod tests {
         assert!(crate::check::check(&layer_mesh(&layers)).is_ok());
     }
 
-    #[test]
-    fn a_small_unlayered_inlet_makes_room_without_folds() {
-        // Flow inside a channel, a four-sided prism, whose slanted end (the
-        // inlet, 73 and 107 deg to its sides) has no layers: every border
-        // of it carries sliding columns, and the stack is a sixth of its
-        // width, so it shrinks to a rounded quadrilateral. Its vertices
-        // must neither fold nor land on each other (two points at one
-        // place stop the gap fill). Before the inlet was laid out afresh
-        // where folded, 111 triangles stayed folded here. (With a stack of
-        // a third of its width some still do: the stack is compressed
-        // towards the corners, and the outline of the column tops comes
-        // out far from convex.)
-        let poly = [[0.0, 0.0], [4.0, 0.0], [4.3, 1.0], [0.0, 1.0]];
+    /// Flow inside a channel 4 long, 1 wide and 1.25 high, a four-sided
+    /// prism whose end at x = 4 is slanted by `slant` across its width: the
+    /// wall remeshed at `size`, turned to face the fluid, with its parts
+    /// (0 the sides, 1 the slanted end).
+    fn channel(slant: f64, size: f64) -> (TriSurface, Vec<u32>) {
+        let poly = [[0.0, 0.0], [4.0, 0.0], [4.0 + slant, 1.0], [0.0, 1.0]];
         let h = 1.25;
         let mut pts: Vec<[f64; 3]> = Vec::new();
         let mut tris: Vec<[u32; 3]> = Vec::new();
@@ -1564,12 +1769,56 @@ mod tests {
             add([at(k, 0.), at(k + 1, 0.), at(k + 1, h), at(k, h)], if k == 1 { 1 } else { 0 });
         }
         let soup = TriSurface { points: pts, tris };
-        let (mut wall, wparts, rs) = crate::remesh::remesh_parts(&soup, &parts, &RemeshSettings::new(0.045));
+        let (mut wall, parts, rs) = crate::remesh::remesh_parts(&soup, &parts, &RemeshSettings::new(size));
         assert_eq!(rs.folds, 0);
         // The remesher turns the wall outwards; the fluid is inside.
         for t in &mut wall.tris {
             t.swap(1, 2);
         }
+        (wall, parts)
+    }
+
+    #[test]
+    fn concave_edges_keep_the_full_stack_however_fine_the_wall() {
+        // The channel's long edges are concave, 90 deg. Columns next to
+        // them lean away; if the lean comes from smoothing alone it dies
+        // within a few triangles, columns cross, and the compression
+        // squashes the stack along the whole edge (to an eighth of it on a
+        // duct whose wall was eight triangles to a stack).
+        for size in [0.06, 0.025] {
+            let (wall, parts) = channel(0.0, size);
+            let layered: Vec<bool> = parts.iter().map(|&p| p == 0).collect();
+            let spec = LayerSpec { first_height: 0.0134, layers: 7, growth: 1.2, offset: LayerOffset::Face };
+            let (lay, rep) = grow_on(&wall, &spec, &layered);
+            let full = spec.heights()[7];
+            let nv = lay.wall.points.len();
+            // Columns on the floor, within a stack of a long edge, away
+            // from the ends: their tops stand a full stack above the floor.
+            let mut worst = f64::INFINITY;
+            for v in 0..nv {
+                let p = lay.wall.points[v];
+                let near = p[1] < full || p[1] > 1.0 - full;
+                if lay.column[v] && p[2].abs() < 1e-12 && near && p[0] > 0.5 && p[0] < 3.5 {
+                    worst = worst.min(lay.points[7 * nv + v][2] / full);
+                }
+            }
+            assert!(worst > 0.95, "size {size}: a column at the edge stands only {worst:.2} of the stack high\n{rep}");
+        }
+    }
+
+    #[test]
+    fn a_small_unlayered_inlet_makes_room_without_folds() {
+        // Flow inside a channel, a four-sided prism, whose slanted end (the
+        // inlet, 73 and 107 deg to its sides) has no layers: every border
+        // of it carries sliding columns, and the stack is a sixth of its
+        // width, so it shrinks to a rounded quadrilateral. Its vertices
+        // must neither fold nor land on each other (two points at one
+        // place stop the gap fill). Before the inlet was laid out afresh
+        // where folded, 111 triangles stayed folded here. (With a stack of
+        // a third of its width some still do: the stack is compressed
+        // towards the corners, and the outline of the column tops comes
+        // out far from convex.)
+        let (wall, wparts) = channel(0.3, 0.045);
         let layered: Vec<bool> = wparts.iter().map(|&p| p == 0).collect();
         let spec = LayerSpec { first_height: 0.0134, layers: 7, growth: 1.2, offset: LayerOffset::Face };
         let (lay, rep) = grow_on(&wall, &spec, &layered);
