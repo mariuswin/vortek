@@ -182,10 +182,16 @@ impl Service {
                 }
                 self.start(r.id, job);
             }
-            Command::Stop => match &self.running {
-                Some(run) => run.cancel.store(true, Ordering::Relaxed),
-                None => self.reject(r.id, "no job is running"),
-            },
+            Command::Stop => {
+                // A job whose thread has ended is on its way out: its
+                // finished event has gone, and there is nothing to stop any
+                // more. Answer the stopper rather than leaving it waiting.
+                let live = self.running.as_ref().is_some_and(|r| !r.thread.is_finished());
+                match (live, &self.running) {
+                    (true, Some(run)) => run.cancel.store(true, Ordering::Relaxed),
+                    _ => self.reject(r.id, "no job is running"),
+                }
+            }
         }
     }
 
