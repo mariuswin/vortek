@@ -69,12 +69,6 @@ over (`manual`) or switched off (`removed`). The full design
 
 ## Physics
 
-- **Layers from the physics, not the user:** the user chooses wall
-  functions or a wall-resolved approach, nothing else. A first run meshes
-  with few layers and wall functions; its fields and y+ then size the
-  cells and the layer stack of the refined run (the y+ sizing of
-  `vortek refine` is a start), with the counts the literature recommends
-  for each approach.
 - Validate the transient template (`pimpleFoam`) against a reference case.
 - A principled default for inlet turbulence (today 1 % and 1 % of the
   geometry outside, 5 % and 7 % of the smallest extent inside).

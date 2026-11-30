@@ -55,12 +55,10 @@ pub fn plan(case: &vortek_case::Case, bounds: &hexcoremesher::Aabb) -> Result<pi
     });
     let mut options =
         pipeline::Options { first_layer_height: case.mesh.first_layer_height.map(|l| l.0), ..Default::default() };
-    if let Some(n) = case.mesh.layers {
-        options.layers = n;
-    }
-    if let Some(g) = case.mesh.layer_growth {
-        options.growth = g;
-    }
+    let treatment = case.physics.wall_treatment;
+    let (default_layers, default_growth) = treatment.layer_defaults();
+    options.layers = case.mesh.layers.unwrap_or(default_layers);
+    options.growth = case.mesh.layer_growth.unwrap_or(default_growth);
     options.max_cell_size = case.mesh.max_cell_size.map(|l| l.0);
     if let Some(n) = case.mesh.bare_coarsening {
         options.advanced.bare_coarsening = n;
@@ -99,12 +97,9 @@ pub fn mesh_with(
     input.fluid_point = case.domain.fluid_point.map(|p| p.0);
     let options = &mut input.options;
     options.first_layer_height = case.mesh.first_layer_height.map(|l| l.0);
-    if let Some(n) = case.mesh.layers {
-        options.layers = n;
-    }
-    if let Some(g) = case.mesh.layer_growth {
-        options.growth = g;
-    }
+    let (default_layers, default_growth) = case.physics.wall_treatment.layer_defaults();
+    options.layers = case.mesh.layers.unwrap_or(default_layers);
+    options.growth = case.mesh.layer_growth.unwrap_or(default_growth);
     options.max_cell_size = case.mesh.max_cell_size.map(|l| l.0);
     if let Some(n) = case.mesh.bare_coarsening {
         options.advanced.bare_coarsening = n;

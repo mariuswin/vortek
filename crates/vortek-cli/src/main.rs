@@ -71,7 +71,10 @@ enum Command {
         /// How many times more cells to aim for.
         #[arg(long, default_value_t = 2.0)]
         factor: f64,
-        /// Also size the first layer for this y+ from the wall shear.
+        /// Also size the first layer for this y+ from the wall shear, instead
+        /// of the y+ of the case's wall treatment (60 for wall functions, 1
+        /// to resolve the boundary layer), which a refinement sizes it for
+        /// when the case gives no first layer height.
         #[arg(long)]
         yplus: Option<f64>,
         /// Start from uniform flow instead of the old solution.

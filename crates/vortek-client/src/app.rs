@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32, RichText};
 use egui_plot::{Legend, Line, Plot, PlotPoints};
 use toml_edit::{InlineTable, Value};
-use vortek_case::{Around, Boundary, CaseError, CaseFile, Fluid, Inflow, TimeMode, Turbulence};
+use vortek_case::{Around, Boundary, CaseError, CaseFile, Fluid, Inflow, TimeMode, Turbulence, WallTreatment};
 use vortek_protocol::{Command, Connection, Event, GeometryFile, Job, Results, State, Step};
 
 use crate::scene::{Scene, Show};
@@ -46,7 +46,7 @@ struct Field {
 
 const MESH_FIELDS: &[Field] = &[
     Field { keys: &["mesh", "first_layer_height"], label: "First layer", hint: "from the cells", integer: false },
-    Field { keys: &["mesh", "layers"], label: "Layers", hint: "5", integer: true },
+    Field { keys: &["mesh", "layers"], label: "Layers", hint: "wall treatment: 7 or 40", integer: true },
     Field { keys: &["mesh", "layer_growth"], label: "Growth", hint: "1.2", integer: false },
     Field { keys: &["mesh", "max_cell_size"], label: "Largest cell", hint: "1/16 of the domain", integer: false },
     Field { keys: &["mesh", "bare_coarsening"], label: "Coarser bare walls", hint: "by the box", integer: true },
@@ -899,6 +899,7 @@ impl App {
         let Some(p) = &self.file else { return };
         let case = p.case().clone();
         let (mut time, mut turbulence) = (case.physics.time, case.physics.turbulence);
+        let mut wall_treatment = case.physics.wall_treatment;
         let fluid = case.physics.fluid;
         let mut fluid_choice = if fluid == Fluid::AIR {
             "air"
@@ -920,6 +921,18 @@ impl App {
             egui::ComboBox::from_id_salt("turbulence").selected_text(turbulence_name(turbulence)).show_ui(ui, |ui| {
                 for t in [Turbulence::Laminar, Turbulence::KOmegaSst, Turbulence::KEpsilon] {
                     ui.selectable_value(&mut turbulence, t, turbulence_name(t));
+                }
+            });
+            ui.end_row();
+            ui.label("Wall");
+            egui::ComboBox::from_id_salt("wall").selected_text(wall_name(wall_treatment)).show_ui(ui, |ui| {
+                for w in [WallTreatment::WallFunctions, WallTreatment::WallResolved] {
+                    ui.selectable_value(&mut wall_treatment, w, wall_name(w))
+                        .on_hover_text(if w == WallTreatment::WallFunctions {
+                            "Wall functions; the layers reach into the log region, y+ ~ 60"
+                        } else {
+                            "Resolve the boundary layer; y+ ~ 1 at the first layer, 40 of them"
+                        });
                 }
             });
             ui.end_row();
@@ -948,6 +961,8 @@ impl App {
             self.commit("physics", |f| f.set_value(&["physics", "time"], v));
         } else if turbulence != case.physics.turbulence {
             self.commit("physics", |f| f.set_value(&["physics", "turbulence"], turbulence_name(turbulence)));
+        } else if wall_treatment != case.physics.wall_treatment {
+            self.commit("physics", |f| f.set_value(&["physics", "wall_treatment"], wall_name(wall_treatment)));
         } else if fluid_choice != "custom" && (was_custom || (fluid_choice == "air") != (fluid == Fluid::AIR)) {
             self.commit("physics", |f| f.set_value(&["physics", "fluid"], fluid_choice));
         } else if fluid_choice == "custom" && apply_custom && !custom[0].is_empty() && !custom[1].is_empty() {
@@ -1193,6 +1208,14 @@ fn boundary_name(b: &Boundary) -> &'static str {
         Boundary::VelocityInlet { .. } => "velocity-inlet",
         Boundary::PressureOutlet { .. } => "pressure-outlet",
         Boundary::Freestream { .. } => "freestream",
+    }
+}
+
+/// What the file says; also what the combo box shows.
+fn wall_name(w: WallTreatment) -> &'static str {
+    match w {
+        WallTreatment::WallFunctions => "wall-functions",
+        WallTreatment::WallResolved => "wall-resolved",
     }
 }
 

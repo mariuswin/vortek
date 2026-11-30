@@ -142,6 +142,18 @@ fn problems_between_values() {
 }
 
 #[test]
+fn wall_treatment_decides_the_layer_defaults() {
+    let c = case("");
+    assert_eq!(c.physics.wall_treatment, WallTreatment::WallFunctions);
+    assert_eq!(c.physics.wall_treatment.layer_defaults(), (7, 1.2));
+    assert_eq!(c.physics.wall_treatment.yplus(), 60.0);
+    let c = case("[physics]\nwall_treatment = \"wall-resolved\"\n");
+    assert_eq!(c.physics.wall_treatment, WallTreatment::WallResolved);
+    assert_eq!(c.physics.wall_treatment.layer_defaults(), (40, 1.15));
+    assert_eq!(c.physics.wall_treatment.yplus(), 1.0);
+}
+
+#[test]
 fn overrides_are_written_and_read_back() {
     let mut f = CaseFile::parse(AHMED).unwrap();
     f.set_override("system/fvSolution", "relaxationFactors/equations/U", &Override::Set("0.5".into())).unwrap();

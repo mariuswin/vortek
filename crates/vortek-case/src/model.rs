@@ -316,6 +316,42 @@ pub enum Turbulence {
     KEpsilon,
 }
 
+/// How the set-up treats a wall: with wall functions, or resolving the
+/// boundary layer. Decides the wall boundary conditions, and (unless the
+/// case says otherwise) the layer stack: few thick layers that reach into
+/// the log region, or many thin ones through the viscous sublayer.
+/// `first_layer_height` stays size-driven either way; a refinement sizes
+/// it for the treatment's y+ from the first solution's wall shear.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WallTreatment {
+    /// Wall functions; layers reach into the log region, y+ ~ 60.
+    #[default]
+    WallFunctions,
+    /// Resolve the boundary layer; y+ ~ 1 at the first layer.
+    #[serde(rename = "wall-resolved")]
+    WallResolved,
+}
+
+impl WallTreatment {
+    /// The y+ the first layer is sized for by a refinement.
+    pub fn yplus(self) -> f64 {
+        match self {
+            WallTreatment::WallFunctions => 60.0,
+            WallTreatment::WallResolved => 1.0,
+        }
+    }
+
+    /// The layer stack a refinement leaves the case with: how many layers,
+    /// at what growth. What the case says wins.
+    pub fn layer_defaults(self) -> (u32, f64) {
+        match self {
+            WallTreatment::WallFunctions => (7, 1.2),
+            WallTreatment::WallResolved => (40, 1.15),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Physics {
@@ -323,6 +359,9 @@ pub struct Physics {
     pub time: TimeMode,
     #[serde(default)]
     pub turbulence: Turbulence,
+    /// How a wall is treated; also the layer defaults (see [`WallTreatment`]).
+    #[serde(default)]
+    pub wall_treatment: WallTreatment,
     #[serde(default)]
     pub fluid: Fluid,
 }

@@ -15,7 +15,7 @@
 use std::collections::BTreeMap;
 
 use hexcoremesher::Aabb;
-use vortek_case::{Boundary, Case, Inflow, TimeMode, Turbulence};
+use vortek_case::{Boundary, Case, Inflow, TimeMode, Turbulence, WallTreatment};
 use vortek_foam::boundary::Patch;
 use vortek_foam::write::{Dict, foam_file, num, vector};
 
@@ -127,6 +127,10 @@ pub fn files(case: &Case, patches: &[Patch], geometry: &Geometry, cells: Option<
     let reports = forces::references(case, patches, geometry, r.flow, r.speed)?;
     let rho = case.physics.fluid.density;
     let turbulent = case.physics.turbulence != Turbulence::Laminar;
+    // Resolving the boundary layer: no wall functions on nut, and low-Re
+    // ones on k; omega's wall function copes with either, and needs no
+    // y+ of its own.
+    let resolved = case.physics.wall_treatment == WallTreatment::WallResolved;
     let turb = turbulence_fields(case.physics.turbulence);
     let mut out = BTreeMap::new();
 
@@ -210,10 +214,11 @@ pub fn files(case: &Case, patches: &[Patch], geometry: &Geometry, cells: Option<
         ),
     );
     if turbulent {
+        let nut_wall = if resolved { "nutLowReWallFunction" } else { "nutkWallFunction" };
         out.insert(
             "0/nut".into(),
             field("nut", "volScalarField", "[0 2 -1 0 0 0 0]", "0".into(), None, &|b| match b {
-                Bc::Case(Boundary::Wall) => entry(&[t("nutkWallFunction"), ("value", "uniform 0".into())]),
+                Bc::Case(Boundary::Wall) => entry(&[t(nut_wall), ("value", "uniform 0".into())]),
                 Bc::Case(Boundary::Symmetry) => entry(&[t("symmetry")]),
                 _ => entry(&[t("calculated"), ("value", "uniform 0".into())]),
             }),
@@ -230,7 +235,7 @@ pub fn files(case: &Case, patches: &[Patch], geometry: &Geometry, cells: Option<
             "k" => (
                 "[0 2 -2 0 0 0 0]",
                 r.k,
-                "kqRWallFunction",
+                if resolved { "kLowReWallFunction" } else { "kqRWallFunction" },
                 ("turbulentIntensityKineticEnergyInlet", "intensity", r.intensity),
             ),
             "omega" => (
@@ -720,6 +725,17 @@ mod tests {
     }
 
     use vortek_case::Fluid;
+
+    #[test]
+    fn a_resolved_boundary_layer_gets_low_re_walls() {
+        let toml = "[domain]\naround = { factor = 4 }\n[physics]\nwall_treatment = \"wall-resolved\"\n[boundary.box_xmin]\ntype = \"velocity-inlet\"\nvelocity = \"(40 0 0) m/s\"\n[boundary.box_xmax]\ntype = \"pressure-outlet\"\n[boundary.\"box_*\"]\ntype = \"slip\"\n[boundary.\"*\"]\ntype = \"wall\"\n";
+        let patches = [patch("body", "wall", 10), patch("box_xmin", "patch", 4)];
+        let f = generate(toml, &patches);
+        assert_eq!(value(&f, "0/nut", "boundaryField/body/type"), "nutLowReWallFunction");
+        assert_eq!(value(&f, "0/k", "boundaryField/body/type"), "kLowReWallFunction");
+        // Omega's wall function copes with either; it stays.
+        assert_eq!(value(&f, "0/omega", "boundaryField/body/type"), "omegaWallFunction");
+    }
 
     #[test]
     fn laminar_freestream_round_a_sphere() {

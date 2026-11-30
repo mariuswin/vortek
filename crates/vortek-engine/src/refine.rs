@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 
 use hexcoremesher::pipeline::{Observer, Refinement, YPlusSizing};
 use hexcoremesher::refine::{CellSamples, WallShear};
+use vortek_case::Turbulence;
 use vortek_foam::field::{Field, read_field};
 
 use crate::mesh::{MeshSummary, mesh_with};
@@ -222,7 +223,14 @@ pub fn refine(
 
     // 1. What the mesher needs from the solution.
     // Several functions go in one -funcs; of several -func, only the last counts.
-    let funcs = if options.yplus.is_some() {
+    // A y+ from the wall treatment sizes the first layer, unless the case
+    // asks for one itself or the flags say no.
+    let case = project.case();
+    let yplus = options.yplus.or_else(|| {
+        (case.mesh.first_layer_height.is_none() && case.physics.turbulence != Turbulence::Laminar)
+            .then(|| case.physics.wall_treatment.yplus())
+    });
+    let funcs = if yplus.is_some() {
         "(writeCellCentres writeCellVolumes grad(U) wallShearStress)"
     } else {
         "(writeCellCentres writeCellVolumes grad(U))"
@@ -235,7 +243,7 @@ pub fn refine(
     let cells = cell_samples(dir, &time)?;
     let cells_before = cells.volumes.len();
     let source = format!("the solution at {time}");
-    let yplus = match options.yplus {
+    let yplus = match yplus {
         Some(y) => Some(YPlusSizing { yplus: y, shear: wall_shear(project, &time)?, source: source.clone() }),
         None => None,
     };
