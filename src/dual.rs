@@ -415,10 +415,7 @@ pub fn assemble(
         }
         let tet = face_tets[f as usize][0];
         let p = n.map(npos);
-        let mut nn = normalize(cross(sub(p[1], p[0]), sub(p[2], p[0]))).unwrap_or([0.0; 3]);
-        if dot(nn, sub(tet_centre(tet), centroid(&p))) < 0.0 {
-            nn = scale(nn, -1.0);
-        }
+        let nn = normalize(cross(sub(p[1], p[0]), sub(p[2], p[0]))).unwrap_or([0.0; 3]);
         let mut bf = BFace { tet, n_in: nn, core_face: NONE, wall_tri: NONE };
         let vs: Vec<Option<u32>> = n.iter().map(|&x| layer_vertex(x)).collect();
         if let [Some(a), Some(b), Some(c)] = vs[..] {
@@ -436,6 +433,25 @@ pub fn assemble(
                 .iter()
                 .find(|q| cps[1..].iter().all(|p| faces_of_point[p].contains(q)))
                 .ok_or_else(|| format!("a boundary triangle of the gap fill at {at:.4?} lies in no hex core face"))?;
+        }
+        // Which way is in, from what the triangle lies on: a layer top faces
+        // up its columns (the lifted wall triangle, in the wall's order),
+        // a hex face out of its hex. Not from the tet behind it: a tet of
+        // four points on a flat stretch of the layer top lies in that
+        // plane, its centre on the face, and the side it is on is a toss
+        // (the node then looks folded, is split into sectors, and one of
+        // them comes out flat).
+        let reference = if bf.wall_tri != NONE {
+            let tri = wall.tris[bf.wall_tri as usize];
+            let q = tri.map(|v| lpos(nl, v));
+            cross(sub(q[1], q[0]), sub(q[2], q[0]))
+        } else {
+            let poly = &core.faces[bf.core_face as usize];
+            crate::check::face_area(&core.points, poly)
+        };
+        let side = dot(bf.n_in, reference);
+        if side < 0.0 || (side == 0.0 && dot(bf.n_in, sub(tet_centre(tet), centroid(&p))) < 0.0) {
+            bf.n_in = scale(bf.n_in, -1.0);
         }
         bfaces.insert(f, bf);
     }

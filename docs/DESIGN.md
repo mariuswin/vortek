@@ -224,7 +224,11 @@ way). Geometry used to decide it, a face's normal against a tet's
 centroid, and on slivers of four layer-top points nearly in a plane the
 centroid lies all but on its own face: the quads round one node came out
 wound both ways, and the cell did not close (105 of them in a duct with
-leaning layers).
+leaning layers). The same goes for which side of a boundary triangle the
+fill is on: a layer top faces up its columns, a hex face out of its hex.
+From a sliver's centroid the side was a toss, the node looked folded and
+was split into sectors, and one of them came out flat (18 such cells in
+the duct at 2 mm, one of them past the quality pass).
 
 **7. Optimise** (`optimize`). The points the dual created inside the
 transition can move freely without touching any boundary. The optimiser

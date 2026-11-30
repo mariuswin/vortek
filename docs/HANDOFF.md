@@ -181,20 +181,18 @@ volume term in the quality pass, are the two ideas not tried yet.
   slivers on the layer top). The duct now meshes at 5 and 2 mm cells
   with every cell closed (mesh OK but for the pocket below); at 1 mm the
   gap fill and the polyhedra go through with every cell closed too (the
-  quality pass on its million cells took over an hour). Open:
+  quality pass on its million cells took over an hour). After that:
   - The face pyramids that still failed (60 at 5 mm, 56 at 2 mm) were not
     at the duct's 26 deg pocket but at the feet of its two convex vertical
     edges, where they stand on the top and bottom walls; the fan there is
     now opened (DESIGN, step 3). At 5 mm the duct is then clean; the
     pocket itself only has faces over 70 deg non-orthogonality.
-  - At 2 mm 4 faces of one cell still fail: a sector cell of a layer-top
-    node at the crease where the bottom's and a wall's layer tops meet,
-    flat against one of them (volume -4e-26). Merging flat cells into a
-    neighbour was tried four ways (before the quality pass, after it,
-    only inside-out ones, only into a neighbour from whose centre they
-    pass); each fixed 2 mm and broke 5 mm (merged cells the moves would
-    have mended, and the unions failed) or fixed nothing. The place is
-    the dual's sectors at such a crease.
+  - At 2 mm 4 faces of one flat cell failed after that: a node on the
+    layer top split into sectors because the side its boundary triangles
+    face was taken from a sliver's centroid. From topology now; the duct
+    meshes at 5 and 2 mm with no failed face pyramid, and at 1 mm through
+    the polyhedra with every cell closed and none flat. Open: the quality
+    pass takes over an hour on the million cells at 1 mm.
 - **Corners where three layer fans meet** (the car's boxy corners) give
   bent layer cells; most of the layer faces `-allGeometry` still flags.
 - **Big inputs.** The DrivAer wall has 11 million input triangles and the
