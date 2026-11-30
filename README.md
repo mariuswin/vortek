@@ -77,6 +77,18 @@ vortek protocol
 
 [docs/PROTOCOL.md](docs/PROTOCOL.md) lists the commands and events.
 
+AI agents can also have Vortek as their tools, speaking the Model Context
+Protocol on standard input and output:
+
+```
+vortek mcp
+```
+
+They get `open_case`, `edit_case`, `start_job`, `wait_job`, `get_results`
+and the rest as MCP tools; long jobs are waited for with `wait_job`, which
+answers with the job's stage, the latest time step and recent report lines
+while it works.
+
 ## Layout
 
 | path | contents |
@@ -86,6 +98,8 @@ vortek protocol
 | `crates/vortek-engine` | the pipeline: geometry, meshing through the poly-hexcore mesher, the OpenFOAM set-up, keeping hand edits, running the solver |
 | `crates/vortek-protocol` | the protocol between clients and the engine: commands, events, their JSON |
 | `crates/vortek-service` | the engine as a service: one case, commands in, events out |
+| `crates/vortek-server` | `vortek serve`: the service behind a WebSocket, for a browser |
+| `crates/vortek-mcp` | `vortek mcp`: the protocol as tools of the Model Context Protocol, for AI agents |
 | `crates/vortek-cli` | the `vortek` command |
 | `crates/vortek-client` | Vortek Studio, the graphical client (egui and wgpu) |
 | `docs/CASE.md` | the case file: a first case, every setting |

@@ -3823,6 +3823,7 @@ dependencies = [
  "tungstenite",
  "vortek-case",
  "vortek-engine",
+ "vortek-mcp",
  "vortek-protocol",
  "vortek-server",
  "vortek-service",
@@ -3857,6 +3858,16 @@ dependencies = [
 [[package]]
 name = "vortek-foam"
 version = "0.1.0"
+
+[[package]]
+name = "vortek-mcp"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "vortek-protocol",
+ "vortek-service",
+]
 
 [[package]]
 name = "vortek-protocol"

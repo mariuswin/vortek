@@ -10,6 +10,7 @@
 //!     vortek all [dir] [--force]                mesh, set up and run
 //!     vortek protocol [--connect ADDRESS]       the protocol on stdin and stdout
 //!     vortek serve [dir] [--listen ADDR]        serve the cases to a browser
+//!     vortek mcp                                the protocol as MCP tools, for agents
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -116,6 +117,9 @@ enum Command {
         #[arg(long)]
         token: Option<String>,
     },
+    /// Speak the Model Context Protocol on standard input and output, for
+    /// AI agents: the Vortek protocol as their tools.
+    Mcp,
 }
 
 fn main() -> ExitCode {
@@ -128,6 +132,7 @@ fn main() -> ExitCode {
         Command::Protocol { connect: None } => protocol(),
         Command::Protocol { connect: Some(address) } => connect(&address),
         Command::Serve { dir, listen, token } => serve(&dir, listen, token),
+        Command::Mcp => vortek_mcp::serve().map_err(|e| fail(format!("mcp: {e}"))),
         Command::Refine { dir, factor, yplus, no_map, no_run } => {
             do_refine(&dir, factor, yplus, !no_map).and_then(|()| if no_run { Ok(()) } else { do_run(&dir) })
         }

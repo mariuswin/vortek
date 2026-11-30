@@ -66,11 +66,15 @@ over (`manual`) or switched off (`removed`). The full design
 - **Several rounds of refinement** with their forces side by side.
 - **Studio in the browser:** the WebAssembly build, connecting to
   `vortek serve`.
-- **An MCP server on the protocol,** so AI agents can drive cases with
-  the same commands (today they can use `vortek protocol`).
 
 ## Physics
 
+- **Layers from the physics, not the user:** the user chooses wall
+  functions or a wall-resolved approach, nothing else. A first run meshes
+  with few layers and wall functions; its fields and y+ then size the
+  cells and the layer stack of the refined run (the y+ sizing of
+  `vortek refine` is a start), with the counts the literature recommends
+  for each approach.
 - Validate the transient template (`pimpleFoam`) against a reference case.
 - A principled default for inlet turbulence (today 1 % and 1 % of the
   geometry outside, 5 % and 7 % of the smallest extent inside).

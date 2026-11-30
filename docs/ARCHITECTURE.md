@@ -64,7 +64,8 @@ The crates of this workspace:
 | `vortek-protocol` | The command and event protocol: the types and their JSON, nothing else, so it also compiles to WebAssembly (built; see [PROTOCOL.md](PROTOCOL.md)). |
 | `vortek-service` | The engine as a service (built): one open case, commands in, events out, jobs on their own threads, `case.toml` watched for changes by hand. Studio runs it in the same process; `vortek serve` puts it behind a WebSocket, single user, the self-hosted mode. |
 | `vortek-server` | `vortek serve` (built): the service behind a WebSocket, the cases the folders under the root, the address with a token as with Jupyter. |
-| `vortek-cli` | The `vortek` command (built): `init`, `check`, `mesh`, `setup`, `run`, `all`, `refine`, `report`, `protocol` (on standard input and output, or over a WebSocket with `--connect`), and `serve`. |
+| `vortek-mcp` | `vortek mcp` (built): the protocol as tools of the Model Context Protocol, for AI agents; jobs are waited for with a tool, and their stream is kept in a journal between the calls. |
+| `vortek-cli` | The `vortek` command (built): `init`, `check`, `mesh`, `setup`, `run`, `all`, `refine`, `report`, `protocol` (on standard input and output, or over a WebSocket with `--connect`), `serve`, and `mcp`. |
 | `vortek-client` | Vortek Studio, the egui application (built, native): the geometry in 3D coloured by boundary condition, picking parts to set their conditions, the case's values edited in place, mesh, set-up, run and refinement with live residuals and forces. It talks to the engine only through the protocol, so the WebAssembly build only needs another connection. |
 
 Separate repositories:
@@ -204,7 +205,7 @@ The browser never receives whole volume meshes or fields. The engine extracts wh
 
 ## Command line
 
-`vortek init | check | mesh | setup | run | refine | report | all | protocol | serve`
+`vortek init | check | mesh | setup | run | refine | report | all | protocol | serve | mcp`
 
 The command line works on the same `case.toml`, so a case set up in the client runs headless on a
 cluster. Every command can print JSON for scripts. The command line is its own binary, without

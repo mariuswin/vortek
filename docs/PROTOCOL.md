@@ -3,8 +3,9 @@
 Everything Vortek does goes through one small protocol: commands in, events
 out, as JSON. Vortek Studio speaks it (with the engine in the same process),
 `vortek protocol` speaks it on standard input and output (for scripts and AI
-agents), and `vortek serve` speaks it over a WebSocket (for the browser
-and the hosted service). The types are in `crates/vortek-protocol`.
+agents), `vortek serve` speaks it over a WebSocket (for the browser
+and the hosted service), and `vortek mcp` offers it as tools of the
+Model Context Protocol. The types are in `crates/vortek-protocol`.
 
 Try it:
 
