@@ -300,6 +300,8 @@ pub struct LayerReport {
     pub n_sliding: usize,
     /// Extra columns fanning round convex sharp edges.
     pub n_fan_columns: usize,
+    /// Sharp edges ending on a layered wall (see `fan::Split::junctions`).
+    pub n_junctions: usize,
     /// Unlayered triangles still folded after making room for the layers.
     /// Must be zero.
     pub shrink_folds: usize,
@@ -336,7 +338,11 @@ impl std::fmt::Display for LayerReport {
             self.min_visibility, self.n_invisible, self.max_stretch, self.smoothing_rejected, self.n_concave_zone
         )?;
         if self.n_fan_columns > 0 {
-            writeln!(f, "fan columns round convex sharp edges: {}", self.n_fan_columns)?;
+            write!(f, "fan columns round convex sharp edges: {}", self.n_fan_columns)?;
+            if self.n_junctions > 0 {
+                write!(f, ", {} edges ending on a layered wall opened at their foot", self.n_junctions)?;
+            }
+            writeln!(f)?;
         }
         if self.n_sliding > 0 {
             write!(f, "sliding columns: {}", self.n_sliding)?;
@@ -1134,13 +1140,14 @@ pub fn grow_on_scaled(
     stack_scale: Option<&dyn Fn([f64; 3]) -> f64>,
 ) -> (Layers, LayerReport) {
     let mut report = LayerReport::default();
-    let split = crate::fan::split(input, input_layered);
+    let split = crate::fan::split(input, input_layered, spec.heights()[spec.layers as usize]);
     let wall = &split.wall;
     let layered = &split.layered[..];
     let fan_tri = &split.fan_tri[..];
     let origin = &split.origin_vertex[..];
     let nv = wall.points.len();
     report.n_fan_columns = split.copy.iter().filter(|c| **c != crate::fan::Copy::Wall).count();
+    report.n_junctions = split.junctions;
 
     // Unit face normals and the faces around each vertex. Fan triangles
     // have no area on the wall and take part only where noted.
@@ -1254,13 +1261,50 @@ pub fn grow_on_scaled(
             normals[b as usize] = in_plane(b as usize, slerp(na, nb, 1.0 - cut));
         }
     }
-    // Fan columns turn evenly from one side of their edge to the other.
+    // Fan columns turn evenly from one side of their edge to the other,
+    // round the edge: the parts of the two sides' directions across the
+    // edge turn, the parts along it (a lean away from a wall the edge runs
+    // into, at the foot of a blade) go over linearly. A plain turn from
+    // one side to the other would lose the part across the edge in the
+    // middle of a wide fan whose sides lean alike, and stand its middle
+    // columns up along the edge.
+    // The edge a fan stands on: towards a neighbour along its strip.
+    let mut fan_tris_at: Vec<Vec<usize>> = vec![Vec::new(); nv];
+    for (t, tri) in wall.tris.iter().enumerate() {
+        if fan_tri[t] {
+            for &v in tri {
+                fan_tris_at[v as usize].push(t);
+            }
+        }
+    }
+    let fan_axis = |v: usize| -> Option<[f64; 3]> {
+        fan_tris_at[v].iter().find_map(|&t| {
+            wall.tris[t].iter().find_map(|&u| {
+                let (a, b) = (origin[v] as usize, origin[u as usize] as usize);
+                (a != b).then(|| normalize(sub(wall.points[b], wall.points[a]))).flatten()
+            })
+        })
+    };
     for v in 0..nv {
         match &split.copy[v] {
             crate::fan::Copy::Wall => {}
             crate::fan::Copy::Fan { from, to, t } => {
                 let (a, b) = (normals[*from as usize], normals[*to as usize]);
-                normals[v] = in_plane(v, slerp(a, b, *t));
+                let turned = match fan_axis(v) {
+                    Some(e) => {
+                        let (pa, pb) = (dot(a, e), dot(b, e));
+                        let (ca, cb) = (sub(a, scale(e, pa)), sub(b, scale(e, pb)));
+                        match (normalize(ca), normalize(cb)) {
+                            (Some(ua), Some(ub)) => {
+                                let across = scale(slerp(ua, ub, *t), (1.0 - t) * norm(ca) + t * norm(cb));
+                                normalize(add(across, scale(e, (1.0 - t) * pa + t * pb))).unwrap_or(slerp(a, b, *t))
+                            }
+                            _ => slerp(a, b, *t),
+                        }
+                    }
+                    None => slerp(a, b, *t),
+                };
+                normals[v] = in_plane(v, turned);
             }
             crate::fan::Copy::Cap(sides) => {
                 let s = sides.iter().fold([0.0; 3], |s, &c| add(s, normals[c as usize]));
@@ -1438,6 +1482,30 @@ pub fn grow_on_scaled(
         }
         limit_gradient(&mut sigma);
         points = build(&sigma, &stretch);
+    }
+    // HCM_COLNEAR=x,y,z,r: the columns within r of a point, as they end up.
+    if let Some(q) = std::env::var("HCM_COLNEAR").ok().and_then(|s| {
+        let v: Vec<f64> = s.split(',').filter_map(|x| x.parse().ok()).collect();
+        (v.len() == 4).then(|| ([v[0], v[1], v[2]], v[3]))
+    }) {
+        for v in 0..nv {
+            if column[v] && norm(sub(wall.points[v], q.0)) < q.1 {
+                let tris: Vec<String> = (0..wall.num_tris())
+                    .filter(|&t| wall.tris[t].contains(&(v as u32)))
+                    .map(|t| format!("{}{}{:.2?}", if layered[t] { "" } else { "u" }, if fan_tri[t] { "f" } else { "" }, tri_normal[t]))
+                    .collect();
+                eprintln!(
+                    "COL {v} at {:.5?} {:?} n {:.3?} stretch {:.2} sigma {:.3} slide {} tris {}",
+                    wall.points[v],
+                    split.copy[v],
+                    normals[v],
+                    stretch[v],
+                    sigma[v],
+                    slide[v].is_some(),
+                    tris.join(" ")
+                );
+            }
+        }
     }
     report.min_sigma = sigma.iter().copied().fold(1.0, f64::min);
     report.n_compressed = sigma.iter().filter(|&&s| s < 0.999).count();
@@ -1839,6 +1907,57 @@ mod tests {
                 seen.insert(at, v);
             }
         }
+    }
+
+    #[test]
+    fn a_blade_on_a_layered_plate_gets_full_fans_at_its_foot() {
+        // A blade standing on a floor, both with layers: a prism whose
+        // section is a narrow triangle, a knife edge of 23 deg at x = 0,
+        // on a floor with that triangle cut out (closed off by a short box
+        // underneath). The blade's edges end on a layered wall. The last
+        // vertex of the knife edge used to keep one column for both sides
+        // of the knife and the floor, seen by all three at a grazing angle
+        // (0.2); now its fan opens like one on an unlayered border.
+        let mut pts: Vec<[f64; 3]> = Vec::new();
+        let mut tris: Vec<[u32; 3]> = Vec::new();
+        let mut tri = |t: [[f64; 3]; 3]| {
+            let b = pts.len() as u32;
+            pts.extend(t);
+            tris.push([b, b + 1, b + 2]);
+        };
+        let c = |x: f64, y: f64, z: f64| [x, y, z];
+        let quad = |q: [[f64; 3]; 4], tri: &mut dyn FnMut([[f64; 3]; 3])| {
+            tri([q[0], q[1], q[2]]);
+            tri([q[0], q[2], q[3]]);
+        };
+        let (a, b, cc) = ([0.0, 0.0], [1.0, 0.2], [1.0, -0.2]);
+        let (lo, hi, d) = (-1.5, 2.5, -0.5);
+        let at = |p: [f64; 2], z: f64| c(p[0], p[1], z);
+        // The blade: three sides and a top, out of it.
+        quad([at(b, 0.), at(a, 0.), at(a, 1.), at(b, 1.)], &mut tri);
+        quad([at(cc, 0.), at(b, 0.), at(b, 1.), at(cc, 1.)], &mut tri);
+        quad([at(a, 0.), at(cc, 0.), at(cc, 1.), at(a, 1.)], &mut tri);
+        tri([at(a, 1.), at(cc, 1.), at(b, 1.)]);
+        // The floor round its foot, facing up.
+        let (p1, p2, p3, p4) = ([lo, lo], [hi, lo], [hi, hi], [lo, hi]);
+        for t in [[p1, p2, cc], [p2, b, cc], [p2, p3, b], [p3, p4, b], [p4, a, b], [p4, p1, a], [p1, cc, a]] {
+            tri(t.map(|p| at(p, 0.)));
+        }
+        // The box underneath, closing it off.
+        quad([c(lo, lo, d), c(lo, hi, d), c(hi, hi, d), c(hi, lo, d)], &mut tri);
+        quad([c(lo, lo, 0.), c(lo, lo, d), c(hi, lo, d), c(hi, lo, 0.)], &mut tri);
+        quad([c(hi, lo, 0.), c(hi, lo, d), c(hi, hi, d), c(hi, hi, 0.)], &mut tri);
+        quad([c(hi, hi, 0.), c(hi, hi, d), c(lo, hi, d), c(lo, hi, 0.)], &mut tri);
+        quad([c(lo, hi, 0.), c(lo, hi, d), c(lo, lo, d), c(lo, lo, 0.)], &mut tri);
+        let soup = TriSurface { points: pts, tris };
+        // Welded as it is: the remesher has its own trouble at the knife's
+        // foot (folds), which is not what this is about.
+        let wall = crate::remesh::weld(&soup, 1e-9);
+        let spec = LayerSpec { first_height: 0.01, layers: 4, growth: 1.2, offset: LayerOffset::Face };
+        let (_, rep) = grow_on(&wall, &spec, &vec![true; wall.num_tris()]);
+        assert_eq!(rep.n_junctions, 3, "{rep}");
+        assert_eq!(rep.n_bad_prisms, 0, "{rep}");
+        assert!(rep.min_visibility > 0.4, "{rep}");
     }
 
     #[test]

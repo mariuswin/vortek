@@ -24,7 +24,7 @@
 //!   the unlayered triangles get a fan of their own to close the gap: the
 //!   columns slide along the unlayered part and pull it with them.
 
-use crate::geom::{add, dot, normalize, scale, sub};
+use crate::geom::{add, dot, norm, normalize, scale, sub};
 use crate::stl::TriSurface;
 use crate::HashMap;
 
@@ -72,6 +72,9 @@ pub struct Split {
     /// turn allowed between them). The two sides lean in towards each
     /// other as far as needed.
     pub taper: Vec<(u32, u32, f64)>,
+    /// Ends of sharp edges standing on a layered wall (a blade's foot),
+    /// opened like border ends.
+    pub junctions: usize,
 }
 
 impl Split {
@@ -86,6 +89,7 @@ impl Split {
             partner: vec![u32::MAX; wall.num_tris()],
             copy: vec![Copy::Wall; wall.points.len()],
             taper: Vec::new(),
+            junctions: 0,
         }
     }
 }
@@ -152,7 +156,10 @@ fn slerp_angle(a: [f64; 3], b: [f64; 3]) -> f64 {
 }
 
 /// Open up the convex sharp edges between layered triangles of `wall`.
-pub fn split(wall: &TriSurface, layered: &[bool]) -> Split {
+/// `stack`: the height of the layers. A sharp edge shorter than that
+/// ending on a wall is a crease of the surface rather than a blade, and is
+/// not opened at its foot.
+pub fn split(wall: &TriSurface, layered: &[bool], stack: f64) -> Split {
     let nv = wall.points.len();
     let nt = wall.num_tris();
     let p = |v: u32| wall.points[v as usize];
@@ -195,7 +202,73 @@ pub fn split(wall: &TriSurface, layered: &[bool]) -> Split {
         }
     }
 
+    // A sharp edge that ends on a layered wall across concave edges (a
+    // blade standing on a wall, the edge of a post on a plate) does not end
+    // on a smooth surface: one column cannot serve both sides of the blade
+    // and the wall (it would lean out sideways, seen at a grazing angle by
+    // all three). The wall's triangles at the end are taken out of the
+    // vertex's fan, which so opens like one on the border to an unlayered
+    // part: the end gets a full chain of copies round the blade, and the
+    // wall's triangles go to them with layered wedges between (see the
+    // border vertices below). The wall is what lies beyond the first
+    // concave edge either way round from the blade's edge. A blade's edge
+    // runs on for at least a stack; shorter sharp creases (an iso-surface
+    // round a post's foot) keep the plain end.
+    let concave = |t0: u32, t1: u32, a: u32, b: u32| {
+        let (Some(n0), Some(n1)) = (fnorm[t0 as usize], fnorm[t1 as usize]) else { return false };
+        let far = third(wall.tris[t1 as usize], a, b);
+        dot(n0, n1) < cos_fan && dot(n0, sub(p(far), p(a))) > 0.0
+    };
+    let mut sharp_nb: HashMap<u32, Vec<u32>> = HashMap::default();
+    for &(a, b) in &fan_edge {
+        sharp_nb.entry(a).or_default().push(b);
+        sharp_nb.entry(b).or_default().push(a);
+    }
+    // How far the sharp edge runs on from v towards w.
+    let run = |v: u32, w: u32| {
+        let (mut prev, mut cur, mut length) = (v, w, norm(sub(p(w), p(v))));
+        while let Some(nb) = sharp_nb.get(&cur) {
+            if nb.len() != 2 || length >= stack {
+                break;
+            }
+            let next = if nb[0] == prev { nb[1] } else { nb[0] };
+            length += norm(sub(p(next), p(cur)));
+            (prev, cur) = (cur, next);
+        }
+        length
+    };
+    let mut junction_wall: crate::HashSet<(u32, u32)> = crate::HashSet::default();
+    for v in 0..nv as u32 {
+        let tris = &around[v as usize];
+        let fans: Vec<usize> = (0..tris.len()).filter(|&i| fan_edge.contains(&sorted2(v, tris[i].0))).collect();
+        if fans.len() != 1 || run(v, tris[fans[0]].0) < stack {
+            continue;
+        }
+        let Some((mut ord, true)) = order(tris) else { continue };
+        // From just after the blade's edge round to just before it.
+        let s0 = ord.iter().position(|&i| i == fans[0]).unwrap();
+        ord.rotate_left(s0);
+        let k = ord.len();
+        let bend = |j: usize| {
+            let (x, y) = (tris[ord[j]], tris[ord[j + 1]]);
+            concave(x.2, y.2, v, x.1)
+        };
+        let (Some(first), Some(last)) = ((0..k - 1).find(|&j| bend(j)), (0..k - 1).rev().find(|&j| bend(j))) else {
+            continue;
+        };
+        if first >= last {
+            continue;
+        }
+        for &i in &ord[first + 1..=last] {
+            junction_wall.insert((v, tris[i].2));
+        }
+    }
+    for &(v, t) in &junction_wall {
+        around[v as usize].retain(|&(_, _, u)| u != t);
+    }
+
     let mut out = Split::none(wall, layered);
+    out.junctions = junction_wall.iter().map(|&(v, _)| v).collect::<crate::HashSet<u32>>().len();
     let new_copy = |out: &mut Split, v: u32, kind: Copy| -> u32 {
         out.wall.points.push(wall.points[v as usize]);
         out.origin_vertex.push(v);
@@ -427,13 +500,24 @@ pub fn split(wall: &TriSurface, layered: &[bool]) -> Split {
     // (one neighbour for all of them would have to lie far out to see the
     // whole fan). The unlayered triangles in between go to the copy whose
     // turn it is.
+    let mut junction_wedge: crate::HashSet<u32> = crate::HashSet::default();
     for (v, chain, first_tri, last_tri) in border {
         // Read the triangles as they are now: neighbours may have been
         // split already, and their closing triangles may run to v.
         let first_spoke = at(out.wall.tris[first_tri as usize], chain[0]).0;
         let last_spoke = at(out.wall.tris[last_tri as usize], *chain.last().unwrap()).1;
+        // At the end of a blade on a wall, the wall's triangles stand in
+        // for the unlayered ones (with the wedges closing earlier ends).
+        let junction = junction_wall.iter().any(|&(u, _)| u == v);
         let unl: Vec<(u32, u32, u32)> = (0..out.wall.num_tris())
-            .filter(|&t| !out.layered[t] && out.wall.tris[t].contains(&v))
+            .filter(|&t| {
+                let others = if junction {
+                    junction_wall.contains(&(v, t as u32)) || junction_wedge.contains(&(t as u32))
+                } else {
+                    !out.layered[t]
+                };
+                others && out.wall.tris[t].contains(&v)
+            })
             .map(|t| {
                 let (x, y) = at(out.wall.tris[t], v);
                 (x, y, t as u32)
@@ -481,7 +565,10 @@ pub fn split(wall: &TriSurface, layered: &[bool]) -> Split {
             let origin = out.origin_tri[unl[ord[k.min(ord.len() - 1)]].2 as usize];
             for &(x, y) in closing {
                 let (a, b) = if directed.contains(&(x, y)) { (x, y) } else { (y, x) };
-                push_tri(&mut out, [b, a, spokes[k]], false, origin);
+                if junction {
+                    junction_wedge.insert(out.wall.tris.len() as u32);
+                }
+                push_tri(&mut out, [b, a, spokes[k]], junction, origin);
                 cur -= 1;
             }
             if k < ord.len() {
@@ -574,7 +661,7 @@ mod tests {
     #[test]
     fn cube_opens_into_a_closed_rounded_box() {
         let c = cube();
-        let s = split(&c, &vec![true; c.num_tris()]);
+        let s = split(&c, &vec![true; c.num_tris()], 0.1);
         assert_closed_manifold(&s.wall);
         // Every corner: three sides, a cap centre, and fan copies.
         let caps = s.copy.iter().filter(|k| matches!(k, Copy::Cap(_))).count();
@@ -593,7 +680,7 @@ mod tests {
         let s = crate::stl::read_stl_gz_file(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/reference/geometries/sphere.stl.gz"));
         let Ok((s, _)) = s else { return };
         let s = crate::remesh::weld(&s, 1e-9);
-        let out = split(&s, &vec![true; s.num_tris()]);
+        let out = split(&s, &vec![true; s.num_tris()], 0.1);
         assert_eq!(out.wall.num_tris(), s.num_tris());
         assert!(out.fan_tri.iter().all(|&f| !f));
     }
@@ -609,7 +696,7 @@ mod tests {
         // the y faces.
         let layered: Vec<bool> = (0..c.num_tris()).map(|t| !(4..8).contains(&t)).collect();
         // Quads 2 (y = 0) and 3 (y = 1) are triangles 4..8.
-        let s = split(&c, &layered);
+        let s = split(&c, &layered, 0.1);
         assert_closed_manifold(&s.wall);
         assert!(s.copy.iter().any(|k| matches!(k, Copy::Fan { .. })));
         assert!(s.copy.iter().all(|k| !matches!(k, Copy::Cap(_))));
