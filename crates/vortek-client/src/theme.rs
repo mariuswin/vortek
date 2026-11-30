@@ -8,6 +8,7 @@ pub const ACCENT: Color32 = Color32::from_rgb(54, 197, 214);
 pub const DIM: Color32 = Color32::from_rgb(128, 135, 148);
 pub const ERROR: Color32 = Color32::from_rgb(240, 110, 100);
 pub const GOOD: Color32 = Color32::from_rgb(110, 200, 140);
+pub const WARN: Color32 = Color32::from_rgb(230, 180, 90);
 
 const BG: Color32 = Color32::from_rgb(20, 22, 27);
 const PANEL: Color32 = Color32::from_rgb(24, 26, 32);

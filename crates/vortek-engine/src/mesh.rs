@@ -111,17 +111,13 @@ pub fn mesh_with(
         options.auto_bare_coarsening = false;
     }
 
-    input.layer_parts = match &case.mesh.layers_on {
-        Some(patterns) => {
-            if let Some(p) = patterns.iter().find(|p| !parts.iter().any(|n| glob(p, n))) {
-                return Err(message(format!("layers_on: `{p}` matches no part; the parts are {}", parts.join(", "))));
-            }
-            Some(parts.iter().filter(|n| patterns.iter().any(|p| glob(p, n))).cloned().collect())
-        }
-        None if case.boundaries.is_empty() => None,
-        None => {
-            Some(parts.iter().filter(|n| matches!(case.boundary_for(n), Some((_, Boundary::Wall)))).cloned().collect())
-        }
+    if let Some(p) = case.mesh.layers_on.iter().flatten().find(|p| !parts.iter().any(|n| glob(p, n))) {
+        return Err(message(format!("layers_on: `{p}` matches no part; the parts are {}", parts.join(", "))));
+    }
+    input.layer_parts = if case.mesh.layers_on.is_none() && case.boundaries.is_empty() {
+        None
+    } else {
+        Some(parts.iter().filter(|n| case.has_layers(n)).cloned().collect())
     };
     input.refinement = refinement;
     input.yplus = yplus;

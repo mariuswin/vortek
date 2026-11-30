@@ -174,7 +174,7 @@ fn init(dir: &Path, files: &[PathBuf], around: Option<f64>) -> Result<()> {
             "[domain]\n# Flow round the geometry, in a box {f} times its size, its sides the patches\n# box_xmin ... box_zmax.\naround = {{ factor = {f} }}\n\n"
         );
     }
-    t += "[mesh]\n# first_layer_height = \"1 mm\"      # default: 1/250 of the geometry\n\n";
+    t += "[mesh]\n# first_layer_height = \"1 mm\"      # default: the top layer half the cell at the wall\n# max_cell_size = \"20 mm\"          # default: 1/16 of the domain; finer cells, finer layers\n\n";
     t += "[physics]\ntime = \"steady\"                     # or \"transient\" (then end_time in [run])\nturbulence = \"kOmegaSST\"            # or \"laminar\", \"kEpsilon\"\nfluid = \"air\"                       # or \"water\", or { density = ..., viscosity = ... }\n\n";
     t += "# One table per patch, or per pattern such as \"box_*\". Types: wall, slip,\n# symmetry, velocity-inlet, pressure-outlet, freestream.\n";
     if around.is_some() {
@@ -222,12 +222,17 @@ fn check(dir: &Path) -> Result<()> {
     }
     let bounds = g.surface.bbox().ok_or_else(|| fail("the geometry has no triangles"))?;
     let plan = vortek_engine::mesh::plan(case, &bounds)?;
+    let given =
+        if case.mesh.first_layer_height.is_some() { "" } else { ", half the cell at the wall for the top layer" };
     println!(
-        "geometry {:.4} m across; first layer {:.3e} m\n{}",
+        "geometry {:.4} m across; first layer {:.3e} m{given}\n{}",
         bounds.size(),
         plan.settings.first_layer_height,
         plan.sizing
     );
+    if let Some(w) = plan.warning() {
+        println!("warning: {w}");
+    }
     Ok(())
 }
 

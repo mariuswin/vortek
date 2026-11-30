@@ -245,3 +245,15 @@ fn globs() {
     assert!(glob("in?et", "inlet"));
     assert!(!glob("in?et", "intlet"));
 }
+
+#[test]
+fn layers_go_on_walls_unless_named() {
+    let named = CaseFile::parse(AHMED).unwrap();
+    assert!(named.case().has_layers("body") && named.case().has_layers("stilts"));
+    assert!(!named.case().has_layers("floor"), "a wall, but layers_on leaves it out");
+    let walls = CaseFile::parse(&AHMED.replace("layers_on = [\"body\", \"stilts\"]\n", "")).unwrap();
+    assert!(walls.case().has_layers("floor") && walls.case().has_layers("body"));
+    assert!(!walls.case().has_layers("inlet") && !walls.case().has_layers("tunnel_roof"));
+    let bare = CaseFile::parse("[geometry]\nfiles = [\"a.stl\"]\n").unwrap();
+    assert!(bare.case().has_layers("anything"), "no conditions yet: every part");
+}

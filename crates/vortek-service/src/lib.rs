@@ -265,11 +265,14 @@ impl Service {
                     Some(Ok(plan)) => {
                         let s = &plan.sizing;
                         state.sizes = vec![
+                            ("first layer".into(), plan.settings.first_layer_height),
+                            ("top layer".into(), s.top_layer_height),
                             ("layer stack".into(), s.stack_height),
                             ("cell at the wall".into(), s.wall_cell),
                             ("cell at bare walls".into(), s.bare_cell),
                             ("largest cell".into(), s.coarse_cell),
                         ];
+                        state.sizes_warning = plan.warning();
                     }
                     Some(Err(e)) => state.sizes_problem = Some(e.to_string()),
                     None => state.sizes_problem = Some("the geometry has no triangles".into()),

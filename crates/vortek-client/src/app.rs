@@ -22,7 +22,7 @@ use vortek_case::{Around, Boundary, CaseError, CaseFile, Fluid, Inflow, TimeMode
 use vortek_protocol::{Command, Connection, Event, Job, Results, State, Step};
 
 use crate::scene::{Scene, Show};
-use crate::theme::{self, ACCENT, DIM, ERROR, GOOD};
+use crate::theme::{self, ACCENT, DIM, ERROR, GOOD, WARN};
 use crate::viewport::Viewport;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -47,11 +47,12 @@ const MESH_FIELDS: &[Field] = &[
     Field {
         keys: &["mesh", "first_layer_height"],
         label: "First layer",
-        hint: "1/250 of the geometry",
+        hint: "top layer half the cell at the wall",
         integer: false,
     },
     Field { keys: &["mesh", "layers"], label: "Layers", hint: "5", integer: true },
     Field { keys: &["mesh", "layer_growth"], label: "Growth", hint: "1.2", integer: false },
+    Field { keys: &["mesh", "max_cell_size"], label: "Largest cell", hint: "1/16 of the domain", integer: false },
     Field { keys: &["mesh", "bare_coarsening"], label: "Coarser bare walls", hint: "by the box", integer: true },
 ];
 
@@ -534,6 +535,7 @@ impl App {
         if bc != before {
             bc.dirty = true;
         }
+        self.layers_toggle(ui, &part);
         let simple = matches!(bc.kind.as_str(), "wall" | "slip" | "symmetry");
         let apply = bc.dirty
             && ((simple && bc.kind != before.kind)
@@ -555,6 +557,40 @@ impl App {
             }
         } else {
             self.bc = Some(bc);
+        }
+    }
+
+    /// Whether the part gets prism layers. The default (the walls) is kept
+    /// as long as the choice matches it; otherwise `layers_on` lists the
+    /// parts.
+    fn layers_toggle(&mut self, ui: &mut egui::Ui, part: &str) {
+        let Some(case) = self.file.as_ref().map(|f| f.case().clone()) else { return };
+        let mut on = case.has_layers(part);
+        let tip = "Prism layers on this part. Default: the parts with a wall condition.";
+        if !ui.checkbox(&mut on, "Prism layers").on_hover_text(tip).changed() {
+            return;
+        }
+        let parts = self.parts();
+        let list: Vec<&str> = parts
+            .iter()
+            .filter(|p| if p.as_str() == part { on } else { case.has_layers(p) })
+            .map(|p| p.as_str())
+            .collect();
+        let mut default = case.clone();
+        default.mesh.layers_on = None;
+        let as_default = parts.iter().all(|p| list.contains(&p.as_str()) == default.has_layers(p));
+        let array: toml_edit::Array = list.into_iter().collect();
+        self.commit("layers", |f| {
+            if as_default {
+                f.remove_value(&["mesh", "layers_on"]).map(|_| ())
+            } else {
+                f.set_value(&["mesh", "layers_on"], array)
+            }
+        });
+        if let Some((what, msg)) = &self.error
+            && what == "layers"
+        {
+            ui.label(RichText::new(msg).small().color(ERROR));
         }
     }
 
@@ -612,10 +648,13 @@ impl App {
             egui::Grid::new("sizes").num_columns(2).spacing([10.0, 2.0]).show(ui, |ui| {
                 for (k, v) in &state.sizes {
                     ui.label(RichText::new(k).small().color(DIM));
-                    ui.label(RichText::new(format!("{:.2} mm", v * 1e3)).small().monospace());
+                    ui.label(RichText::new(length(*v)).small().monospace());
                     ui.end_row();
                 }
             });
+            if let Some(w) = &state.sizes_warning {
+                ui.label(RichText::new(w).small().color(WARN));
+            }
         } else if let Some(e) = &state.sizes_problem {
             ui.label(RichText::new(e).small().color(ERROR));
         }
@@ -917,6 +956,17 @@ fn turbulence_name(t: Turbulence) -> &'static str {
         Turbulence::KOmegaSst => "kOmegaSST",
         Turbulence::KEpsilon => "kEpsilon",
     }
+}
+
+/// A length in metres, in mm with three significant digits (m from a
+/// metre up).
+fn length(m: f64) -> String {
+    if m.abs() >= 1.0 {
+        return format!("{m:.3} m");
+    }
+    let mm = m * 1e3;
+    let decimals = if mm == 0.0 { 0 } else { (2 - mm.abs().log10().floor() as i32).max(0) as usize };
+    format!("{mm:.decimals$} mm")
 }
 
 fn thousands(n: usize) -> String {

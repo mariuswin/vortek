@@ -178,6 +178,10 @@ pub struct State {
     pub sizes: Vec<(String, f64)>,
     /// Why there are no sizes, if there are none.
     pub sizes_problem: Option<String>,
+    /// What is off about the sizes, if anything (layers thicker than the
+    /// cells next to them).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sizes_warning: Option<String>,
     /// Cells of the case's mesh, if it has one.
     pub cells: Option<usize>,
     /// The job running, if any.

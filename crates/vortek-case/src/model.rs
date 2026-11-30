@@ -279,14 +279,14 @@ pub enum Mesher {
 pub struct Mesh {
     #[serde(default)]
     pub mesher: Mesher,
-    /// The one size everything else is derived from. Default: 1/250 of
-    /// the geometry, lowered to fit thin fluid.
+    /// Height of the first layer. Default: what makes the top layer half
+    /// the cell at the wall (docs/CASE.md, "How the sizes follow").
     pub first_layer_height: Option<Length>,
     /// Number of prism layers.
     pub layers: Option<u32>,
     /// Height ratio between neighbouring layers.
     pub layer_growth: Option<f64>,
-    /// Parts or patterns with layers. Default: every part of the geometry.
+    /// Parts or patterns with layers. Default: [`Case::has_layers`].
     pub layers_on: Option<Vec<String>>,
     /// The largest cell.
     pub max_cell_size: Option<Length>,
@@ -630,6 +630,17 @@ impl Case {
             return Some((k, b));
         }
         self.boundaries.iter().find(|(k, _)| is_pattern(k) && glob(k, patch)).map(|(k, b)| (k.as_str(), b))
+    }
+
+    /// Does `part` get prism layers? The parts `layers_on` names, or by
+    /// default those with a wall condition; every part while no part has
+    /// a condition yet.
+    pub fn has_layers(&self, part: &str) -> bool {
+        match &self.mesh.layers_on {
+            Some(patterns) => patterns.iter().any(|p| glob(p, part)),
+            None if self.boundaries.is_empty() => true,
+            None => matches!(self.boundary_for(part), Some((_, Boundary::Wall))),
+        }
     }
 
     /// Problems no single value shows: combinations that do not fit.

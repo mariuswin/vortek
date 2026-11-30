@@ -71,7 +71,7 @@ latest saved time; `stop` ends it, and the next `run` goes on again.
 
 | event | fields |
 |---|---|
-| `state` | `dir`, `name`, `revision`, `text` (the `case.toml`), `problem` (why the case cannot be meshed, if so), `parts` (every part a condition can be set on), `sizes` (what the mesher derives, in metres, by name) or `sizes_problem`, `cells` (of the mesh, if any), `job` (running, if any) |
+| `state` | `dir`, `name`, `revision`, `text` (the `case.toml`), `problem` (why the case cannot be meshed, if so), `parts` (every part a condition can be set on), `sizes` (what the mesher derives, in metres, by name) or `sizes_problem`, `sizes_warning` (what is off about them, if anything), `cells` (of the mesh, if any), `job` (running, if any) |
 | `geometry` | `parts`, `points`, `triangles`, `triangle_part`, `domain_box` (lowest and highest corner of the box round the geometry, if any) |
 | `results` | `steps` (time and initial residuals per field), `forces` (per `[forces.<name>]`: `patches`, `summary` with `cd`, `cl`, their means over the last third and the range of Cd, and the history as `columns` and `rows`) |
 | `rejected` | `reason` |

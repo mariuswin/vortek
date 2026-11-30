@@ -100,7 +100,7 @@ closed.
 
 | key | default | meaning |
 |---|---|---|
-| `first_layer_height` | 1/250 of the geometry's largest extent | Height of the first prism layer at the wall. Lowered where the fluid is thin, to at most a twentieth of the distance from the fluid point to the wall. |
+| `first_layer_height` | from the cells: the top layer half the cell at the wall | Height of the first prism layer at the wall. Give it for the y+ you want. |
 | `layers` | 5 | Number of prism layers. |
 | `layer_growth` | 1.2 | Height ratio between neighbouring layers. |
 | `layers_on` | the parts with a wall condition | Parts or patterns that get layers (`["body", "wing*"]`). Without any condition yet: every part. |
@@ -110,27 +110,37 @@ closed.
 
 ### How the sizes follow from each other
 
-Everything is derived from the layers:
+The top layer is `first_layer_height × layer_growth^(layers − 1)` and the
+stack the sum of all layers: with the defaults 2.07 and 7.4 times the
+first layer. The cells next to the layers are hexes of an octree, so their
+size can only be the domain halved some number of times. The two are
+matched so the polyhedra between the top layer and the hexes grade from
+one to the other: the top layer is about half the cell next to it.
 
-- the top layer is `first_layer_height × layer_growth^(layers − 1)`, and
-  the stack the sum of all layers (with the defaults 2.07 and 7.4 times
-  the first layer);
-- the hex cells next to the layers are about twice the top layer, rounded
-  to the nearest octree level, so the polyhedra between the layer top and
-  the hexes grade from one to the other;
-- the wall is remeshed into triangles as wide as those cells, so the layer
-  cells are about twice as wide as the top layer is high;
-- away from the walls the cells double in size every few cells, up to
-  `max_cell_size`.
+**Without `first_layer_height`** the cells come first. The cell at the wall
+is about a sixtieth of the geometry, but not larger than `max_cell_size`,
+rounded to an octree size; the first layer is then chosen so the top layer
+is exactly half of it. In fluid thinner than that (a narrow duct) it is
+halved, with the cells, until the first layer is at most a twentieth of the
+distance from the fluid point to the wall. So `max_cell_size` alone is
+enough to make a mesh finer or coarser, layers included.
+
+**With `first_layer_height`** the layers come first: the cell at the wall is
+twice the top layer, rounded to the nearest octree size (so between 1.4
+and 2.8 times the top layer). `max_cell_size` caps it; set it below the top
+layer and the layer cells are thicker than their neighbours, which `vortek
+check` and Vortek Studio warn about.
+
+Either way the wall is remeshed into triangles as wide as the cell at the
+wall, so the layer cells are about twice as wide as the top layer is high,
+and away from the walls the cells double in size every few cells up to
+`max_cell_size`. `max_cell_size` is rounded down to an octree size too: in
+a 137 mm domain, 1 mm gives cells of 0.54 mm (137/256), as the next size up
+is 1.07 mm.
 
 `vortek check` and the panel in Vortek Studio show the result before
-meshing: the stack, the cell at the wall, the largest cell.
-
-`max_cell_size` caps the hex cells near the wall as well. Set it below
-about twice the top layer and those cells come out smaller than the top
-layer is high: the layer cells are then thicker than their neighbours. To
-make everything finer, lower `first_layer_height` instead, and the cells
-follow.
+meshing: the first and top layer, the stack, the cell at the wall, the
+largest cell.
 
 ## [physics]
 
