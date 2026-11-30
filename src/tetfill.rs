@@ -85,11 +85,15 @@ pub fn gap_boundary(core: &PolyMesh, layers: &Layers, layer_mesh: &PolyMesh) -> 
     add_faces(layer_mesh, PATCH_TOP, MARK_LAYER, &mut layer_id, &mut b);
     // Walls without layers bound the gap directly. They start at the top of
     // the columns next to them, so they use the top-level layer points (for
-    // vertices without a column those are the wall points).
+    // vertices without a column those are the wall points). The zero-area
+    // fan triangles along them are left out: they join columns whose feet
+    // stand at the same place, so their corners are distinct points at one
+    // place, and the tet mesher takes no duplicate points. They bound
+    // nothing anyway; the real triangles beside them carry the wall.
     let nv = layers.wall.points.len() as u32;
     let top = layers.n_layers as u32 * nv;
     for (t, tri) in layers.wall.tris.iter().enumerate() {
-        if layers.layered[t] {
+        if layers.layered[t] || layers.fan_tri[t] {
             continue;
         }
         let facet = tri
