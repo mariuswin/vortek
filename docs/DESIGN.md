@@ -168,6 +168,19 @@ edge ends on a smooth surface the fan narrows down to the last vertex,
 over a few vertices (at most 40° of turn per vertex away from the end), and
 where it ends on a part without layers (a wing on a symmetry plane) the
 columns slide along that part and zero-area triangles close the gap there.
+Where it ends on a layered wall across concave edges (a blade standing on a
+wall, a post on a plate) it does not end on a smooth surface at all: the
+last vertex kept one column for both sides of the blade and the wall, seen
+by all three at a grazing angle, and the cells round it failed the face
+pyramid test (all 60 of a duct's at 5 mm cells). There the wall's
+triangles are taken out of the last vertex's fan, which so opens like one
+on a part without layers: a full fan round the blade, and the wall's
+triangles on its copies, with layered wedges between. A fan's columns turn
+round its edge: the parts of the sides' directions across the edge turn,
+the parts along it (the lean away from the wall at the blade's foot) go
+over linearly. A plain turn from one side to the other, both leaning away
+from the wall alike, stood the middle columns of a wide fan almost upright
+on the wall.
 
 **4. Build the hex core** (`octree`, `orthotree`, `classify`). A linear
 octree, keyed by the Morton code of each cell's corner plus its level.

@@ -867,10 +867,16 @@ fn diagnose(mesh: &PolyMesh, drep: &dual::DualReport, q: &check::Quality, skippe
             *by.entry(format!("{}-{}", kind(mesh.owner[f]), n)).or_insert(0) += 1;
         }
         obs.log(&format!("bad faces (pyramid or > 70 deg) by cells: {by:?}"));
-        if std::env::var("HCM_LBAD").is_ok() {
+        if let Ok(which) = std::env::var("HCM_LBAD") {
+            // `pyramids`: every face that fails the pyramid test; else the
+            // first 40 bad or skewed faces.
             let mut bad: Vec<usize> = bad.clone();
             bad.extend(&q.skew_faces);
-            for &f in bad.iter().take(40) {
+            if which == "pyramids" {
+                bad = q.bad_pyramid_faces.clone();
+            }
+            let take = if which == "pyramids" { bad.len() } else { 40 };
+            for &f in bad.iter().take(take) {
                 if f >= mesh.neighbour.len() {
                     continue;
                 }

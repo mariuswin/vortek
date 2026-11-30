@@ -82,7 +82,7 @@ volume term in the quality pass, are the two ideas not tried yet.
 - **The stress test** (`examples/stress.rs`, `tools/stress.sh`, README
   "Stress test"). 2026-11-29, with the concave lean and the windings from
   topology: 25 of 36 pass `checkMesh`, against 18 the same day before
-  them; the seven that changed had open cells (OpenFOAM's check) or a
+  them (26 with the fans opened at a blade's foot, s1_015_slot too); the seven that changed had open cells (OpenFOAM's check) or a
   few failed face pyramids at concave edges. `tools/stress.sh` wrote the
   meshes where it did not look for them and called every case a check
   failure; it writes them under `tests/output/stress/` again. Earlier,
@@ -182,10 +182,19 @@ volume term in the quality pass, are the two ideas not tried yet.
   with every cell closed (mesh OK but for the pocket below); at 1 mm the
   gap fill and the polyhedra go through with every cell closed too (the
   quality pass on its million cells took over an hour). Open:
-  - an acute concave edge in the duct (a 26 deg pocket): the layers are
-    squashed to almost nothing and about 60 face pyramids fail along the
-    whole edge; "layers that terminate in tight concave corners" (above)
-    is the answer there too.
+  - The face pyramids that still failed (60 at 5 mm, 56 at 2 mm) were not
+    at the duct's 26 deg pocket but at the feet of its two convex vertical
+    edges, where they stand on the top and bottom walls; the fan there is
+    now opened (DESIGN, step 3). At 5 mm the duct is then clean; the
+    pocket itself only has faces over 70 deg non-orthogonality.
+  - At 2 mm 4 faces of one cell still fail: a sector cell of a layer-top
+    node at the crease where the bottom's and a wall's layer tops meet,
+    flat against one of them (volume -4e-26). Merging flat cells into a
+    neighbour was tried four ways (before the quality pass, after it,
+    only inside-out ones, only into a neighbour from whose centre they
+    pass); each fixed 2 mm and broke 5 mm (merged cells the moves would
+    have mended, and the unions failed) or fixed nothing. The place is
+    the dual's sectors at such a crease.
 - **Corners where three layer fans meet** (the car's boxy corners) give
   bent layer cells; most of the layer faces `-allGeometry` still flags.
 - **Big inputs.** The DrivAer wall has 11 million input triangles and the
