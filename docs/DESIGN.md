@@ -391,6 +391,12 @@ height, then the size of the first core cell (twice the top layer, rounded
 to an octree level), the wall triangle size and the carving distance. The
 derived values are printed so you can see them, but you do not have to
 pick them. The knobs that rarely need touching live in `settings::Advanced`.
+When the first layer height is not given either, it is chosen the other way
+round: a cell size from about 1/250 of the body (or from `max_cell_size`,
+when that is smaller), rounded to its octree level, and then the first layer
+so that the top layer is exactly half that cell. A given first layer height
+is kept as it is; if `max_cell_size` makes the cells at the wall smaller
+than its top layer, the plan warns.
 
 **Quality is measured the way the solver will see it.** Non-orthogonality
 and skewness decide whether a case runs, so every stage reports them, using

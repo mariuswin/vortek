@@ -172,9 +172,10 @@ up with holes here as well.
 ### Your own geometry
 
 Give it a path instead of a name, and optionally the first layer height
-(otherwise it uses 1/250 of the body size, but never more than a
-twentieth of how far the fluid point it finds is from the wall, so the
-layers fit even in a thin body):
+(otherwise it uses about 1/250 of the body size, adjusted so that the top
+layer is half the cell next to it, but never more than a twentieth of how
+far the fluid point it finds is from the wall, so the layers fit even in a
+thin body):
 
 ```
 cargo run --release --example mesh -- path/to/body.stl 0.001

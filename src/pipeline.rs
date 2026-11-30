@@ -259,6 +259,21 @@ pub struct Plan {
     pub first_clamped_from: Option<f64>,
 }
 
+impl Plan {
+    /// What is off about the sizes, if anything: layers whose top is
+    /// thicker than the cells next to it, which happens when a given first
+    /// layer height meets a smaller `max_cell_size`.
+    pub fn warning(&self) -> Option<String> {
+        let (top, cell) = (self.sizing.top_layer_height, self.sizing.wall_cell);
+        (top > cell).then(|| {
+            format!(
+                "the top layer ({top:.3e}) is thicker than the cells next to it ({cell:.3e}); \
+                 lower the first layer height or the number of layers, or allow larger cells"
+            )
+        })
+    }
+}
+
 /// The settings and derived sizes the mesher would use for a surface with
 /// this bounding box. `clearance`, the distance from the fluid point to
 /// the wall, lowers the default first layer height as [`mesh`] does; with
@@ -298,18 +313,31 @@ fn plan_in(
     let default = body.size() / 250.0;
     let mut first = options.first_layer_height.unwrap_or(default);
     let mut first_clamped_from = None;
-    if options.first_layer_height.is_none() {
-        let fits = clearance / 20.0;
-        if first > fits {
-            first = fits;
-            first_clamped_from = Some(default);
-        }
+    let fits = clearance / 20.0;
+    if options.first_layer_height.is_none() && first > fits {
+        first = fits;
+        first_clamped_from = Some(default);
     }
     let mut settings = MeshSettings::new(first);
     settings.layers = options.layers;
     settings.growth = options.growth;
     settings.max_cell_size = options.max_cell_size;
     settings.advanced = options.advanced.clone();
+    // A first layer nobody asked for follows the cells: the top layer is
+    // made exactly transition_ratio of the cell next to it, whatever level
+    // the rounding or max_cell_size put that cell on. Halved, a level
+    // finer, while it does not fit the fluid.
+    if options.first_layer_height.is_none() {
+        let cell = Sizing::derive(&settings, domain.size())?.wall_cell;
+        let per_top = settings.growth.powi(settings.layers as i32 - 1);
+        let mut h1 = settings.advanced.transition_ratio * cell / per_top;
+        if fits > 0.0 {
+            while h1 > fits {
+                h1 *= 0.5;
+            }
+        }
+        settings.first_layer_height = h1;
+    }
     // The box round the body need not be as fine as the body: as coarse as
     // about a sixteenth of its smallest side, unless asked otherwise.
     if let (Some((lo, hi)), true) = (corners, options.auto_bare_coarsening) {
@@ -951,16 +979,37 @@ mod tests {
     fn plan_derives_sizes_without_a_mesh() {
         let body = Aabb::new([0.0; 3], [1.0; 3]);
         let p = plan(&body, None, &Options::default(), None).unwrap();
-        assert_eq!(p.settings.first_layer_height, 1.0 / 250.0);
-        assert!(p.first_clamped_from.is_none());
+        // About 1/250 of the body, made to fit the cells: the top layer is
+        // half the cell at the wall.
+        let h1 = p.settings.first_layer_height;
+        assert!(h1 > 0.7 / 250.0 && h1 < 1.42 / 250.0, "{h1}");
+        assert!((p.sizing.top_layer_height / p.sizing.wall_cell - 0.5).abs() < 1e-12);
+        assert!(p.first_clamped_from.is_none() && p.warning().is_none());
         assert!(p.sizing.wall_cell > 0.0 && p.sizing.wall_cell < p.domain.size());
 
         // Thin fluid lowers the default first layer, not a given one.
         let p = plan(&body, None, &Options::default(), Some(0.02)).unwrap();
-        assert_eq!(p.settings.first_layer_height, 0.001);
+        assert!(p.settings.first_layer_height <= 0.001);
+        assert!((p.sizing.top_layer_height / p.sizing.wall_cell - 0.5).abs() < 1e-12);
         assert_eq!(p.first_clamped_from, Some(1.0 / 250.0));
         let given = Options { first_layer_height: Some(0.003), ..Options::default() };
         assert_eq!(plan(&body, None, &given, Some(0.02)).unwrap().settings.first_layer_height, 0.003);
+    }
+
+    #[test]
+    fn layers_follow_smaller_cells_unless_given() {
+        let body = Aabb::new([0.0; 3], [1.0; 3]);
+        // Cells far below what the default layers would want.
+        let fine = Options { max_cell_size: Some(0.005), ..Options::default() };
+        let p = plan(&body, None, &fine, None).unwrap();
+        assert!(p.sizing.wall_cell <= 0.005);
+        assert!((p.sizing.top_layer_height / p.sizing.wall_cell - 0.5).abs() < 1e-12);
+        assert!(p.warning().is_none());
+        // A given first layer stays, and is warned about.
+        let given = Options { first_layer_height: Some(0.004), ..fine };
+        let p = plan(&body, None, &given, None).unwrap();
+        assert_eq!(p.settings.first_layer_height, 0.004);
+        assert!(p.warning().is_some());
     }
 
     #[test]
