@@ -159,7 +159,7 @@ fn init(dir: &Path, files: &[PathBuf], around: Option<f64>) -> Result<()> {
     let parts = vortek_engine::init::init(dir, &new, around)?;
     println!("wrote {} with the patches {}", dir.join(vortek_engine::CASE_FILE).display(), parts.join(", "));
     if around.is_none() {
-        println!("the flow is inside the geometry: set the inlets and outlets in case.toml");
+        println!("the flow is inside the geometry: check the inlets and outlets in case.toml");
     }
     Ok(())
 }

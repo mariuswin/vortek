@@ -20,7 +20,7 @@ pub fn init(dir: &Path, files: &[NewFile], around: Option<f64>) -> Result<Vec<St
         return Err(message("a case needs at least one geometry file"));
     }
     if let Some(f) = around
-        && !(f > 1.0)
+        && (f.is_nan() || f <= 1.0)
     {
         return Err(message(format!("the box round the geometry has to be larger than it, not {f} times its size")));
     }
@@ -100,8 +100,17 @@ fn template(files: &[&str], parts: &[String], around: Option<f64>) -> String {
     if around.is_some() {
         t += "[boundary.box_xmin]\ntype = \"velocity-inlet\"\nvelocity = \"(10 0 0) m/s\"\n\n[boundary.box_xmax]\ntype = \"pressure-outlet\"\n\n[boundary.\"box_*\"]\ntype = \"slip\"\n\n";
     }
+    // Walls, but for what is named like an inlet or an outlet.
     for p in parts {
-        t += &format!("[boundary.{}]\ntype = \"wall\"\n\n", toml_key(p));
+        let name = p.to_lowercase();
+        t += &format!("[boundary.{}]\n", toml_key(p));
+        if name.contains("inlet") || name.contains("inflow") {
+            t += "type = \"velocity-inlet\"\nvelocity = \"1 m/s\"                  # guessed from the name: set the real speed\n\n";
+        } else if name.contains("outlet") || name.contains("outflow") {
+            t += "type = \"pressure-outlet\"\n\n";
+        } else {
+            t += "type = \"wall\"\n\n";
+        }
     }
     t += "[run]\niterations = 1000\n";
     t
@@ -146,6 +155,8 @@ mod tests {
         for p in &parts {
             assert!(case.boundary_for(p).is_some(), "{p} has a condition");
         }
+        assert!(matches!(case.boundary_for("inlet"), Some((_, vortek_case::Boundary::VelocityInlet { .. }))));
+        assert!(matches!(case.boundary_for(&parts[1]), Some((_, vortek_case::Boundary::Wall))), "{parts:?}");
         // Not twice.
         assert!(init(&dir, &[NewFile { name: "duct.stl".into(), data: DUCT.as_bytes().to_vec() }], None).is_err());
         let _ = std::fs::remove_dir_all(&dir);

@@ -7,6 +7,15 @@ Studio: comments and layout are kept either way.
 
 ## A first case
 
+In Vortek Studio: **New case**, add the STL files (or drop them on the
+window), say whether the flow is inside the geometry or round it, **Create
+case**. Click the parts to set their conditions, then **Mesh**, **Set up**,
+**Run**. Studio opens on the folder it is given (`vortek-studio mycase`),
+and offers a new case there if it has none; **Open case** switches to
+another.
+
+On the command line:
+
 ```
 vortek init mycase body.stl --around 4
 ```
@@ -18,7 +27,9 @@ manifold: the STL is then the closed fluid volume, its inlets and outlets
 solids of their own).
 
 Every solid of the STL is a part, and every part a patch that needs a
-condition. Then:
+condition. A new case makes them walls, but for parts named like an inlet
+(`inlet`, `inflow`), which become velocity inlets at 1 m/s to be set, and
+like an outlet (`outlet`, `outflow`), which become pressure outlets. Then:
 
 ```
 vortek check mycase    # the patches, their conditions, the sizes the mesher derives
@@ -26,10 +37,7 @@ vortek all mycase      # mesh, set up and run
 vortek report mycase   # forces, if [forces] asks for them
 ```
 
-or `vortek mesh`, `vortek setup` and `vortek run` one by one, or open the
-case in Vortek Studio (`vortek-studio mycase`), which shows the parts in
-3D, sets their conditions by clicking them, and meshes, sets up and runs
-from its top bar. The results stay in the case: open `case.foam` in
+or `vortek mesh`, `vortek setup` and `vortek run` one by one. The results stay in the case: open `case.foam` in
 ParaView (Case Type "Decomposed Case" after a parallel run).
 
 A complete case for a car in a box:

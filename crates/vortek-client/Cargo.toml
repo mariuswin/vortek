@@ -27,6 +27,8 @@ glam = "0.34.3"
 # eframe leaves wgpu without backends; its defaults bring Vulkan, OpenGL, Metal, DirectX 12 and WebGPU.
 wgpu = "27.0.1"
 toml_edit = "0.25"
+# Native file dialogs (on Linux through the desktop portal).
+rfd = "0.18"
 
 [dev-dependencies]
 egui_kittest = { version = "0.33.3", features = ["wgpu", "snapshot", "eframe"] }

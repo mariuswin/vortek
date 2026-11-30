@@ -12,14 +12,15 @@
 //! will be `vortek serve`, over a WebSocket.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText};
 use egui_plot::{Legend, Line, Plot, PlotPoints};
 use toml_edit::{InlineTable, Value};
 use vortek_case::{Around, Boundary, CaseError, CaseFile, Fluid, Inflow, TimeMode, Turbulence};
-use vortek_protocol::{Command, Connection, Event, Job, Results, State, Step};
+use vortek_protocol::{Command, Connection, Event, GeometryFile, Job, Results, State, Step};
 
 use crate::scene::{Scene, Show};
 use crate::theme::{self, ACCENT, DIM, ERROR, GOOD, WARN};
@@ -44,12 +45,7 @@ struct Field {
 }
 
 const MESH_FIELDS: &[Field] = &[
-    Field {
-        keys: &["mesh", "first_layer_height"],
-        label: "First layer",
-        hint: "top layer half the cell at the wall",
-        integer: false,
-    },
+    Field { keys: &["mesh", "first_layer_height"], label: "First layer", hint: "from the cells", integer: false },
     Field { keys: &["mesh", "layers"], label: "Layers", hint: "5", integer: true },
     Field { keys: &["mesh", "layer_growth"], label: "Growth", hint: "1.2", integer: false },
     Field { keys: &["mesh", "max_cell_size"], label: "Largest cell", hint: "1/16 of the domain", integer: false },
@@ -76,6 +72,24 @@ struct BcEdit {
     intensity: String,
     length: String,
     dirty: bool,
+}
+
+/// A case being made: its folder, its geometry, the flow.
+struct NewCase {
+    folder: String,
+    files: Vec<PathBuf>,
+    around: bool,
+    factor: String,
+    error: Option<String>,
+    /// The `create` sent and not answered yet.
+    sent: Option<u64>,
+}
+
+/// What a file dialog came back with.
+enum Picked {
+    Geometry(Vec<PathBuf>),
+    Folder(PathBuf),
+    Open(PathBuf),
 }
 
 /// The job going on, as the window shows it.
@@ -111,6 +125,11 @@ pub struct App {
     pending: HashMap<u64, String>,
     bc: Option<BcEdit>,
     fluid_custom: [String; 2],
+    /// The last `open` sent, until it is answered.
+    opening: Option<u64>,
+    new_case: Option<NewCase>,
+    /// File dialogs run on threads of their own and answer here.
+    picks: (Sender<Picked>, Receiver<Picked>),
 }
 
 impl App {
@@ -123,9 +142,9 @@ impl App {
         theme::apply(&cc.egui_ctx);
         let viewport = cc.wgpu_render_state.as_ref().map(Viewport::new);
         let absolute = std::path::absolute(&dir).unwrap_or_else(|_| dir.clone());
-        connection.send(Command::Open { dir: absolute.display().to_string() });
+        let opening = Some(connection.send(Command::Open { dir: absolute.display().to_string() }));
         App {
-            dir,
+            dir: absolute,
             connection,
             state: None,
             file: None,
@@ -146,6 +165,9 @@ impl App {
             pending: HashMap::new(),
             bc: None,
             fluid_custom: [String::new(), String::new()],
+            opening,
+            new_case: None,
+            picks: channel(),
         }
     }
 
@@ -155,8 +177,9 @@ impl App {
         let t = Instant::now();
         while t.elapsed() < timeout {
             self.take_events();
-            if self.state.is_some()
-                && (self.scene.is_some() || self.state.as_ref().is_some_and(|s| s.problem.is_some()))
+            if self.new_case.is_some()
+                || self.state.is_some()
+                    && (self.scene.is_some() || self.state.as_ref().is_some_and(|s| s.problem.is_some()))
             {
                 return;
             }
@@ -172,6 +195,15 @@ impl App {
 
     /// A new state of the case: its file read, the fields filled.
     fn apply_state(&mut self, state: State) {
+        if self.state.as_ref().is_some_and(|s| s.dir != state.dir) {
+            // Another case: nothing of the last one stays.
+            self.selected = None;
+            self.scene = None;
+            self.log.clear();
+            self.residuals.clear();
+            self.results = Results::default();
+            self.last = None;
+        }
         self.text.clear();
         self.bc = None;
         self.file = CaseFile::parse(&state.text).ok();
@@ -222,7 +254,12 @@ impl App {
                 Event::State(s) => {
                     if let Some(id) = m.reply_to {
                         self.pending.remove(&id);
+                        if self.opening == Some(id) || self.new_case.as_ref().is_some_and(|n| n.sent == Some(id)) {
+                            self.opening = None;
+                            self.new_case = None;
+                        }
                     }
+                    self.dir = PathBuf::from(&s.dir);
                     self.apply_state(s);
                 }
                 Event::Geometry(g) => {
@@ -243,6 +280,23 @@ impl App {
                         self.residuals = r.steps.clone();
                     }
                     self.results = r;
+                }
+                Event::Rejected { reason } if m.reply_to.is_some() && m.reply_to == self.opening => {
+                    self.opening = None;
+                    if self.state.is_none() {
+                        // Nothing open, nothing to open here: make one.
+                        self.new_case = Some(self.blank_case());
+                    } else {
+                        self.last = Some(Err(reason));
+                    }
+                }
+                Event::Rejected { reason }
+                    if m.reply_to.is_some() && self.new_case.as_ref().is_some_and(|n| n.sent == m.reply_to) =>
+                {
+                    if let Some(n) = &mut self.new_case {
+                        n.sent = None;
+                        n.error = Some(reason);
+                    }
                 }
                 Event::Rejected { reason } => match m.reply_to.and_then(|id| self.pending.remove(&id)) {
                     Some(what) => {
@@ -278,8 +332,74 @@ impl App {
 
     fn poll(&mut self, ctx: &egui::Context) {
         self.take_events();
+        while let Ok(p) = self.picks.1.try_recv() {
+            match p {
+                Picked::Geometry(files) => self.add_geometry(files),
+                Picked::Folder(dir) => {
+                    if let Some(n) = &mut self.new_case {
+                        n.folder = dir.display().to_string();
+                    }
+                }
+                Picked::Open(dir) => self.open(&dir),
+            }
+        }
+        // Files dropped on the window go into a new case.
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        if !dropped.is_empty() {
+            self.add_geometry(dropped);
+        }
         // The engine tells about changes as they happen; look again soon.
         ctx.request_repaint_after(Duration::from_millis(if self.job.is_some() { 100 } else { 250 }));
+    }
+
+    fn open(&mut self, dir: &Path) {
+        self.opening = Some(self.connection.send(Command::Open { dir: dir.display().to_string() }));
+    }
+
+    /// The form for a new case, as it starts. With no case open, in the
+    /// folder the window was opened on if that is free.
+    fn blank_case(&self) -> NewCase {
+        let free = self.state.is_none() && std::fs::read_dir(&self.dir).map_or(true, |mut d| d.next().is_none());
+        NewCase {
+            folder: if free { self.dir.display().to_string() } else { String::new() },
+            files: Vec::new(),
+            around: false,
+            factor: "4".into(),
+            error: None,
+            sent: None,
+        }
+    }
+
+    fn add_geometry(&mut self, files: Vec<PathBuf>) {
+        if self.new_case.is_none() {
+            self.new_case = Some(self.blank_case());
+        }
+        let base =
+            if self.state.is_none() { self.dir.clone() } else { self.dir.parent().unwrap_or(&self.dir).to_path_buf() };
+        let n = self.new_case.as_mut().expect("made above");
+        if n.folder.is_empty()
+            && let Some(stem) = files.first().and_then(|f| f.file_stem())
+        {
+            let stem = Path::new(stem).file_stem().unwrap_or(stem); // body.stl.gz
+            n.folder = base.join(stem).display().to_string();
+        }
+        for f in files {
+            if !n.files.contains(&f) {
+                n.files.push(f);
+            }
+        }
+        n.error = None;
+    }
+
+    /// A file dialog, on a thread of its own so that the window goes on
+    /// drawing; the answer comes through `picks`.
+    fn pick(&self, what: fn() -> Option<Picked>) {
+        let to = self.picks.0.clone();
+        std::thread::spawn(move || {
+            if let Some(p) = what() {
+                let _ = to.send(p);
+            }
+        });
     }
 
     /// Every part: those of the geometry, then the box's sides.
@@ -303,8 +423,16 @@ impl App {
             ui.add_space(6.0);
             let name = self.state.as_ref().map_or_else(|| self.dir.display().to_string(), |s| s.name.clone());
             ui.label(RichText::new(name).color(DIM));
+            ui.add_space(8.0);
+            let free = self.job.is_none() && self.new_case.as_ref().is_none_or(|n| n.sent.is_none());
+            if ui.add_enabled(free, egui::Button::new("New case")).clicked() && self.new_case.is_none() {
+                self.new_case = Some(self.blank_case());
+            }
+            if ui.add_enabled(free, egui::Button::new("Open case")).clicked() {
+                self.pick(|| rfd::FileDialog::new().set_title("Open a case folder").pick_folder().map(Picked::Open));
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let idle = self.job.is_none() && self.file.is_some();
+                let idle = self.job.is_none() && self.file.is_some() && self.new_case.is_none();
                 if let Some(job) = &self.job {
                     if ui.button("Stop").clicked() {
                         self.connection.send(Command::Stop);
@@ -347,6 +475,10 @@ impl App {
     // ---- side panel
 
     fn side_panel(&mut self, ui: &mut egui::Ui) {
+        if self.new_case.is_some() {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.new_case_form(ui));
+            return;
+        }
         if self.state.is_none() {
             ui.add_space(8.0);
             ui.label(RichText::new("opening the case…").color(DIM));
@@ -357,7 +489,7 @@ impl App {
             ui.label(RichText::new(problem).color(ERROR));
         }
         if self.file.is_none() {
-            ui.label(RichText::new("Start a case with `vortek init <dir> <stl files>`.").color(DIM));
+            ui.label(RichText::new("Fix case.toml, or start a new case.").color(DIM));
             return;
         }
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -369,6 +501,105 @@ impl App {
             self.run_section(ui);
             self.forces_section(ui);
         });
+    }
+
+    fn new_case_form(&mut self, ui: &mut egui::Ui) {
+        Self::heading(ui, "New case");
+        let can_cancel = self.state.is_some();
+        let Some(n) = &mut self.new_case else { return };
+        let mut pick_folder = false;
+        let mut pick_geometry = false;
+        let mut remove = None;
+        egui::Grid::new("new-case").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+            ui.label("Folder");
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut n.folder).hint_text("made if it is not there").desired_width(190.0),
+                );
+                pick_folder = ui.button("…").on_hover_text("Choose a folder").clicked();
+            });
+            ui.end_row();
+            ui.label("Geometry");
+            ui.vertical(|ui| {
+                for (i, f) in n.files.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        let name =
+                            f.file_name().map_or_else(|| f.display().to_string(), |s| s.to_string_lossy().into_owned());
+                        ui.label(name).on_hover_text(f.display().to_string());
+                        if ui.small_button("×").on_hover_text("Leave it out").clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                }
+                pick_geometry = ui.button("Add STL files…").clicked();
+                ui.label(RichText::new("or drop them on the window").small().color(DIM));
+            });
+            ui.end_row();
+            ui.label("Flow");
+            ui.vertical(|ui| {
+                ui.radio_value(&mut n.around, false, "inside the geometry");
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut n.around, true, "round it, in a box");
+                    ui.add_enabled(n.around, egui::TextEdit::singleline(&mut n.factor).desired_width(30.0));
+                    ui.label("times its size");
+                });
+            });
+            ui.end_row();
+        });
+        let help = if n.around {
+            "The geometry is a body in the flow. The box's sides become the patches box_xmin … box_zmax: \
+             inlet at xmin, outlet at xmax, slip walls elsewhere, to start with."
+        } else {
+            "The geometry is the closed fluid volume: a duct, a manifold. Its inlets and outlets are \
+             solids of their own (in one STL or in files of their own), so they can get conditions."
+        };
+        ui.label(RichText::new(help).small().color(DIM));
+        if let Some(i) = remove {
+            n.files.remove(i);
+        }
+        let factor = n.factor.trim().parse::<f64>().ok().filter(|f| *f > 1.0);
+        let ready = !n.files.is_empty() && !n.folder.trim().is_empty() && (!n.around || factor.is_some());
+        ui.add_space(6.0);
+        let mut cancel = false;
+        ui.horizontal(|ui| {
+            let create = egui::Button::new(RichText::new("Create case").color(Color32::BLACK)).fill(ACCENT);
+            if ui.add_enabled(ready && n.sent.is_none(), create).clicked() {
+                let folder = std::path::absolute(n.folder.trim()).unwrap_or_else(|_| PathBuf::from(n.folder.trim()));
+                n.error = None;
+                n.sent = Some(self.connection.send(Command::Create {
+                    dir: folder.display().to_string(),
+                    files: n.files.iter().map(|f| GeometryFile::at(f)).collect(),
+                    around: if n.around { factor } else { None },
+                }));
+            }
+            if n.sent.is_some() {
+                ui.spinner();
+            }
+            cancel = can_cancel && ui.button("Cancel").clicked();
+        });
+        if n.around && factor.is_none() {
+            ui.label(
+                RichText::new("the box has to be larger than the geometry: a factor above 1").small().color(ERROR),
+            );
+        }
+        if let Some(e) = &n.error {
+            ui.label(RichText::new(e).small().color(ERROR));
+        }
+        if cancel {
+            self.new_case = None;
+        }
+        if pick_folder {
+            self.pick(|| rfd::FileDialog::new().set_title("Folder for the new case").pick_folder().map(Picked::Folder));
+        }
+        if pick_geometry {
+            self.pick(|| {
+                rfd::FileDialog::new()
+                    .set_title("Geometry for the new case")
+                    .add_filter("STL", &["stl", "STL", "gz"])
+                    .pick_files()
+                    .map(Picked::Geometry)
+            });
+        }
     }
 
     fn heading(ui: &mut egui::Ui, text: &str) {
@@ -836,8 +1067,23 @@ impl App {
     fn view(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
         // The scene is taken out while it is drawn, so the rest of `self`
         // stays free to change.
+        let hovering = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
+        if self.scene.is_none() {
+            ui.painter().rect_filled(ui.available_rect_before_wrap(), 0.0, Color32::BLACK);
+        }
+        if hovering {
+            let rect = ui.available_rect_before_wrap();
+            ui.painter().rect_stroke(rect.shrink(6.0), 8.0, egui::Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
+        }
         let (Some(rs), Some(scene)) = (frame.wgpu_render_state(), self.scene.take()) else {
-            ui.centered_and_justified(|ui| ui.label(RichText::new("no geometry to show").color(DIM)));
+            let text = if self.new_case.is_some() || hovering {
+                RichText::new("Drop STL files here for a new case")
+                    .color(if hovering { ACCENT } else { DIM })
+                    .size(16.0)
+            } else {
+                RichText::new("no geometry to show").color(DIM)
+            };
+            ui.centered_and_justified(|ui| ui.label(text));
             return;
         };
         let colors: Vec<[f32; 4]> = scene

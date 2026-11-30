@@ -7,6 +7,7 @@
 
 use eframe::egui;
 use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
 
 #[test]
 fn screens() {
@@ -30,4 +31,41 @@ fn screens() {
         h.run_steps(4);
         h.render().unwrap().save(out.join("selected.png")).unwrap();
     }
+}
+
+/// A case made in the window: an empty folder, an STL dropped on it, the
+/// form filled, "Create case". Skipped without VORTEK_SCREEN_STL.
+#[test]
+fn new_case() {
+    let Some(stl) = std::env::var_os("VORTEK_SCREEN_STL") else {
+        eprintln!("skipped: VORTEK_SCREEN_STL is not set");
+        return;
+    };
+    let out = std::path::PathBuf::from(std::env::var("VORTEK_SCREENS").unwrap_or_else(|_| "target/screens".into()));
+    std::fs::create_dir_all(&out).unwrap();
+    let dir = std::env::temp_dir().join(format!("vortek-screen-new-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1480.0, 920.0))
+        .wgpu()
+        .build_eframe(|cc| vortek_client::App::new(cc, dir.clone()));
+    h.state_mut().wait_loaded(std::time::Duration::from_secs(10));
+    h.run_steps(4);
+    h.render().unwrap().save(out.join("new-empty.png")).unwrap();
+    h.input_mut().dropped_files.push(egui::DroppedFile { path: Some(stl.into()), ..Default::default() });
+    h.run_steps(4);
+    h.render().unwrap().save(out.join("new-files.png")).unwrap();
+    h.get_by_label("Create case").click();
+    // The form stays until the engine answers.
+    let t = std::time::Instant::now();
+    while t.elapsed() < std::time::Duration::from_secs(5) {
+        h.run_steps(1);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    h.state_mut().wait_loaded(std::time::Duration::from_secs(60));
+    h.run_steps(6);
+    h.render().unwrap().save(out.join("new-created.png")).unwrap();
+    assert!(dir.join("case.toml").is_file(), "the case was made");
+    let _ = std::fs::remove_dir_all(&dir);
 }
