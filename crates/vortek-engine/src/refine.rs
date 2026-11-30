@@ -10,7 +10,8 @@
 //!    where `|grad U|` times the cell size is large, until the cell count
 //!    grows by about the factor asked for;
 //! 3. the old result is kept as a small case in `.vortek/previous` (mesh,
-//!    last time or processor folders, force histories, logs);
+//!    initial fields, last time or processor folders, force histories,
+//!    logs);
 //! 4. the case is meshed and set up again, got ready to run (`Allrun.pre
 //!    -mapped`: decomposed and renumbered, no potential flow), and the old
 //!    solution is mapped onto it as the initial fields, so the next run
@@ -137,12 +138,21 @@ fn set_aside(project: &Project, time: &str) -> Result<(), EngineError> {
     }
     std::fs::create_dir_all(prev.join("system")).map_err(io(&prev))?;
     // Only the fields the set-up makes are worth mapping; the exported
-    // ones (C, V, grad(U), ...) would turn up as fields of the new case.
-    let keep: Vec<String> = std::fs::read_dir(dir.join("0"))
-        .map_err(io(&dir.join("0")))?
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
+    // ones (C, V, grad(U), ...) would turn up as fields of the new case,
+    // and so would a flux a potential flow left behind. What the set-up
+    // makes is what the manifest says it wrote.
+    let keep: Vec<String> = crate::tracking::read_manifest(dir)
+        .keys()
+        .filter(|k| k.starts_with("0/"))
+        .map(|k| k[2..].to_owned())
         .collect();
+    let keep = if keep.is_empty() {
+        std::fs::read_dir(dir.join("0"))
+            .map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+            .unwrap_or_default()
+    } else {
+        keep
+    };
     for root in solution_roots(dir) {
         let t = root.join(time);
         for e in std::fs::read_dir(&t).map_err(io(&t))?.flatten() {
@@ -158,6 +168,10 @@ fn set_aside(project: &Project, time: &str) -> Result<(), EngineError> {
             move_into(&root, &prev.join(root.file_name().unwrap_or_default()))?;
         }
     }
+    // The initial fields belong to the old result too: a run's preparation
+    // (a potential flow's U, p, phi) sits in them, sized for the old mesh,
+    // and the new set-up writes fresh ones anyway.
+    move_into(&dir.join("0"), &prev.join("0"))?;
     move_into(&dir.join("constant/polyMesh"), &prev.join("constant/polyMesh"))?;
     move_into(&dir.join("postProcessing"), &prev.join("postProcessing"))?;
     for f in ["controlDict", "fvSchemes", "fvSolution", "decomposeParDict"] {
@@ -185,6 +199,11 @@ fn restore(project: &Project, time: &str) -> Result<(), EngineError> {
         std::fs::remove_dir_all(&poly).map_err(io(&poly))?;
     }
     move_into(&prev.join("constant/polyMesh"), &poly)?;
+    let fresh = dir.join("0");
+    if fresh.exists() {
+        std::fs::remove_dir_all(&fresh).map_err(io(&fresh))?;
+    }
+    move_into(&prev.join("0"), &fresh)?;
     move_into(&prev.join(time), &dir.join(time))?;
     for p in processor_dirs(&prev) {
         move_into(&p, &dir.join(p.file_name().unwrap_or_default()))?;
@@ -259,7 +278,11 @@ pub fn refine(
             return Err(message(format!("{e}\nthe refined mesh failed; the case is as it was before")));
         }
     };
-    let setup = setup(project, false)?;
+    // The set-up whole, whatever the case's fields say: the old solution is
+    // safe in `previous`, and what the run left in `0/` (a potential flow
+    // written by `Allrun.pre`) is not a hand edit, whatever the manifest
+    // thinks.
+    let setup = setup(project, true)?;
 
     // 5. Start from the old solution: the new case got ready to run (without
     // a potential flow), then the old solution mapped onto it.

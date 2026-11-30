@@ -50,7 +50,8 @@ fn hash(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
 }
 
-fn read_manifest(dir: &Path) -> BTreeMap<String, u64> {
+/// The files Vortek wrote, with their hashes; see [`manifest`'s file](MANIFEST).
+pub(crate) fn read_manifest(dir: &Path) -> BTreeMap<String, u64> {
     let Ok(text) = std::fs::read_to_string(dir.join(MANIFEST)) else { return BTreeMap::new() };
     text.lines()
         .filter_map(|l| {
