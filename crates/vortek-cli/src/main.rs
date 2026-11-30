@@ -150,56 +150,18 @@ fn fail(m: impl Into<String>) -> EngineError {
 }
 
 fn init(dir: &Path, files: &[PathBuf], around: Option<f64>) -> Result<()> {
-    if dir.join(vortek_engine::CASE_FILE).exists() {
-        return Err(fail(format!("{} already has a case.toml", dir.display())));
-    }
-    let geo = dir.join("geometry");
-    std::fs::create_dir_all(&geo).map_err(|e| fail(format!("{}: {e}", geo.display())))?;
-    let mut paths = Vec::new();
-    let mut parts = Vec::new();
+    let mut new = Vec::new();
     for f in files {
         let name = f.file_name().ok_or_else(|| fail(format!("{} is not a file", f.display())))?;
-        parts.extend(geometry::parts_in_file(f)?);
-        std::fs::copy(f, geo.join(name)).map_err(|e| fail(format!("{}: {e}", f.display())))?;
-        paths.push(format!("\"geometry/{}\"", name.to_string_lossy()));
+        let data = std::fs::read(f).map_err(|e| fail(format!("{}: {e}", f.display())))?;
+        new.push(vortek_engine::init::NewFile { name: name.to_string_lossy().into_owned(), data });
     }
-    let mut t = String::from(
-        "# A Vortek case. Values take units (\"40 m/s\", \"2 mm\"); plain numbers are SI.\n\
-         # Every solid of an STL file is a patch; a file with one solid gives a patch\n\
-         # named after the file.\n\n",
-    );
-    t += &format!("[geometry]\nfiles = [{}]\n\n", paths.join(", "));
-    if let Some(f) = around {
-        t += &format!(
-            "[domain]\n# Flow round the geometry, in a box {f} times its size, its sides the patches\n# box_xmin ... box_zmax.\naround = {{ factor = {f} }}\n\n"
-        );
-    }
-    t += "[mesh]\n# first_layer_height = \"1 mm\"      # default: the top layer half the cell at the wall\n# max_cell_size = \"20 mm\"          # default: 1/16 of the domain; finer cells, finer layers\n\n";
-    t += "[physics]\ntime = \"steady\"                     # or \"transient\" (then end_time in [run])\nturbulence = \"kOmegaSST\"            # or \"laminar\", \"kEpsilon\"\nfluid = \"air\"                       # or \"water\", or { density = ..., viscosity = ... }\n\n";
-    t += "# One table per patch, or per pattern such as \"box_*\". Types: wall, slip,\n# symmetry, velocity-inlet, pressure-outlet, freestream.\n";
-    if around.is_some() {
-        t += "[boundary.box_xmin]\ntype = \"velocity-inlet\"\nvelocity = \"(10 0 0) m/s\"\n\n[boundary.box_xmax]\ntype = \"pressure-outlet\"\n\n[boundary.\"box_*\"]\ntype = \"slip\"\n\n";
-    }
-    for p in &parts {
-        t += &format!("[boundary.{}]\ntype = \"wall\"\n\n", toml_key(p));
-    }
-    t += "[run]\niterations = 1000\n";
-    let path = dir.join(vortek_engine::CASE_FILE);
-    std::fs::write(&path, t).map_err(|e| fail(format!("{}: {e}", path.display())))?;
-    println!("wrote {} with the patches {}", path.display(), parts.join(", "));
+    let parts = vortek_engine::init::init(dir, &new, around)?;
+    println!("wrote {} with the patches {}", dir.join(vortek_engine::CASE_FILE).display(), parts.join(", "));
     if around.is_none() {
         println!("the flow is inside the geometry: set the inlets and outlets in case.toml");
     }
     Ok(())
-}
-
-/// A key as TOML wants it: bare if it can be, quoted if not.
-fn toml_key(k: &str) -> String {
-    if !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
-        k.to_owned()
-    } else {
-        format!("\"{}\"", k.replace('\\', "\\\\").replace('"', "\\\""))
-    }
 }
 
 fn check(dir: &Path) -> Result<()> {

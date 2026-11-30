@@ -12,6 +12,7 @@
 
 pub mod forces;
 pub mod geometry;
+pub mod init;
 pub mod mesh;
 pub mod physics;
 pub mod refine;

@@ -138,21 +138,28 @@ impl Service {
     fn handle(&mut self, r: Request) {
         let id = Some(r.id);
         match r.command {
-            Command::Open { dir } => {
+            Command::Open { dir } => self.open(r.id, PathBuf::from(dir)),
+            Command::Create { dir, files, around } => {
+                if let Some(run) = &self.running {
+                    return self.reject(r.id, format!("busy {}: stop it first", run.job.doing()));
+                }
                 let dir = PathBuf::from(dir);
-                if !dir.join(CASE_FILE).is_file() {
-                    return self.reject(r.id, format!("no {CASE_FILE} in {}", dir.display()));
-                }
-                if self.dir.as_ref() != Some(&dir) {
-                    if let Some(run) = &self.running {
-                        return self.reject(r.id, format!("busy {}: stop it first", run.job.doing()));
+                let mut new = Vec::new();
+                for f in &files {
+                    let data = match (f.contents(), &f.path) {
+                        (Some(d), _) => d,
+                        (None, Some(p)) => std::fs::read(p).map_err(|e| format!("{p}: {e}")),
+                        (None, None) => Err(format!("{}: neither a path nor the contents", f.name)),
+                    };
+                    match data {
+                        Ok(data) => new.push(vortek_engine::init::NewFile { name: f.name.clone(), data }),
+                        Err(e) => return self.reject(r.id, e),
                     }
-                    self.dir = Some(dir);
-                    self.geometry = None;
                 }
-                self.send_state(id);
-                self.send_geometry(id);
-                self.send_results(id);
+                match vortek_engine::init::init(&dir, &new, around) {
+                    Ok(_) => self.open(r.id, dir),
+                    Err(e) => self.reject(r.id, e.to_string()),
+                }
             }
             _ if self.dir.is_none() => self.reject(r.id, "no case open: open one first"),
             Command::GetState => self.send_state(id),
@@ -180,6 +187,22 @@ impl Service {
                 None => self.reject(r.id, "no job is running"),
             },
         }
+    }
+
+    fn open(&mut self, id: u64, dir: PathBuf) {
+        if !dir.join(CASE_FILE).is_file() {
+            return self.reject(id, format!("no {CASE_FILE} in {}", dir.display()));
+        }
+        if self.dir.as_ref() != Some(&dir) {
+            if let Some(run) = &self.running {
+                return self.reject(id, format!("busy {}: stop it first", run.job.doing()));
+            }
+            self.dir = Some(dir);
+            self.geometry = None;
+        }
+        self.send_state(Some(id));
+        self.send_geometry(Some(id));
+        self.send_results(Some(id));
     }
 
     fn case_path(&self) -> PathBuf {
@@ -509,6 +532,7 @@ fn work(job: Job, dir: &Path, out: &Sender<Message>, id: u64, cancel: &AtomicBoo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vortek_protocol::GeometryFile;
 
     struct Dir(PathBuf);
     impl Drop for Dir {
@@ -656,6 +680,26 @@ mod tests {
         let Some(Event::Geometry(g)) = e.last() else { unreachable!() };
         let (lo, hi) = g.domain_box.expect("a box");
         assert!((hi[0] - lo[0] - 8.0).abs() < 1e-9, "{lo:?} {hi:?}");
+    }
+
+    #[test]
+    fn a_case_made_from_uploaded_geometry_opens() {
+        let dir = case();
+        std::fs::remove_file(dir.0.join(CASE_FILE)).unwrap();
+        let stl = "solid lid\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid lid\n";
+        let mut c = Local::new();
+        let e = ask(&mut c, Command::Open { dir: dir.0.display().to_string() }, |_| true);
+        assert!(matches!(&e[0], Event::Rejected { .. }), "no case there yet");
+        let create = |files| Command::Create { dir: dir.0.display().to_string(), files, around: Some(4.0) };
+        let e = ask(&mut c, create(vec![GeometryFile::with_contents("lid.stl", stl.as_bytes())]), |e| {
+            matches!(e, Event::Results(_) | Event::Rejected { .. })
+        });
+        let s = state_of(&e);
+        assert!(s.parts.contains(&"lid".to_owned()) && s.parts.contains(&"box_xmin".to_owned()), "{:?}", s.parts);
+        assert!(s.text.contains("[boundary.lid]"));
+        // Once only.
+        let e = ask(&mut c, create(vec![GeometryFile::with_contents("lid.stl", stl.as_bytes())]), |_| true);
+        assert!(matches!(&e[0], Event::Rejected { .. }));
     }
 
     #[test]

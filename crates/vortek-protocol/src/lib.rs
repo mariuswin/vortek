@@ -49,6 +49,11 @@ pub enum Command {
     /// Opens the case in a folder (on the machine the engine runs on).
     /// Answered with `state`, then `geometry` and `results`.
     Open { dir: String },
+    /// Makes a case in a folder that has none (created if need be) from
+    /// geometry files, for flow inside the geometry or round it in a box
+    /// `around` times its size, and opens it. Answered as `open`, or with
+    /// `rejected`.
+    Create { dir: String, files: Vec<GeometryFile>, around: Option<f64> },
     /// The open case as it is now. Answered with `state`.
     GetState,
     /// The geometry, for a 3D view. Answered with `geometry`.
@@ -69,6 +74,46 @@ pub enum Command {
     /// Stops the running job. A run goes on from its last saved time when
     /// started again.
     Stop,
+}
+
+/// A geometry file for a new case: the name it gets in the case's
+/// `geometry/` folder, and either where the engine finds it or what is in
+/// it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GeometryFile {
+    pub name: String,
+    /// A path on the machine the engine runs on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// The contents, base64.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
+}
+
+impl GeometryFile {
+    /// A file the engine reads where it is.
+    pub fn at(path: &std::path::Path) -> GeometryFile {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        GeometryFile { name, path: Some(path.display().to_string()), data: None }
+    }
+
+    /// A file sent along (from a browser).
+    pub fn with_contents(name: &str, contents: &[u8]) -> GeometryFile {
+        use base64::Engine;
+        let data = base64::engine::general_purpose::STANDARD.encode(contents);
+        GeometryFile { name: name.to_owned(), path: None, data: Some(data) }
+    }
+
+    /// The contents sent along, if they were.
+    pub fn contents(&self) -> Option<Result<Vec<u8>, String>> {
+        use base64::Engine;
+        let data = self.data.as_ref()?;
+        Some(
+            base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .map_err(|e| format!("{}: the contents are not base64: {e}", self.name)),
+        )
+    }
 }
 
 /// One change to `case.toml`. Keys go from the top, as in
@@ -294,10 +339,21 @@ mod tests {
     fn everything_goes_there_and_back() {
         let requests = [
             Command::Open { dir: "/tmp/case".into() },
+            Command::Create {
+                dir: "/tmp/new".into(),
+                files: vec![
+                    GeometryFile::at(std::path::Path::new("/data/duct.stl")),
+                    GeometryFile::with_contents("car.stl", b"solid car\nendsolid car\n"),
+                ],
+                around: Some(4.0),
+            },
             Command::Replace { base: None, text: "[run]\niterations = 10\n".into() },
             Command::Start { job: Job::Refine { factor: 2.0, yplus: Some(50.0), map: true, then_run: true } },
             Command::Stop,
         ];
+        let car = GeometryFile::with_contents("car.stl", b"solid car\n");
+        assert_eq!(car.contents(), Some(Ok(b"solid car\n".to_vec())));
+        assert_eq!(GeometryFile::at(std::path::Path::new("/data/duct.stl")).name, "duct.stl");
         for (id, command) in requests.into_iter().enumerate() {
             let r = Request { id: id as u64, command };
             assert_eq!(decode_request(&encode_request(&r)).unwrap(), r);

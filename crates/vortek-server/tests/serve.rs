@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message as Frame, WebSocket};
-use vortek_protocol::{Command, Edit, Event, Message, Request, decode_message, encode_request};
+use vortek_protocol::{Command, Edit, Event, GeometryFile, Message, Request, decode_message, encode_request};
 
 const TOKEN: &str = "0123456789abcdef";
 
@@ -28,11 +28,8 @@ impl Server {
         std::fs::write(root.join("a/case.toml"), "# a case\n[run]\niterations = 100\n").unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let (ready, addr) = std::sync::mpsc::channel();
-        let options = vortek_server::Options {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            root: root.clone(),
-            token: TOKEN.into(),
-        };
+        let options =
+            vortek_server::Options { listen: "127.0.0.1:0".parse().unwrap(), root: root.clone(), token: TOKEN.into() };
         let thread = std::thread::spawn(move || {
             vortek_server::serve_until(options, |a| ready.send(a).unwrap(), async move {
                 let _ = stopped.await;
@@ -171,6 +168,43 @@ fn cases_are_the_folders_under_the_root() {
     let Event::State(s) = &reply.last().unwrap().event else { unreachable!() };
     assert_eq!(s.name, "a");
     assert!(s.text.contains("iterations = 100"));
+    server.stop();
+}
+
+#[test]
+fn new_cases_stay_under_the_root() {
+    let server = Server::start("create");
+    let mut c = server.connect();
+    let lid = "solid lid\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid lid\n";
+    std::fs::write(server.root.join("lid.stl"), lid).unwrap();
+    let outside_file = std::env::temp_dir().join(format!("vortek-serve-{}-outside.stl", std::process::id()));
+    std::fs::write(&outside_file, lid).unwrap();
+    let upload = || vec![GeometryFile::with_contents("lid.stl", lid.as_bytes())];
+    // Not outside the root, neither the folder nor a file read from disk.
+    for dir in ["..", "/tmp/vortek-elsewhere", "b/../../x"] {
+        let id = c.send(Command::Create { dir: dir.into(), files: upload(), around: None });
+        let reply = c.until(id, |_| true);
+        assert!(
+            matches!(&reply.last().unwrap().event, Event::Rejected { reason } if reason.contains("outside")),
+            "{dir}: {reply:?}"
+        );
+    }
+    let id = c.send(Command::Create { dir: "b".into(), files: vec![GeometryFile::at(&outside_file)], around: None });
+    let reply = c.until(id, |_| true);
+    assert!(
+        matches!(&reply.last().unwrap().event, Event::Rejected { reason } if reason.contains("outside")),
+        "{reply:?}"
+    );
+    let _ = std::fs::remove_file(&outside_file);
+    // A file under the root, and one uploaded.
+    let files =
+        vec![GeometryFile::at(&server.root.join("lid.stl")), GeometryFile::with_contents("top.stl", lid.as_bytes())];
+    let id = c.send(Command::Create { dir: "new/duct".into(), files, around: None });
+    let reply = c.until(id, is_state);
+    let Event::State(s) = &reply.last().unwrap().event else { unreachable!() };
+    assert_eq!(s.name, "duct");
+    assert!(s.text.contains("geometry/lid.stl") && s.text.contains("geometry/top.stl"), "{}", s.text);
+    assert!(server.root.join("new/duct/geometry/top.stl").is_file());
     server.stop();
 }
 

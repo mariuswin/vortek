@@ -37,6 +37,7 @@ and make the edit anew. Without `base` an edit applies to whatever is there.
 | command | fields | answered with |
 |---|---|---|
 | `open` | `dir`: the case folder, on the machine the engine runs on | `state`, `geometry`, `results` |
+| `create` | `dir`: a folder without a case, `files`, `around`: a box this many times the geometry's size, or `null` for flow inside | as `open`, or `rejected` |
 | `get_state` | | `state` |
 | `get_geometry` | | `geometry` |
 | `get_results` | | `results` |
@@ -53,6 +54,15 @@ the file (so a string carries its quotes):
 {"op":"set","keys":["boundary","inlet","velocity"],"value":"\"(40 0 0) m/s\""}
 {"op":"set_table","keys":["boundary","outlet"],"entries":[["type","\"pressure-outlet\""]]}
 {"op":"remove","keys":["run","processes"]}
+```
+
+A new case takes its geometry files by name, with either a `path` on the
+engine's machine or the `data`, base64 (a browser's upload). Through `vortek
+serve` both the folder and the paths have to lie in the folder it serves.
+
+```json
+{"id":1,"command":"create","dir":"duct","around":null,
+ "files":[{"name":"duct.stl","path":"/data/duct.stl"},{"name":"lid.stl","data":"c29saWQgbGlk..."}]}
 ```
 
 Jobs, one at a time:

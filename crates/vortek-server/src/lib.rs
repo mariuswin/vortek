@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -156,6 +156,35 @@ impl Hub {
         Ok(path)
     }
 
+    /// The folder for a new case, under the root; made if it is not there.
+    fn resolve_new(&self, dir: &str) -> Result<PathBuf, String> {
+        let path = Path::new(dir);
+        let path = if path.is_absolute() { path.to_path_buf() } else { self.root.join(path) };
+        let outside = || format!("{dir} is outside the folder vortek serve was started in");
+        // The part that exists, with its links followed, has to be under
+        // the root; the rest can only go down.
+        let existing = path.ancestors().find(|a| a.exists()).ok_or_else(outside)?;
+        let real = existing.canonicalize().map_err(|e| format!("{dir}: {e}"))?;
+        let rest = path.strip_prefix(existing).map_err(|_| outside())?;
+        if !real.starts_with(&self.root) || rest.components().any(|c| !matches!(c, Component::Normal(_))) {
+            return Err(outside());
+        }
+        let path = real.join(rest);
+        std::fs::create_dir_all(&path).map_err(|e| format!("{dir}: {e}"))?;
+        Ok(path)
+    }
+
+    /// A file a command names, if it is under the root.
+    fn resolve_file(&self, file: &str) -> Result<PathBuf, String> {
+        let path = Path::new(file);
+        let path = if path.is_absolute() { path.to_path_buf() } else { self.root.join(path) };
+        let path = path.canonicalize().map_err(|e| format!("{file}: {e}"))?;
+        if !path.starts_with(&self.root) {
+            return Err(format!("{file} is outside the folder vortek serve was started in"));
+        }
+        Ok(path)
+    }
+
     /// The case in `dir`, its service started if it has none yet.
     fn case(&self, dir: &Path) -> Result<Arc<Case>, String> {
         let mut cases = self.cases.lock().unwrap();
@@ -190,6 +219,10 @@ impl Hub {
 }
 
 const STOPPING: &str = "vortek serve is stopping";
+
+fn show(path: &Path) -> String {
+    path.display().to_string()
+}
 
 /// An open case: its service (none once the server stops), and who
 /// listens to it.
@@ -329,24 +362,41 @@ async fn serve_connection(socket: WebSocket, hub: &Hub) {
         };
         match decode_request(text.as_str()) {
             Err(e) => reject(None, format!("not a command: {e}")),
-            Ok(Request { id, command: Command::Open { dir } }) => match hub.resolve(&dir) {
-                Err(e) => reject(Some(id), e),
-                Ok(dir) => {
-                    if let Some(old) = case.take() {
-                        old.leave(me);
-                    }
-                    match hub.case(&dir) {
-                        Ok(c) => {
-                            c.join(me, to_me.clone());
-                            if let Err(e) = c.send(me, id, Command::Open { dir: dir.display().to_string() }) {
-                                reject(Some(id), e);
+            Ok(Request { id, command: command @ (Command::Open { .. } | Command::Create { .. }) }) => {
+                // Folders and files as the service is to see them: under
+                // the root, links followed.
+                let resolved = match command {
+                    Command::Open { dir } => hub.resolve(&dir).map(|d| (d.clone(), Command::Open { dir: show(&d) })),
+                    Command::Create { dir, mut files, around } => (|| {
+                        for f in &mut files {
+                            if let Some(p) = &f.path {
+                                f.path = Some(show(&hub.resolve_file(p)?));
                             }
-                            case = Some(c);
                         }
-                        Err(e) => reject(Some(id), e),
+                        let d = hub.resolve_new(&dir)?;
+                        Ok((d.clone(), Command::Create { dir: show(&d), files, around }))
+                    })(),
+                    _ => unreachable!(),
+                };
+                match resolved {
+                    Err(e) => reject(Some(id), e),
+                    Ok((dir, command)) => {
+                        if let Some(old) = case.take() {
+                            old.leave(me);
+                        }
+                        match hub.case(&dir) {
+                            Ok(c) => {
+                                c.join(me, to_me.clone());
+                                if let Err(e) = c.send(me, id, command) {
+                                    reject(Some(id), e);
+                                }
+                                case = Some(c);
+                            }
+                            Err(e) => reject(Some(id), e),
+                        }
                     }
                 }
-            },
+            }
             Ok(Request { id, command }) => match &case {
                 Some(c) => {
                     if let Err(e) = c.send(me, id, command) {
