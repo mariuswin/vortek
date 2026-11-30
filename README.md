@@ -16,6 +16,10 @@ vortek check mycase                        # patches, conditions, the sizes the 
 vortek all mycase                          # mesh, set up, run
 ```
 
+[docs/CASE.md](docs/CASE.md) walks through a first case and lists every
+setting of `case.toml`, its default, and how the mesh sizes follow from
+the layers.
+
 `vortek mesh`, `vortek setup` and `vortek run` do the steps one by one.
 `vortek refine` makes the mesh finer where the solution needs it, starts
 from the old solution mapped onto the new mesh, and runs again (`--yplus
@@ -82,6 +86,7 @@ vortek protocol
 | `crates/vortek-service` | the engine as a service: one case, commands in, events out |
 | `crates/vortek-cli` | the `vortek` command |
 | `crates/vortek-client` | Vortek Studio, the graphical client (egui and wgpu) |
+| `docs/CASE.md` | the case file: a first case, every setting |
 | `docs/ARCHITECTURE.md` | the design |
 | `docs/PROTOCOL.md` | the protocol |
 | `docs/TODO.md` | what is planned next |
