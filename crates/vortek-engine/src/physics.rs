@@ -449,7 +449,8 @@ cd \"${0%/*}\" || exit                                # Run from this directory\
     let times = if parallel { "foamListTimes -processor -noZero -latestTime" } else { "foamListTimes -noZero -latestTime" };
     all += &format!("# Going on from a saved time: the solver's log goes on as well.\nif [ -n \"$({times} 2>/dev/null)\" ]\nthen\n    log=-append\nelse\n    log=-overwrite\nfi\n\n");
     all += "echo \"vortek: step solve\"\n";
-    all += &format!("{run} $log $(getApplication) || exit 1\n");
+    all += "application=$(getApplication) || exit 1\n";
+    all += &format!("{run} $log $application || exit 1\n");
     all += "\n#------------------------------------------------------------------------------\n";
     (pre, all)
 }

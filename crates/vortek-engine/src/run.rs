@@ -354,8 +354,13 @@ pub fn run_with(
     if !dir.join("constant/polyMesh/boundary").is_file() {
         return Err(message("no mesh: mesh the case first"));
     }
-    let control =
-        read_dict(&dir.join("system/controlDict")).map_err(|_| message("no set-up: set the case up first"))?;
+    let control_path = dir.join("system/controlDict");
+    if !control_path.is_file() {
+        return Err(message("no set-up: set the case up first"));
+    }
+    // A controlDict that is there but cannot be read says why, rather than
+    // claiming there is no set-up at all.
+    let control = read_dict(&control_path)?;
     let solver = control
         .get("application")
         .map(|e| control.value_text(e))

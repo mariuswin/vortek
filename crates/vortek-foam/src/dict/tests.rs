@@ -64,6 +64,7 @@ relaxationFactors
 const TRICKY: &[&str] = &[
     "div(phi,U)      bounded Gauss linearUpwind grad(U);\n",
     "div((nuEff*dev2(T(grad(U))))) Gauss linear;\n",
+    "libs(utilityFunctionObjects);\n",
     "value nonuniform List<vector> 2((0 0 0) (1 1 1));\n",
     "value nonuniform List<scalar> 3(1 2 3);\n",
     "nu [0 2 -1 0 0 0 0] 1.5e-05;\n",
