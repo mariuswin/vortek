@@ -54,16 +54,17 @@ through every set-up, put it in `case.toml`:
 cargo run --release -p vortek-client --bin vortek-studio -- mycase
 ```
 
-Vortek Studio shows the geometry in 3D, coloured by boundary condition;
-click a part to set its condition, edit the mesh, physics and run values
-on the left (they go straight into `case.toml`, comments kept), and mesh,
-set up, run or refine from the top, with residuals and forces live below.
-A case can start there too: **New case** takes STL files (picked in the
-desktop's file dialog, typed, or dropped on the window) and makes the case;
-on a folder without one, Studio offers it at once. It needs a GPU with
-Vulkan, Metal, DirectX 12 or OpenGL. File dialogs come from the desktop's
-xdg-desktop-portal on Linux; files dropped on the window do not arrive
-under Wayland yet.
+Vortek Studio shows the geometry in 3D, coloured by boundary condition.
+Click a part to set its condition; the few values most cases need are on
+the left, the rest under **More** (they go straight into `case.toml`,
+comments kept). **Mesh**, then **Run** (which sets the case up), from the
+top; residuals and forces appear below once there is a run, and a click
+on the status shows the log. The case's name at the top left is its menu:
+**New Case…** takes STL files and makes the case (on a folder without one,
+Studio offers it at once), **Open Case…** opens another. It needs a GPU
+with Vulkan, Metal, DirectX 12 or OpenGL. File dialogs come from the
+desktop's xdg-desktop-portal on Linux; files dropped on the window do not
+arrive under Wayland yet.
 
 ## Scripts and agents
 

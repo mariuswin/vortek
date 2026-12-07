@@ -5,51 +5,66 @@ use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, Stroke, Text
 use vortek_case::Boundary;
 
 pub const ACCENT: Color32 = Color32::from_rgb(54, 197, 214);
-pub const DIM: Color32 = Color32::from_rgb(128, 135, 148);
-pub const ERROR: Color32 = Color32::from_rgb(240, 110, 100);
-pub const GOOD: Color32 = Color32::from_rgb(110, 200, 140);
-pub const WARN: Color32 = Color32::from_rgb(230, 180, 90);
+/// Secondary text: labels of values, captions.
+pub const DIM: Color32 = Color32::from_rgb(142, 142, 147);
+pub const ERROR: Color32 = Color32::from_rgb(255, 105, 97);
+pub const WARN: Color32 = Color32::from_rgb(255, 179, 64);
+/// The primary text.
+pub const TEXT: Color32 = Color32::from_rgb(235, 235, 240);
+/// The window behind the panels, the sidebar, the toolbar.
+pub const WINDOW: Color32 = Color32::from_rgb(28, 28, 30);
+pub const SIDEBAR: Color32 = Color32::from_rgb(36, 36, 38);
+pub const TOOLBAR: Color32 = Color32::from_rgb(44, 44, 46);
+/// A selected row, a hovered one.
+pub const SELECTED: Color32 = Color32::from_rgb(58, 58, 62);
+pub const ROW_HOVER: Color32 = Color32::from_rgb(46, 46, 50);
 
-const BG: Color32 = Color32::from_rgb(20, 22, 27);
-const PANEL: Color32 = Color32::from_rgb(24, 26, 32);
-const FIELD: Color32 = Color32::from_rgb(15, 16, 20);
-const WIDGET: Color32 = Color32::from_rgb(36, 40, 48);
-const HOVER: Color32 = Color32::from_rgb(46, 51, 62);
-const LINE: Color32 = Color32::from_rgb(40, 44, 53);
-const TEXT: Color32 = Color32::from_rgb(208, 212, 220);
+const FIELD: Color32 = Color32::from_rgb(24, 24, 26);
+const CONTROL: Color32 = Color32::from_rgb(58, 58, 60);
+const CONTROL_HOVER: Color32 = Color32::from_rgb(72, 72, 74);
+const LINE: Color32 = Color32::from_rgb(52, 52, 56);
 
 pub fn apply(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
     let mut v = egui::Visuals::dark();
-    v.panel_fill = PANEL;
-    v.window_fill = PANEL;
+    v.panel_fill = SIDEBAR;
+    v.window_fill = TOOLBAR;
     v.extreme_bg_color = FIELD;
-    v.faint_bg_color = BG;
+    v.faint_bg_color = WINDOW;
     v.window_stroke = Stroke::new(1.0, LINE);
-    v.window_corner_radius = CornerRadius::same(6);
-    v.menu_corner_radius = CornerRadius::same(6);
+    v.window_corner_radius = CornerRadius::same(10);
+    v.menu_corner_radius = CornerRadius::same(8);
+    v.window_shadow = egui::Shadow { offset: [0, 6], blur: 20, spread: 0, color: Color32::from_black_alpha(90) };
+    v.popup_shadow = v.window_shadow;
     v.hyperlink_color = ACCENT;
-    v.selection.bg_fill = Color32::from_rgb(22, 84, 94);
+    v.selection.bg_fill = Color32::from_rgb(24, 92, 102);
     v.selection.stroke = Stroke::new(1.0, ACCENT);
+    // Flat controls: a fill, no border; only text fields have a hairline.
     for (w, fill) in [
-        (&mut v.widgets.noninteractive, PANEL),
-        (&mut v.widgets.inactive, WIDGET),
-        (&mut v.widgets.hovered, HOVER),
-        (&mut v.widgets.active, Color32::from_rgb(28, 108, 120)),
-        (&mut v.widgets.open, HOVER),
+        (&mut v.widgets.noninteractive, SIDEBAR),
+        (&mut v.widgets.inactive, CONTROL),
+        (&mut v.widgets.hovered, CONTROL_HOVER),
+        (&mut v.widgets.active, Color32::from_rgb(84, 84, 88)),
+        (&mut v.widgets.open, CONTROL_HOVER),
     ] {
         w.bg_fill = fill;
         w.weak_bg_fill = fill;
-        w.corner_radius = CornerRadius::same(4);
-        w.bg_stroke = Stroke::new(1.0, if fill == PANEL { LINE } else { fill });
+        w.corner_radius = CornerRadius::same(6);
+        w.bg_stroke = Stroke::NONE;
+        w.expansion = 0.0;
     }
+    // The line between panels, and text fields' border.
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0, LINE);
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
     v.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(70, 78, 92));
+    v.widgets.hovered.fg_stroke = Stroke::new(1.0, TEXT);
+    v.widgets.active.fg_stroke = Stroke::new(1.0, TEXT);
     style.visuals = v;
-    style.spacing.item_spacing = vec2(8.0, 6.0);
-    style.spacing.button_padding = vec2(10.0, 4.0);
-    style.spacing.interact_size.y = 24.0;
+    style.spacing.item_spacing = vec2(8.0, 7.0);
+    style.spacing.button_padding = vec2(12.0, 5.0);
+    style.spacing.interact_size.y = 26.0;
+    style.spacing.menu_margin = egui::Margin::same(6);
     for (s, size, family) in [
         (TextStyle::Body, 13.5, FontFamily::Proportional),
         (TextStyle::Button, 13.5, FontFamily::Proportional),

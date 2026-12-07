@@ -19,11 +19,11 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32, RichText};
 use egui_plot::{Legend, Line, Plot, PlotPoints};
 use toml_edit::{InlineTable, Value};
-use vortek_case::{Around, Boundary, CaseError, CaseFile, Fluid, Inflow, TimeMode, Turbulence, WallTreatment};
+use vortek_case::{Boundary, CaseError, CaseFile, Fluid, Inflow, TimeMode, Turbulence, WallTreatment};
 use vortek_protocol::{Command, Connection, Event, GeometryFile, Job, Results, State, Step};
 
 use crate::scene::{Scene, Show};
-use crate::theme::{self, ACCENT, DIM, ERROR, GOOD, WARN};
+use crate::theme::{self, ACCENT, DIM, ERROR, ROW_HOVER, SELECTED, TEXT, WARN};
 use crate::viewport::Viewport;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -33,30 +33,83 @@ enum Tab {
     Forces,
 }
 
-const BOUNDARY_KINDS: [&str; 6] = ["wall", "slip", "symmetry", "velocity-inlet", "pressure-outlet", "freestream"];
+/// The kinds of condition, as the file names them and as the window does.
+const BOUNDARY_KINDS: [(&str, &str); 6] = [
+    ("wall", "Wall"),
+    ("slip", "Slip wall"),
+    ("symmetry", "Symmetry"),
+    ("velocity-inlet", "Inlet"),
+    ("pressure-outlet", "Outlet"),
+    ("freestream", "Far field"),
+];
+
+fn kind_label(kind: &str) -> &'static str {
+    BOUNDARY_KINDS.iter().find(|(k, _)| *k == kind).map_or("Choose…", |(_, l)| l)
+}
 
 /// A value in the side panel, kept in `case.toml` under `keys`.
 struct Field {
     keys: &'static [&'static str],
     label: &'static str,
+    /// Shown while the field is empty, when nothing better is known.
     hint: &'static str,
+    tip: &'static str,
     /// Written as a number rather than a string.
     integer: bool,
 }
 
-const MESH_FIELDS: &[Field] = &[
-    Field { keys: &["mesh", "first_layer_height"], label: "First layer", hint: "from the cells", integer: false },
-    Field { keys: &["mesh", "layers"], label: "Layers", hint: "wall treatment: 7 or 40", integer: true },
-    Field { keys: &["mesh", "layer_growth"], label: "Growth", hint: "1.2", integer: false },
-    Field { keys: &["mesh", "max_cell_size"], label: "Largest cell", hint: "1/16 of the domain", integer: false },
-    Field { keys: &["mesh", "bare_coarsening"], label: "Coarser bare walls", hint: "by the box", integer: true },
+const CELL_SIZE: Field = Field {
+    keys: &["mesh", "max_cell_size"],
+    label: "Cell size",
+    hint: "",
+    tip: "The largest cell. Near walls the cells are finer, and the layers follow them unless a first layer is given.",
+    integer: false,
+};
+const MESH_MORE: &[Field] = &[
+    Field {
+        keys: &["mesh", "first_layer_height"],
+        label: "First layer",
+        hint: "",
+        tip: "Height of the first prism layer, for the y+ you want. By default half the cell at the wall for the top layer.",
+        integer: false,
+    },
+    Field { keys: &["mesh", "layers"], label: "Layers", hint: "", tip: "Number of prism layers.", integer: true },
+    Field {
+        keys: &["mesh", "layer_growth"],
+        label: "Growth",
+        hint: "",
+        tip: "Height ratio between neighbouring layers.",
+        integer: false,
+    },
+    Field {
+        keys: &["mesh", "bare_coarsening"],
+        label: "Bare walls",
+        hint: "by the box",
+        tip: "Octree levels by which walls without layers are coarser: 3 makes their cells eight times larger.",
+        integer: true,
+    },
 ];
-
-const RUN_FIELDS: &[Field] = &[
-    Field { keys: &["run", "iterations"], label: "Iterations", hint: "2000", integer: true },
-    Field { keys: &["run", "end_time"], label: "End time", hint: "transient runs", integer: false },
-    Field { keys: &["run", "processes"], label: "Processes", hint: "automatic: one per 50,000 cells", integer: true },
-];
+const ITERATIONS: Field = Field {
+    keys: &["run", "iterations"],
+    label: "Iterations",
+    hint: "2000",
+    tip: "The most iterations.",
+    integer: true,
+};
+const END_TIME: Field = Field {
+    keys: &["run", "end_time"],
+    label: "End time",
+    hint: "0.5 s",
+    tip: "How much time to simulate.",
+    integer: false,
+};
+const PROCESSES: Field = Field {
+    keys: &["run", "processes"],
+    label: "Processes",
+    hint: "automatic",
+    tip: "One per 50,000 cells, at most the machine's cores, unless given.",
+    integer: true,
+};
 
 /// The boundary condition of the selected part, being edited.
 #[derive(Clone, Debug, PartialEq)]
@@ -71,7 +124,6 @@ struct BcEdit {
     pressure: String,
     intensity: String,
     length: String,
-    dirty: bool,
 }
 
 /// A case being made: its folder, its geometry, the flow.
@@ -83,8 +135,10 @@ struct NewCase {
     error: Option<String>,
     /// The `create` sent and not answered yet.
     sent: Option<u64>,
-    /// A path being typed, to add without a file dialog.
+    /// A path being typed, to add without a file dialog; offered once a
+    /// dialog has failed.
     typed: String,
+    typing: bool,
 }
 
 /// What a file dialog came back with.
@@ -142,6 +196,8 @@ pub struct App {
     picks: (Sender<Picked>, Receiver<Picked>),
     /// A case folder being typed, when there was no dialog to pick it.
     open_typed: Option<String>,
+    /// The log asked for, by a click on the status.
+    show_log: bool,
 }
 
 impl App {
@@ -181,6 +237,7 @@ impl App {
             new_case: None,
             picks: channel(),
             open_typed: None,
+            show_log: false,
         }
     }
 
@@ -221,7 +278,7 @@ impl App {
         self.bc = None;
         self.file = CaseFile::parse(&state.text).ok();
         if let Some(f) = &self.file {
-            for field in MESH_FIELDS.iter().chain(RUN_FIELDS) {
+            for field in MESH_MORE.iter().chain([&CELL_SIZE, &ITERATIONS, &END_TIME, &PROCESSES]) {
                 self.text.insert(field.label, f.raw_value(field.keys).unwrap_or_default());
             }
             self.fluid_custom = [
@@ -355,7 +412,10 @@ impl App {
                 }
                 Picked::Open(dir) => self.open(&dir),
                 Picked::Failed(why) => match &mut self.new_case {
-                    Some(n) => n.error = Some(why),
+                    Some(n) => {
+                        n.error = Some(why);
+                        n.typing = true;
+                    }
                     None => {
                         self.last = Some(Err(why));
                         self.open_typed = Some(String::new());
@@ -388,6 +448,7 @@ impl App {
             error: None,
             sent: None,
             typed: String::new(),
+            typing: false,
         }
     }
 
@@ -444,17 +505,27 @@ impl App {
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_centered(|ui| {
-            ui.label(RichText::new("vortek").color(ACCENT).strong().size(17.0));
-            ui.add_space(6.0);
-            let name = self.state.as_ref().map_or_else(|| self.dir.display().to_string(), |s| s.name.clone());
-            ui.label(RichText::new(name).color(DIM));
-            ui.add_space(8.0);
             let free = self.job.is_none() && self.new_case.as_ref().is_none_or(|n| n.sent.is_none());
-            let new = egui::Button::new("New case").selected(self.new_case.is_some());
-            if ui.add_enabled(free, new).clicked() && self.new_case.is_none() {
+            let title = match (&self.new_case, &self.state) {
+                (Some(_), _) => "New case".to_owned(),
+                (None, Some(s)) => s.name.clone(),
+                (None, None) => "Vortek".to_owned(),
+            };
+            // The case's name is its menu, as a document's title is.
+            let (mut new, mut open) = (false, false);
+            ui.add_enabled_ui(free, |ui| {
+                ui.menu_button(RichText::new(format!("{title}  ⏷")).strong().color(TEXT), |ui| {
+                    new = ui.button("New Case…").clicked();
+                    open = ui.button("Open Case…").clicked();
+                    if new || open {
+                        ui.close();
+                    }
+                });
+            });
+            if new && self.new_case.is_none() {
                 self.new_case = Some(self.blank_case());
             }
-            if ui.add_enabled(free, egui::Button::new("Open case")).clicked() {
+            if open {
                 self.pick(|| Ok(crate::dialog::folder("Open a case folder")?.map(Picked::Open)));
             }
             if let Some(typed) = &mut self.open_typed {
@@ -468,40 +539,59 @@ impl App {
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let idle = self.job.is_none() && self.file.is_some() && self.new_case.is_none();
                 if let Some(job) = &self.job {
                     if ui.button("Stop").clicked() {
                         self.connection.send(Command::Stop);
                     }
-                    let mut status = format!("{} {:.0} s", job.job.doing(), job.started.elapsed().as_secs_f32());
+                    let mut status = capitalised(job.job.doing());
                     if !job.stage.is_empty() {
-                        status = format!(
-                            "{} · {} · {:.0} s",
-                            job.job.doing(),
-                            job.stage,
-                            job.started.elapsed().as_secs_f32()
-                        );
+                        status += &format!(" · {}", job.stage);
                     }
-                    ui.label(RichText::new(status).color(ACCENT));
+                    status += &format!(" · {:.0} s", job.started.elapsed().as_secs_f32());
+                    if ui.add(egui::Label::new(RichText::new(status).color(DIM)).sense(egui::Sense::click())).clicked()
+                    {
+                        self.show_log = !self.show_log;
+                        self.tab = Tab::Log;
+                    }
                     ui.spinner();
-                } else if let Some(r) = &self.last {
+                    return;
+                }
+                if self.file.is_none() || self.new_case.is_some() {
+                    return;
+                }
+                // The steps: the next one stands out; Refine once there is
+                // a solution to refine from.
+                let meshed = self.state.as_ref().is_some_and(|s| s.cells.is_some());
+                let step = |label: &str, next: bool| {
+                    let text = RichText::new(label).color(if next { Color32::BLACK } else { TEXT });
+                    let b = egui::Button::new(text).min_size(egui::vec2(64.0, 26.0));
+                    if next { b.fill(ACCENT) } else { b }
+                };
+                if ui.add_enabled(meshed, step("Run", meshed)).clicked() {
+                    self.start(Job::Run);
+                }
+                if ui.add(step("Mesh", !meshed)).clicked() {
+                    self.start(Job::Mesh);
+                }
+                if !self.residuals.is_empty()
+                    && ui
+                        .add(step("Refine", false))
+                        .on_hover_text("A finer mesh where the solution needs it, started from it, run again")
+                        .clicked()
+                {
+                    self.start(Job::Refine { factor: 2.0, yplus: None, map: true, then_run: true });
+                }
+                ui.add_space(8.0);
+                if let Some(r) = &self.last {
                     let (text, color) = match r {
-                        Ok(t) => (t.clone(), GOOD),
+                        Ok(t) => (capitalised(t), DIM),
                         Err(e) => (e.lines().next().unwrap_or_default().to_owned(), ERROR),
                     };
-                    ui.label(RichText::new(text).color(color));
-                }
-                ui.add_space(10.0);
-                let refine = Job::Refine { factor: 2.0, yplus: None, map: true, then_run: true };
-                for (label, job) in [
-                    ("Refine", refine),
-                    ("Run", Job::Run),
-                    ("Set up", Job::Setup { force: false }),
-                    ("Mesh", Job::Mesh),
-                ] {
-                    let button = egui::Button::new(label).min_size(egui::vec2(64.0, 26.0));
-                    if ui.add_enabled(idle, button).clicked() {
-                        self.start(job);
+                    let label =
+                        egui::Label::new(RichText::new(text).color(color)).truncate().sense(egui::Sense::click());
+                    if ui.add(label).on_hover_text("Show the log").clicked() {
+                        self.show_log = !self.show_log;
+                        self.tab = Tab::Log;
                     }
                 }
             });
@@ -516,20 +606,16 @@ impl App {
             return;
         }
         if self.state.is_none() {
-            ui.add_space(8.0);
-            ui.label(RichText::new("opening the case…").color(DIM));
             return;
         }
         if let Some(problem) = self.state.as_ref().and_then(|s| s.problem.clone()) {
-            ui.add_space(8.0);
+            ui.add_space(12.0);
             ui.label(RichText::new(problem).color(ERROR));
         }
         if self.file.is_none() {
-            ui.label(RichText::new("Fix case.toml, or start a new case.").color(DIM));
             return;
         }
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.add_space(4.0);
             self.parts_section(ui);
             self.boundary_section(ui);
             self.mesh_section(ui);
@@ -540,22 +626,14 @@ impl App {
     }
 
     fn new_case_form(&mut self, ui: &mut egui::Ui) {
-        Self::heading(ui, "New case");
+        ui.add_space(12.0);
         let can_cancel = self.state.is_some();
         let Some(n) = &mut self.new_case else { return };
         let mut pick_folder = false;
         let mut pick_geometry = false;
         let mut typed_file = None;
         let mut remove = None;
-        egui::Grid::new("new-case").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
-            ui.label("Folder");
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut n.folder).hint_text("made if it is not there").desired_width(190.0),
-                );
-                pick_folder = ui.button("…").on_hover_text("Choose a folder").clicked();
-            });
-            ui.end_row();
+        egui::Grid::new("new-case").num_columns(2).spacing([12.0, 8.0]).min_col_width(84.0).show(ui, |ui| {
             ui.label("Geometry");
             ui.vertical(|ui| {
                 for (i, f) in n.files.iter().enumerate() {
@@ -568,13 +646,13 @@ impl App {
                         }
                     });
                 }
-                pick_geometry = ui.button("Add STL files…").clicked();
-                ui.horizontal(|ui| {
+                pick_geometry = ui.button("Add STL Files…").clicked();
+                // A path typed in, where there is no file dialog.
+                if n.typing {
                     let edit = ui.add(
-                        egui::TextEdit::singleline(&mut n.typed).hint_text("or a path to one").desired_width(150.0),
+                        egui::TextEdit::singleline(&mut n.typed).hint_text("path to an STL file").desired_width(150.0),
                     );
-                    let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if (ui.button("Add").clicked() || enter) && !n.typed.trim().is_empty() {
+                    if edit.lost_focus() && !n.typed.trim().is_empty() {
                         let path = PathBuf::from(n.typed.trim());
                         if path.is_file() {
                             typed_file = Some(path);
@@ -583,29 +661,34 @@ impl App {
                             n.error = Some(format!("{} is not a file", path.display()));
                         }
                     }
-                });
-                if drops_arrive() {
-                    ui.label(RichText::new("or drop them on the window").small().color(DIM));
                 }
             });
             ui.end_row();
             ui.label("Flow");
             ui.vertical(|ui| {
-                ui.radio_value(&mut n.around, false, "inside the geometry");
+                ui.radio_value(&mut n.around, false, "Inside the geometry");
+                ui.radio_value(&mut n.around, true, "Around it, in a box");
+            });
+            ui.end_row();
+            if n.around {
+                ui.label("Box");
                 ui.horizontal(|ui| {
-                    ui.radio_value(&mut n.around, true, "round it, in a box");
-                    ui.add_enabled(n.around, egui::TextEdit::singleline(&mut n.factor).desired_width(30.0));
+                    ui.add(egui::TextEdit::singleline(&mut n.factor).desired_width(36.0));
                     ui.label("times its size");
                 });
+                ui.end_row();
+            }
+            ui.label("Folder");
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut n.folder).hint_text("for the case").desired_width(118.0));
+                pick_folder = ui.button("…").on_hover_text("Choose a folder").clicked();
             });
             ui.end_row();
         });
         let help = if n.around {
-            "The geometry is a body in the flow. The box's sides become the patches box_xmin … box_zmax: \
-             inlet at xmin, outlet at xmax, slip walls elsewhere, to start with."
+            "A body in the flow; the box's sides become box_xmin … box_zmax."
         } else {
-            "The geometry is the closed fluid volume: a duct, a manifold. Its inlets and outlets are \
-             solids of their own (in one STL or in files of their own), so they can get conditions."
+            "The closed fluid volume; inlets and outlets are solids of their own."
         };
         ui.label(RichText::new(help).small().color(DIM));
         if let Some(i) = remove {
@@ -616,7 +699,7 @@ impl App {
         ui.add_space(6.0);
         let mut cancel = false;
         ui.horizontal(|ui| {
-            let create = egui::Button::new(RichText::new("Create case").color(Color32::BLACK)).fill(ACCENT);
+            let create = egui::Button::new(RichText::new("Create").color(Color32::BLACK)).fill(ACCENT);
             if ui.add_enabled(ready && n.sent.is_none(), create).clicked() {
                 let folder = std::path::absolute(n.folder.trim()).unwrap_or_else(|_| PathBuf::from(n.folder.trim()));
                 n.error = None;
@@ -654,74 +737,91 @@ impl App {
     }
 
     fn heading(ui: &mut egui::Ui, text: &str) {
-        ui.add_space(10.0);
-        ui.label(RichText::new(text.to_uppercase()).small().strong().color(DIM));
+        ui.add_space(16.0);
+        ui.label(RichText::new(text).small().strong().color(DIM));
         ui.add_space(2.0);
     }
 
+    /// Settings most cases leave alone, folded away.
+    fn more(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui)) {
+        egui::CollapsingHeader::new(RichText::new("More").small().color(DIM))
+            .id_salt(id)
+            .default_open(false)
+            .show_unindented(ui, add);
+    }
+
     fn parts_section(&mut self, ui: &mut egui::Ui) {
+        Self::heading(ui, "Parts");
         let parts = self.parts();
-        Self::heading(ui, &format!("Parts  {}", parts.len()));
+        let width = ui.available_width();
+        let usual_show = self.scene.as_ref().map(|s| s.default_show()).unwrap_or_default();
         for part in &parts {
+            let (rect, row) = ui.allocate_exact_size(egui::vec2(width, 26.0), egui::Sense::click());
+            let painter = ui.painter();
             let selected = self.selected.as_deref() == Some(part.as_str());
-            let kind = self.boundary_of(part).map_or("no condition", boundary_name);
+            if selected || row.hovered() {
+                painter.rect_filled(rect, 6.0, if selected { SELECTED } else { ROW_HOVER });
+            }
             let color = self.part_color(part);
-            let row = ui.horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                ui.painter().rect_filled(rect, 2.0, color);
-                let name = RichText::new(part).color(if selected { ACCENT } else { ui.visuals().text_color() });
-                let r = ui.add(egui::Label::new(name).sense(egui::Sense::click()));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if let Some(i) = self.scene.as_ref().and_then(|s| s.part_names.iter().position(|n| n == part)) {
-                        let tip = match self.show[i] {
-                            Show::Whole => "shown; click to hide",
-                            Show::FarSide => "cut away, to see inside; click to show whole",
-                            Show::Hidden => "hidden; click to show",
-                        };
-                        // A dot: full when shown, a ring with a dot when cut away,
-                        // an empty ring when hidden.
-                        let (rect, r) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::click());
-                        let (c, color) = (rect.center(), if r.hovered() { ACCENT } else { DIM });
-                        match self.show[i] {
-                            Show::Whole => {
-                                ui.painter().circle_filled(c, 4.5, color);
-                            }
-                            Show::FarSide => {
-                                ui.painter().circle_stroke(c, 4.5, egui::Stroke::new(1.2, color));
-                                ui.painter().circle_filled(c, 2.0, color);
-                            }
-                            Show::Hidden => {
-                                ui.painter().circle_stroke(c, 4.5, egui::Stroke::new(1.2, color));
-                            }
-                        }
-                        if r.on_hover_text(tip).clicked() {
-                            self.show[i] = match self.show[i] {
-                                Show::Whole => Show::Hidden,
-                                Show::Hidden if self.scene.as_ref().is_some_and(|s| s.outer[i]) => Show::FarSide,
-                                _ => Show::Whole,
-                            };
-                        }
+            let y = rect.center().y;
+            painter.circle_filled(egui::pos2(rect.left() + 12.0, y), 4.0, color);
+            painter.text(
+                egui::pos2(rect.left() + 24.0, y),
+                egui::Align2::LEFT_CENTER,
+                part,
+                egui::FontId::proportional(13.5),
+                TEXT,
+            );
+            // How it is drawn: shown only while the row is hovered, or
+            // when it is not drawn whole.
+            let index = self.scene.as_ref().and_then(|s| s.part_names.iter().position(|n| n == part));
+            let eye = egui::Rect::from_center_size(egui::pos2(rect.right() - 14.0, y), egui::vec2(20.0, 20.0));
+            let show = index.map(|i| self.show[i]);
+            let usual = index.and_then(|i| usual_show.get(i).copied());
+            let eye_shown = index.is_some() && (row.hovered() || show != usual);
+            if eye_shown {
+                let on_eye = row.hover_pos().is_some_and(|p| eye.contains(p));
+                let c = if on_eye { TEXT } else { DIM };
+                match show {
+                    Some(Show::Whole) => {
+                        painter.circle_filled(eye.center(), 4.0, c);
                     }
-                    ui.label(RichText::new(kind).small().color(if self.boundary_of(part).is_none() {
-                        color
-                    } else {
-                        DIM
-                    }));
-                });
-                r
-            });
-            if row.inner.clicked() || row.response.interact(egui::Sense::click()).clicked() {
-                self.select(part);
+                    Some(Show::FarSide) => {
+                        painter.circle_stroke(eye.center(), 4.0, egui::Stroke::new(1.2, c));
+                        painter.circle_filled(eye.center(), 1.8, c);
+                    }
+                    _ => {
+                        painter.circle_stroke(eye.center(), 4.0, egui::Stroke::new(1.2, c));
+                    }
+                }
+            }
+            let (kind, kind_color) = match self.boundary_of(part) {
+                Some(b) => (kind_label(boundary_name(b)), DIM),
+                None => ("No condition", color),
+            };
+            painter.text(
+                egui::pos2(rect.right() - 30.0, y),
+                egui::Align2::RIGHT_CENTER,
+                kind,
+                egui::FontId::proportional(11.5),
+                kind_color,
+            );
+            if row.clicked() {
+                match (index, row.interact_pointer_pos()) {
+                    (Some(i), Some(p)) if eye_shown && eye.contains(p) => {
+                        self.show[i] = match self.show[i] {
+                            Show::Whole => Show::Hidden,
+                            Show::Hidden if self.scene.as_ref().is_some_and(|s| s.outer[i]) => Show::FarSide,
+                            _ => Show::Whole,
+                        };
+                    }
+                    _ => self.select(part),
+                }
             }
         }
-        if let Some(f) = &self.file
-            && let Some(around) = &f.case().domain.around
-        {
-            let text = match around {
-                Around::Factor(f) => format!("flow round the geometry, in a box {f} times its size"),
-                Around::Box { .. } => "flow round the geometry, in a box".to_owned(),
-            };
-            ui.label(RichText::new(text).small().color(DIM));
+        if parts.iter().any(|p| self.boundary_of(p).is_none()) {
+            ui.add_space(2.0);
+            ui.label(RichText::new("Click a part to give it a condition.").small().color(DIM));
         }
     }
 
@@ -737,7 +837,7 @@ impl App {
         };
         BcEdit {
             part: part.to_owned(),
-            kind: found.map_or("wall", |(_, b)| boundary_name(b)).to_owned(),
+            kind: found.map_or("", |(_, b)| boundary_name(b)).to_owned(),
             by_flow_rate: matches!(
                 found,
                 Some((_, Boundary::VelocityInlet { inflow: Inflow::VolumeFlow(_) | Inflow::MassFlow(_), .. }))
@@ -748,63 +848,54 @@ impl App {
             intensity: raw(&["turbulence", "intensity"]),
             length: raw(&["turbulence", "length_scale"]),
             source: source.clone(),
-            dirty: found.is_none(),
         }
     }
 
+    /// The selected part's condition. It is written as soon as it is
+    /// complete: on the choice of a type that needs no values, or when a
+    /// value is entered.
     fn boundary_section(&mut self, ui: &mut egui::Ui) {
-        let Some(part) = self.selected.clone() else {
-            Self::heading(ui, "Boundary condition");
-            ui.label(RichText::new("Click a part in the view or the list.").color(DIM));
+        let Some(part) = self.selected.clone() else { return };
+        if !self.parts().contains(&part) {
             return;
-        };
-        Self::heading(ui, &format!("Boundary condition · {part}"));
-        if self.bc.as_ref().is_none_or(|b| b.part != part) {
-            self.bc = Some(self.bc_edit_for(&part));
         }
-        let mut bc = self.bc.take().expect("set above");
-        let before = bc.clone();
-        match &bc.source {
-            Some(s) if *s == part => {}
-            Some(s) => {
-                ui.label(
-                    RichText::new(format!("from [boundary.\"{s}\"]; a change here gives {part} its own"))
-                        .small()
-                        .color(DIM),
-                );
-            }
-            None => {
-                ui.label(RichText::new("none yet").small().color(theme::boundary_color(None)));
-            }
+        Self::heading(ui, "Condition");
+        let stored = self.bc_edit_for(&part);
+        let mut bc = self.bc.take().filter(|b| b.part == part).unwrap_or_else(|| stored.clone());
+        let kind_before = bc.kind.clone();
+        let mut entered = false;
+        if let Some(s) = bc.source.as_ref().filter(|s| **s != part) {
+            ui.label(RichText::new(format!("From \"{s}\"; a change gives {part} its own.")).small().color(DIM));
         }
-        egui::Grid::new("bc").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+        egui::Grid::new("bc").num_columns(2).spacing([12.0, 8.0]).min_col_width(84.0).show(ui, |ui| {
             ui.label("Type");
-            egui::ComboBox::from_id_salt("bc-kind").selected_text(bc.kind.clone()).width(170.0).show_ui(ui, |ui| {
-                for k in BOUNDARY_KINDS {
-                    ui.selectable_value(&mut bc.kind, k.to_owned(), k);
-                }
-            });
+            egui::ComboBox::from_id_salt("bc-kind").selected_text(kind_label(&bc.kind)).width(140.0).show_ui(
+                ui,
+                |ui| {
+                    for (k, label) in BOUNDARY_KINDS {
+                        ui.selectable_value(&mut bc.kind, k.to_owned(), label);
+                    }
+                },
+            );
             ui.end_row();
-            let text = |ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str| {
+            let mut text = |ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str| {
                 ui.label(label);
-                ui.add(egui::TextEdit::singleline(value).hint_text(hint).desired_width(170.0));
+                entered |= ui.add(egui::TextEdit::singleline(value).hint_text(hint).desired_width(140.0)).lost_focus();
                 ui.end_row();
             };
             match bc.kind.as_str() {
                 "velocity-inlet" => {
                     ui.label("Given as");
                     ui.horizontal(|ui| {
-                        ui.selectable_value(&mut bc.by_flow_rate, false, "velocity");
-                        ui.selectable_value(&mut bc.by_flow_rate, true, "flow rate");
+                        ui.selectable_value(&mut bc.by_flow_rate, false, "Velocity");
+                        ui.selectable_value(&mut bc.by_flow_rate, true, "Flow rate");
                     });
                     ui.end_row();
                     if bc.by_flow_rate {
                         text(ui, "Flow rate", &mut bc.flow_rate, "10 l/min, 0.5 kg/s");
                     } else {
-                        text(ui, "Velocity", &mut bc.velocity, "5 m/s (normal) or (5 0 0) m/s");
+                        text(ui, "Velocity", &mut bc.velocity, "5 m/s, or (5 0 0) m/s");
                     }
-                    text(ui, "Turbulence", &mut bc.intensity, "intensity, e.g. 1 %");
-                    text(ui, "Length scale", &mut bc.length, "e.g. 1 cm");
                 }
                 "pressure-outlet" => text(ui, "Pressure", &mut bc.pressure, "0 Pa"),
                 "freestream" => {
@@ -814,31 +905,51 @@ impl App {
                 _ => {}
             }
         });
-        if bc != before {
-            bc.dirty = true;
+        if bc.kind == "velocity-inlet" {
+            Self::more(ui, "bc-more", |ui| {
+                egui::Grid::new("bc-more-grid").num_columns(2).spacing([12.0, 8.0]).min_col_width(84.0).show(
+                    ui,
+                    |ui| {
+                        for (label, value, hint) in [
+                            ("Turbulence", &mut bc.intensity, "intensity, 1 % or 5 %"),
+                            ("Length scale", &mut bc.length, "from the geometry"),
+                        ] {
+                            ui.label(label);
+                            entered |= ui
+                                .add(egui::TextEdit::singleline(value).hint_text(hint).desired_width(140.0))
+                                .lost_focus();
+                            ui.end_row();
+                        }
+                    },
+                );
+            });
         }
-        self.layers_toggle(ui, &part);
-        let simple = matches!(bc.kind.as_str(), "wall" | "slip" | "symmetry");
-        let apply = bc.dirty
-            && ((simple && bc.kind != before.kind)
-                || ui.add(egui::Button::new(RichText::new("Apply").color(Color32::BLACK)).fill(ACCENT)).clicked());
-        if let Some((what, msg)) = &self.error
-            && what == "boundary"
-        {
-            ui.label(RichText::new(msg).small().color(ERROR));
-        }
-        if apply {
+        let complete = match bc.kind.as_str() {
+            "" => false,
+            "velocity-inlet" => !if bc.by_flow_rate { &bc.flow_rate } else { &bc.velocity }.trim().is_empty(),
+            "freestream" => !bc.velocity.trim().is_empty(),
+            _ => true,
+        };
+        if bc != stored && complete && (bc.kind != kind_before || entered) {
             let entries = bc.entries();
             let keys = ["boundary", part.as_str()];
             self.commit("boundary", |f| {
                 let entries: Vec<(&str, Value)> = entries.iter().map(|(k, v)| (*k, v.clone())).collect();
                 f.set_table(&keys, &entries)
             });
-            if self.error.is_some() {
-                self.bc = Some(bc);
-            }
-        } else {
-            self.bc = Some(bc);
+        } else if bc != stored && !complete && !bc.kind.is_empty() {
+            let what = if bc.by_flow_rate && bc.kind == "velocity-inlet" { "a flow rate" } else { "a velocity" };
+            ui.label(RichText::new(format!("Enter {what}.")).small().color(DIM));
+        }
+        if let Some((what, msg)) = &self.error
+            && what == "boundary"
+        {
+            ui.label(RichText::new(msg).small().color(ERROR));
+        }
+        self.bc = Some(bc);
+        let wall = matches!(self.boundary_of(&part), Some(Boundary::Wall));
+        if wall || self.file.as_ref().is_some_and(|f| f.case().has_layers(&part)) {
+            self.layers_toggle(ui, &part);
         }
     }
 
@@ -876,15 +987,18 @@ impl App {
         }
     }
 
-    fn field_rows(&mut self, ui: &mut egui::Ui, fields: &'static [Field], id: &str) {
+    /// Text fields for values of `case.toml`, written when left. `hints`
+    /// show, by label, what is used while a field is empty.
+    fn field_rows(&mut self, ui: &mut egui::Ui, fields: &[&'static Field], id: &str, hints: &[(&str, String)]) {
         let mut commit = None;
-        egui::Grid::new(id).num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+        egui::Grid::new(id).num_columns(2).spacing([12.0, 8.0]).min_col_width(84.0).show(ui, |ui| {
             for f in fields {
-                ui.label(f.label);
+                ui.label(f.label).on_hover_text(f.tip);
+                let hint = hints.iter().find(|(l, _)| *l == f.label).map_or(f.hint.to_owned(), |(_, h)| h.clone());
                 let buffer = self.text.entry(f.label).or_default();
-                let r = ui.add(egui::TextEdit::singleline(buffer).hint_text(f.hint).desired_width(150.0));
+                let r = ui.add(egui::TextEdit::singleline(buffer).hint_text(hint).desired_width(140.0));
                 if r.lost_focus() {
-                    commit = Some((f, buffer.trim().to_owned()));
+                    commit = Some((*f, buffer.trim().to_owned()));
                 }
                 ui.end_row();
             }
@@ -924,99 +1038,117 @@ impl App {
 
     fn mesh_section(&mut self, ui: &mut egui::Ui) {
         Self::heading(ui, "Mesh");
-        self.field_rows(ui, MESH_FIELDS, "mesh");
-        let Some(state) = &self.state else { return };
-        if !state.sizes.is_empty() {
-            egui::Grid::new("sizes").num_columns(2).spacing([10.0, 2.0]).show(ui, |ui| {
-                for (k, v) in &state.sizes {
-                    ui.label(RichText::new(k).small().color(DIM));
-                    ui.label(RichText::new(length(*v)).small().monospace());
-                    ui.end_row();
+        let (Some(state), Some(file)) = (self.state.clone(), self.file.as_ref()) else { return };
+        let size = |name: &str| state.sizes.iter().find(|(k, _)| k == name).map(|(_, v)| *v);
+        let (layers, growth) = file.case().physics.wall_treatment.layer_defaults();
+        let hints = [
+            ("Cell size", size("largest cell").map(length).unwrap_or_default()),
+            ("First layer", size("first layer").map(length).unwrap_or_default()),
+            ("Layers", layers.to_string()),
+            ("Growth", growth.to_string()),
+        ];
+        self.field_rows(ui, &[&CELL_SIZE], "mesh", &hints);
+        if let Some(n) = state.cells {
+            ui.label(RichText::new(format!("{} cells", thousands(n))).small().color(DIM));
+        }
+        if let Some(w) = &state.sizes_warning {
+            ui.label(RichText::new(capitalised(w)).small().color(WARN));
+        } else if let Some(e) = &state.sizes_problem {
+            ui.label(RichText::new(capitalised(e)).small().color(ERROR));
+        }
+        Self::more(ui, "mesh-more", |ui| {
+            let fields: Vec<&'static Field> = MESH_MORE.iter().collect();
+            self.field_rows(ui, &fields, "mesh-more-fields", &hints);
+            ui.add_space(4.0);
+            egui::Grid::new("sizes").num_columns(2).spacing([12.0, 3.0]).min_col_width(84.0).show(ui, |ui| {
+                for (label, key) in
+                    [("Top layer", "top layer"), ("Layer stack", "layer stack"), ("At the wall", "cell at the wall")]
+                {
+                    if let Some(v) = size(key) {
+                        ui.label(RichText::new(label).small().color(DIM));
+                        ui.label(RichText::new(length(v)).small().color(DIM));
+                        ui.end_row();
+                    }
                 }
             });
-            if let Some(w) = &state.sizes_warning {
-                ui.label(RichText::new(w).small().color(WARN));
-            }
-        } else if let Some(e) = &state.sizes_problem {
-            ui.label(RichText::new(e).small().color(ERROR));
-        }
-        if let Some(n) = state.cells {
-            ui.label(RichText::new(format!("meshed: {} cells", thousands(n))).small().color(GOOD));
-        }
+        });
     }
 
     fn physics_section(&mut self, ui: &mut egui::Ui) {
         Self::heading(ui, "Physics");
         let Some(p) = &self.file else { return };
         let case = p.case().clone();
-        let (mut time, mut turbulence) = (case.physics.time, case.physics.turbulence);
-        let mut wall_treatment = case.physics.wall_treatment;
+        let mut time = case.physics.time;
+        // Laminar flow has no wall treatment to choose.
+        let wall = if case.physics.turbulence == Turbulence::Laminar {
+            WallTreatment::WallFunctions
+        } else {
+            case.physics.wall_treatment
+        };
+        let flow_model = (case.physics.turbulence, wall);
+        let mut model = flow_model;
         let fluid = case.physics.fluid;
         let mut fluid_choice = if fluid == Fluid::AIR {
-            "air"
+            "Air"
         } else if fluid == Fluid::WATER {
-            "water"
+            "Water"
         } else {
-            "custom"
+            "Other"
         };
         let mut custom = self.fluid_custom.clone();
         let mut apply_custom = false;
-        egui::Grid::new("physics").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-            ui.label("Time");
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut time, TimeMode::Steady, "steady");
-                ui.selectable_value(&mut time, TimeMode::Transient, "transient");
-            });
-            ui.end_row();
-            ui.label("Turbulence");
-            egui::ComboBox::from_id_salt("turbulence").selected_text(turbulence_name(turbulence)).show_ui(ui, |ui| {
-                for t in [Turbulence::Laminar, Turbulence::KOmegaSst, Turbulence::KEpsilon] {
-                    ui.selectable_value(&mut turbulence, t, turbulence_name(t));
-                }
-            });
-            ui.end_row();
-            ui.label("Wall");
-            egui::ComboBox::from_id_salt("wall").selected_text(wall_name(wall_treatment)).show_ui(ui, |ui| {
-                for w in [WallTreatment::WallFunctions, WallTreatment::WallResolved] {
-                    ui.selectable_value(&mut wall_treatment, w, wall_name(w))
-                        .on_hover_text(if w == WallTreatment::WallFunctions {
-                            "Wall functions; the layers reach into the log region, y+ ~ 60"
-                        } else {
-                            "Resolve the boundary layer; y+ ~ 1 at the first layer, 40 of them"
-                        });
-                }
-            });
-            ui.end_row();
+        egui::Grid::new("physics").num_columns(2).spacing([12.0, 8.0]).min_col_width(84.0).show(ui, |ui| {
             ui.label("Fluid");
-            egui::ComboBox::from_id_salt("fluid").selected_text(fluid_choice).show_ui(ui, |ui| {
-                for f in ["air", "water", "custom"] {
+            egui::ComboBox::from_id_salt("fluid").selected_text(fluid_choice).width(140.0).show_ui(ui, |ui| {
+                for f in ["Air", "Water", "Other"] {
                     ui.selectable_value(&mut fluid_choice, f, f);
                 }
             });
             ui.end_row();
-            if fluid_choice == "custom" {
+            if fluid_choice == "Other" {
                 for (i, (label, hint)) in
                     [("Density", "1.2 kg/m3"), ("Viscosity", "1.8e-5 Pa s")].into_iter().enumerate()
                 {
                     ui.label(label);
-                    let r = ui.add(egui::TextEdit::singleline(&mut custom[i]).hint_text(hint).desired_width(150.0));
+                    let r = ui.add(egui::TextEdit::singleline(&mut custom[i]).hint_text(hint).desired_width(140.0));
                     apply_custom |= r.lost_focus();
                     ui.end_row();
                 }
             }
+            ui.label("Flow");
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut time, TimeMode::Steady, "Steady");
+                ui.selectable_value(&mut time, TimeMode::Transient, "Transient");
+            });
+            ui.end_row();
+            ui.label("Turbulence");
+            egui::ComboBox::from_id_salt("turbulence").selected_text(model_label(model)).width(140.0).show_ui(
+                ui,
+                |ui| {
+                    for m in MODELS {
+                        ui.selectable_value(&mut model, m, model_label(m)).on_hover_text(model_tip(m));
+                    }
+                },
+            );
+            ui.end_row();
         });
         let was_custom = fluid != Fluid::AIR && fluid != Fluid::WATER;
         self.fluid_custom = custom.clone();
         if time != case.physics.time {
             let v = if time == TimeMode::Steady { "steady" } else { "transient" };
             self.commit("physics", |f| f.set_value(&["physics", "time"], v));
-        } else if turbulence != case.physics.turbulence {
-            self.commit("physics", |f| f.set_value(&["physics", "turbulence"], turbulence_name(turbulence)));
-        } else if wall_treatment != case.physics.wall_treatment {
-            self.commit("physics", |f| f.set_value(&["physics", "wall_treatment"], wall_name(wall_treatment)));
-        } else if fluid_choice != "custom" && (was_custom || (fluid_choice == "air") != (fluid == Fluid::AIR)) {
-            self.commit("physics", |f| f.set_value(&["physics", "fluid"], fluid_choice));
-        } else if fluid_choice == "custom" && apply_custom && !custom[0].is_empty() && !custom[1].is_empty() {
+        } else if model != flow_model {
+            self.commit("physics", |f| {
+                f.set_value(&["physics", "turbulence"], turbulence_name(model.0))?;
+                match model.1 {
+                    WallTreatment::WallFunctions => f.remove_value(&["physics", "wall_treatment"]).map(|_| ()),
+                    WallTreatment::WallResolved => f.set_value(&["physics", "wall_treatment"], wall_name(model.1)),
+                }
+            });
+        } else if fluid_choice != "Other" && (was_custom || (fluid_choice == "Air") != (fluid == Fluid::AIR)) {
+            let v = if fluid_choice == "Air" { "air" } else { "water" };
+            self.commit("physics", |f| f.set_value(&["physics", "fluid"], v));
+        } else if fluid_choice == "Other" && apply_custom && !custom[0].is_empty() && !custom[1].is_empty() {
             let mut t = InlineTable::new();
             for (k, v) in [("density", &custom[0]), ("viscosity", &custom[1])] {
                 match v.parse::<f64>() {
@@ -1035,49 +1167,62 @@ impl App {
 
     fn run_section(&mut self, ui: &mut egui::Ui) {
         Self::heading(ui, "Run");
-        self.field_rows(ui, RUN_FIELDS, "run");
+        let transient = self.file.as_ref().is_some_and(|f| f.case().physics.time == TimeMode::Transient);
+        self.field_rows(ui, &[if transient { &END_TIME } else { &ITERATIONS }], "run", &[]);
+        Self::more(ui, "run-more", |ui| self.field_rows(ui, &[&PROCESSES], "run-more-fields", &[]));
     }
 
+    /// Drag and lift, once a run has them.
     fn forces_section(&mut self, ui: &mut egui::Ui) {
-        let Some(p) = &self.file else { return };
-        if p.case().forces.is_empty() {
+        let done: Vec<_> =
+            self.results.forces.iter().filter_map(|r| Some((r.name.clone(), r.summary.clone()?))).collect();
+        if done.is_empty() {
             return;
         }
         Self::heading(ui, "Forces");
-        for (name, f) in &p.case().forces {
-            ui.label(RichText::new(format!("{name}  ·  {}", f.patches.join(", "))).small().color(DIM));
-            if let Some(s) = self.results.forces.iter().find(|r| &r.name == name).and_then(|r| r.summary.as_ref()) {
-                ui.label(
-                    RichText::new(format!(
-                        "Cd {:.4}  (mean {:.4} over the last third)\nCl {:.4}  (mean {:.4})",
-                        s.cd, s.cd_mean, s.cl, s.cl_mean
-                    ))
-                    .monospace(),
-                );
+        egui::Grid::new("forces").num_columns(3).spacing([12.0, 4.0]).min_col_width(84.0).show(ui, |ui| {
+            for (name, s) in done {
+                ui.label(name);
+                ui.label(RichText::new(format!("Cd {:.4}", s.cd_mean)).monospace())
+                    .on_hover_text(format!("{:.4} at the end; the mean of the last third of the run", s.cd));
+                ui.label(RichText::new(format!("Cl {:.4}", s.cl_mean)).monospace())
+                    .on_hover_text(format!("{:.4} at the end; the mean of the last third of the run", s.cl));
+                ui.end_row();
             }
-        }
+        });
     }
 
     // ---- console
 
+    /// Whether the panel below shows: while a run goes, once there are
+    /// residuals, or when the log was asked for.
+    fn console_wanted(&self) -> bool {
+        self.show_log
+            || !self.residuals.is_empty()
+            || self.job.as_ref().is_some_and(|w| matches!(w.job, Job::Run | Job::Refine { .. }))
+    }
+
     fn console(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            for (t, label) in [(Tab::Residuals, "Residuals"), (Tab::Forces, "Forces"), (Tab::Log, "Log")] {
-                ui.selectable_value(&mut self.tab, t, label);
-            }
-            if let Some(last) = self.residuals.last() {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let res: Vec<String> = last.residuals.iter().map(|(f, r)| format!("{f} {r:.1e}")).collect();
-                    ui.label(
-                        RichText::new(format!("time {}   {}", last.time, res.join("  ")))
-                            .small()
-                            .monospace()
-                            .color(DIM),
-                    );
-                });
-            }
-        });
-        ui.separator();
+        let running = self.job.as_ref().is_some_and(|w| matches!(w.job, Job::Run | Job::Refine { .. }));
+        let mut tabs = Vec::new();
+        if running || !self.residuals.is_empty() {
+            tabs.push((Tab::Residuals, "Residuals"));
+        }
+        if self.results.forces.iter().any(|f| !f.rows.is_empty()) {
+            tabs.push((Tab::Forces, "Forces"));
+        }
+        tabs.push((Tab::Log, "Log"));
+        if !tabs.iter().any(|(t, _)| *t == self.tab) {
+            self.tab = tabs[0].0;
+        }
+        if tabs.len() > 1 {
+            ui.horizontal(|ui| {
+                for (t, label) in &tabs {
+                    ui.selectable_value(&mut self.tab, *t, *label);
+                }
+            });
+            ui.add_space(2.0);
+        }
         match self.tab {
             Tab::Residuals => {
                 let mut series: Vec<(String, Vec<[f64; 2]>)> = Vec::new();
@@ -1097,14 +1242,14 @@ impl App {
                         series[i].1.push([t, r.log10()]);
                     }
                 }
-                Plot::new("residuals").legend(Legend::default()).y_axis_label("log10 initial residual").show(
-                    ui,
-                    |plot| {
+                Plot::new("residuals")
+                    .legend(Legend::default())
+                    .y_axis_formatter(|mark, _| format!("1e{:.0}", mark.value))
+                    .show(ui, |plot| {
                         for (field, points) in series {
                             plot.line(Line::new(field, PlotPoints::from(points)));
                         }
-                    },
-                );
+                    });
             }
             Tab::Forces => {
                 Plot::new("forces").legend(Legend::default()).show(ui, |plot| {
@@ -1121,7 +1266,7 @@ impl App {
             Tab::Log => {
                 egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
                     for l in &self.log {
-                        ui.label(RichText::new(l).monospace().size(11.5));
+                        ui.label(RichText::new(l).monospace().size(11.5).color(DIM));
                     }
                 });
             }
@@ -1134,22 +1279,15 @@ impl App {
         // The scene is taken out while it is drawn, so the rest of `self`
         // stays free to change.
         let hovering = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
-        if self.scene.is_none() {
-            ui.painter().rect_filled(ui.available_rect_before_wrap(), 0.0, Color32::BLACK);
-        }
         if hovering {
             let rect = ui.available_rect_before_wrap();
             ui.painter().rect_stroke(rect.shrink(6.0), 8.0, egui::Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
         }
         let (Some(rs), Some(scene)) = (frame.wgpu_render_state(), self.scene.take()) else {
-            let text = if hovering || (self.new_case.is_some() && drops_arrive()) {
-                RichText::new("Drop STL files here for a new case")
-                    .color(if hovering { ACCENT } else { DIM })
-                    .size(16.0)
-            } else {
-                RichText::new("no geometry to show").color(DIM)
-            };
-            ui.centered_and_justified(|ui| ui.label(text));
+            if hovering || (self.new_case.is_some() && drops_arrive()) {
+                let text = RichText::new("Drop STL files here").color(if hovering { ACCENT } else { DIM }).size(15.0);
+                ui.centered_and_justified(|ui| ui.label(text));
+            }
             return;
         };
         let colors: Vec<[f32; 4]> = scene
@@ -1189,26 +1327,19 @@ impl App {
                 None => {}
             }
         }
-        // Overlays: what is under the mouse, and how to move.
+        // What is under the mouse.
         let painter = ui.painter_at(rect);
         if let Some(i) = self.hovered {
             let name = &scene.part_names[i];
-            let kind = self.boundary_of(name).map_or("no condition", boundary_name);
+            let kind = self.boundary_of(name).map_or("No condition", |b| kind_label(boundary_name(b)));
             painter.text(
-                rect.left_top() + egui::vec2(14.0, 12.0),
+                rect.left_top() + egui::vec2(16.0, 14.0),
                 egui::Align2::LEFT_TOP,
                 format!("{name}  ·  {kind}"),
                 egui::FontId::proportional(13.0),
-                Color32::from_rgb(220, 224, 230),
+                TEXT,
             );
         }
-        painter.text(
-            rect.left_bottom() + egui::vec2(14.0, -12.0),
-            egui::Align2::LEFT_BOTTOM,
-            "drag to turn · right-drag to move · scroll to zoom · double-click to fit",
-            egui::FontId::proportional(11.5),
-            DIM,
-        );
         self.scene = Some(scene);
     }
 }
@@ -1304,22 +1435,61 @@ fn thousands(n: usize) -> String {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll(ctx);
-        let bar = egui::Frame::new().fill(Color32::from_rgb(17, 19, 23)).inner_margin(egui::Margin::symmetric(14, 6));
-        egui::TopBottomPanel::top("bar").exact_height(44.0).frame(bar).show(ctx, |ui| self.top_bar(ui));
+        let bar = egui::Frame::new().fill(theme::TOOLBAR).inner_margin(egui::Margin::symmetric(16, 6));
+        egui::TopBottomPanel::top("bar").exact_height(46.0).frame(bar).show(ctx, |ui| self.top_bar(ui));
+        let side = egui::Frame::new().fill(theme::SIDEBAR).inner_margin(egui::Margin {
+            left: 12,
+            right: 12,
+            top: 0,
+            bottom: 12,
+        });
         egui::SidePanel::left("case")
             .resizable(true)
-            .default_width(340.0)
-            .frame(egui::Frame::new().fill(theme_panel()).inner_margin(egui::Margin::symmetric(14, 8)))
+            .default_width(300.0)
+            .frame(side)
             .show(ctx, |ui| self.side_panel(ui));
-        egui::TopBottomPanel::bottom("console")
-            .resizable(true)
-            .default_height(220.0)
-            .frame(egui::Frame::new().fill(theme_panel()).inner_margin(egui::Margin::symmetric(12, 8)))
-            .show(ctx, |ui| self.console(ui));
-        egui::CentralPanel::default().frame(egui::Frame::new()).show(ctx, |ui| self.view(ui, frame));
+        if self.console_wanted() {
+            egui::TopBottomPanel::bottom("console")
+                .resizable(true)
+                .default_height(220.0)
+                .frame(egui::Frame::new().fill(theme::SIDEBAR).inner_margin(egui::Margin::symmetric(14, 10)))
+                .show(ctx, |ui| self.console(ui));
+        }
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(theme::WINDOW))
+            .show(ctx, |ui| self.view(ui, frame));
     }
 }
 
-fn theme_panel() -> Color32 {
-    Color32::from_rgb(24, 26, 32)
+/// The ways of treating turbulence the window offers: the model, and for
+/// a turbulent one whether the walls are resolved.
+const MODELS: [(Turbulence, WallTreatment); 4] = [
+    (Turbulence::Laminar, WallTreatment::WallFunctions),
+    (Turbulence::KOmegaSst, WallTreatment::WallFunctions),
+    (Turbulence::KOmegaSst, WallTreatment::WallResolved),
+    (Turbulence::KEpsilon, WallTreatment::WallFunctions),
+];
+
+fn model_label((t, w): (Turbulence, WallTreatment)) -> &'static str {
+    match (t, w) {
+        (Turbulence::Laminar, _) => "Laminar",
+        (Turbulence::KOmegaSst, WallTreatment::WallFunctions) => "k-ω SST",
+        (Turbulence::KOmegaSst, WallTreatment::WallResolved) => "k-ω SST, resolved",
+        (Turbulence::KEpsilon, WallTreatment::WallFunctions) => "k-ε",
+        (Turbulence::KEpsilon, WallTreatment::WallResolved) => "k-ε, resolved",
+    }
+}
+
+fn model_tip((t, w): (Turbulence, WallTreatment)) -> &'static str {
+    match (t, w) {
+        (Turbulence::Laminar, _) => "No turbulence model.",
+        (_, WallTreatment::WallFunctions) => "Wall functions: the first layer in the log region, y+ about 60.",
+        (_, WallTreatment::WallResolved) => "The boundary layer resolved: y+ about 1 at the first layer, 40 layers.",
+    }
+}
+
+/// `s` with its first letter a capital.
+fn capitalised(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map_or_else(String::new, |f| f.to_uppercase().chain(c).collect())
 }

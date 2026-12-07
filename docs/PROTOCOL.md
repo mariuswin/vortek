@@ -75,7 +75,8 @@ Jobs, one at a time:
 {"kind":"refine","factor":2.0,"yplus":null,"map":true,"then_run":true}
 ```
 
-`setup` keeps files changed by hand unless `force`. A `run` goes on from the
+`setup` keeps files changed by hand unless `force`; `run` sets the case up
+first the same way, so a client need not. A `run` goes on from the
 latest saved time; `stop` ends it, and the next `run` goes on again.
 
 ## Events

@@ -12,6 +12,8 @@ use crate::scene::Scene;
 const MSAA: u32 = 4;
 pub const MAX_PARTS: usize = 256;
 const COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+/// The same bytes, as egui reads them.
+const SHOWN: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 const SHADER: &str = r#"
@@ -228,7 +230,8 @@ impl Viewport {
             texture: None,
             camera: None,
             // sRGB (30, 33, 40), as linear.
-            background: [0.0129, 0.0152, 0.0212],
+            // The window's background (28, 28, 30), in linear light.
+            background: [0.0116, 0.0116, 0.0130],
         }
     }
 
@@ -274,7 +277,7 @@ impl Viewport {
             return;
         }
         let device = &rs.device;
-        let tex = |label, samples, format, usage| {
+        let tex = |label, samples, format, usage, view_formats: &[wgpu::TextureFormat]| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
                 size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
@@ -283,10 +286,13 @@ impl Viewport {
                 dimension: wgpu::TextureDimension::D2,
                 format,
                 usage,
-                view_formats: &[],
+                view_formats,
             })
         };
-        let msaa = tex("viewport msaa", MSAA, COLOR, wgpu::TextureUsages::RENDER_ATTACHMENT);
+        let msaa = tex("viewport msaa", MSAA, COLOR, wgpu::TextureUsages::RENDER_ATTACHMENT, &[]);
+        // Rendered into as sRGB (the shader works in linear light), read by
+        // egui as the plain bytes: its shader expects textures that are not
+        // sRGB-aware, and would otherwise decode them a second time, too dark.
         let resolve = tex(
             "viewport",
             1,
@@ -294,17 +300,15 @@ impl Viewport {
             wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC,
+            &[SHOWN],
         );
-        let depth = tex("viewport depth", MSAA, DEPTH, wgpu::TextureUsages::RENDER_ATTACHMENT);
+        let depth = tex("viewport depth", MSAA, DEPTH, wgpu::TextureUsages::RENDER_ATTACHMENT, &[]);
         let resolve_view = resolve.create_view(&Default::default());
+        let shown = resolve.create_view(&wgpu::TextureViewDescriptor { format: Some(SHOWN), ..Default::default() });
         let mut renderer = rs.renderer.write();
         match self.texture {
-            Some(id) => {
-                renderer.update_egui_texture_from_wgpu_texture(device, &resolve_view, wgpu::FilterMode::Linear, id)
-            }
-            None => {
-                self.texture = Some(renderer.register_native_texture(device, &resolve_view, wgpu::FilterMode::Linear))
-            }
+            Some(id) => renderer.update_egui_texture_from_wgpu_texture(device, &shown, wgpu::FilterMode::Linear, id),
+            None => self.texture = Some(renderer.register_native_texture(device, &shown, wgpu::FilterMode::Linear)),
         }
         self.target = Some(Target {
             size,

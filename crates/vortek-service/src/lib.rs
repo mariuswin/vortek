@@ -522,7 +522,11 @@ fn work(job: Job, dir: &Path, out: &Sender<Message>, id: u64, cancel: &AtomicBoo
             }
             s
         }),
-        Job::Run => run(&forward),
+        // Set up first, as `vortek all` does: files changed by hand stay.
+        Job::Run => {
+            forward.send(Event::JobStage { stage: "setting up".into() });
+            setup(&project, false).and_then(|_| run(&forward))
+        }
         Job::Refine { factor, yplus, map, then_run } => {
             let options = RefineOptions { factor, yplus, map };
             refine(&project, &options, &mut forward).and_then(|r| {

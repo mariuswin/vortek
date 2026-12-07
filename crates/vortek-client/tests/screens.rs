@@ -56,7 +56,7 @@ fn new_case() {
     h.input_mut().dropped_files.push(egui::DroppedFile { path: Some(stl.into()), ..Default::default() });
     h.run_steps(4);
     h.render().unwrap().save(out.join("new-files.png")).unwrap();
-    h.get_by_label("Create case").click();
+    h.get_by_label("Create").click();
     // The form stays until the engine answers.
     let t = std::time::Instant::now();
     while t.elapsed() < std::time::Duration::from_secs(5) {
