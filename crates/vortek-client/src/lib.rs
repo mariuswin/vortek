@@ -3,6 +3,7 @@
 //! engine the command line uses.
 
 mod app;
+mod dialog;
 mod scene;
 mod theme;
 mod viewport;

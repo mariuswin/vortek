@@ -83,6 +83,8 @@ struct NewCase {
     error: Option<String>,
     /// The `create` sent and not answered yet.
     sent: Option<u64>,
+    /// A path being typed, to add without a file dialog.
+    typed: String,
 }
 
 /// What a file dialog came back with.
@@ -90,6 +92,14 @@ enum Picked {
     Geometry(Vec<PathBuf>),
     Folder(PathBuf),
     Open(PathBuf),
+    /// There was no dialog to show, and why.
+    Failed(String),
+}
+
+/// Whether files dropped on the window arrive: not under Wayland, where
+/// the window system library does not pass them on yet.
+fn drops_arrive() -> bool {
+    !cfg!(target_os = "linux") || std::env::var_os("WAYLAND_DISPLAY").is_none()
 }
 
 /// The job going on, as the window shows it.
@@ -130,6 +140,8 @@ pub struct App {
     new_case: Option<NewCase>,
     /// File dialogs run on threads of their own and answer here.
     picks: (Sender<Picked>, Receiver<Picked>),
+    /// A case folder being typed, when there was no dialog to pick it.
+    open_typed: Option<String>,
 }
 
 impl App {
@@ -168,6 +180,7 @@ impl App {
             opening,
             new_case: None,
             picks: channel(),
+            open_typed: None,
         }
     }
 
@@ -341,6 +354,13 @@ impl App {
                     }
                 }
                 Picked::Open(dir) => self.open(&dir),
+                Picked::Failed(why) => match &mut self.new_case {
+                    Some(n) => n.error = Some(why),
+                    None => {
+                        self.last = Some(Err(why));
+                        self.open_typed = Some(String::new());
+                    }
+                },
             }
         }
         // Files dropped on the window go into a new case.
@@ -367,6 +387,7 @@ impl App {
             factor: "4".into(),
             error: None,
             sent: None,
+            typed: String::new(),
         }
     }
 
@@ -392,11 +413,15 @@ impl App {
     }
 
     /// A file dialog, on a thread of its own so that the window goes on
-    /// drawing; the answer comes through `picks`.
-    fn pick(&self, what: fn() -> Option<Picked>) {
+    /// drawing; the answer comes through `picks`, a cancel not at all.
+    fn pick(&self, what: fn() -> Result<Option<Picked>, String>) {
         let to = self.picks.0.clone();
         std::thread::spawn(move || {
-            if let Some(p) = what() {
+            let picked = match what() {
+                Ok(p) => p,
+                Err(why) => Some(Picked::Failed(why)),
+            };
+            if let Some(p) = picked {
                 let _ = to.send(p);
             }
         });
@@ -425,11 +450,22 @@ impl App {
             ui.label(RichText::new(name).color(DIM));
             ui.add_space(8.0);
             let free = self.job.is_none() && self.new_case.as_ref().is_none_or(|n| n.sent.is_none());
-            if ui.add_enabled(free, egui::Button::new("New case")).clicked() && self.new_case.is_none() {
+            let new = egui::Button::new("New case").selected(self.new_case.is_some());
+            if ui.add_enabled(free, new).clicked() && self.new_case.is_none() {
                 self.new_case = Some(self.blank_case());
             }
             if ui.add_enabled(free, egui::Button::new("Open case")).clicked() {
-                self.pick(|| rfd::FileDialog::new().set_title("Open a case folder").pick_folder().map(Picked::Open));
+                self.pick(|| Ok(crate::dialog::folder("Open a case folder")?.map(Picked::Open)));
+            }
+            if let Some(typed) = &mut self.open_typed {
+                let edit = ui.add(egui::TextEdit::singleline(typed).hint_text("case folder").desired_width(220.0));
+                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if (ui.button("Open").clicked() || enter) && !typed.trim().is_empty() {
+                    let dir = PathBuf::from(typed.trim());
+                    self.open_typed = None;
+                    self.last = None;
+                    self.open(&dir);
+                }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let idle = self.job.is_none() && self.file.is_some() && self.new_case.is_none();
@@ -509,6 +545,7 @@ impl App {
         let Some(n) = &mut self.new_case else { return };
         let mut pick_folder = false;
         let mut pick_geometry = false;
+        let mut typed_file = None;
         let mut remove = None;
         egui::Grid::new("new-case").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
             ui.label("Folder");
@@ -532,7 +569,24 @@ impl App {
                     });
                 }
                 pick_geometry = ui.button("Add STL files…").clicked();
-                ui.label(RichText::new("or drop them on the window").small().color(DIM));
+                ui.horizontal(|ui| {
+                    let edit = ui.add(
+                        egui::TextEdit::singleline(&mut n.typed).hint_text("or a path to one").desired_width(150.0),
+                    );
+                    let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if (ui.button("Add").clicked() || enter) && !n.typed.trim().is_empty() {
+                        let path = PathBuf::from(n.typed.trim());
+                        if path.is_file() {
+                            typed_file = Some(path);
+                            n.typed.clear();
+                        } else {
+                            n.error = Some(format!("{} is not a file", path.display()));
+                        }
+                    }
+                });
+                if drops_arrive() {
+                    ui.label(RichText::new("or drop them on the window").small().color(DIM));
+                }
             });
             ui.end_row();
             ui.label("Flow");
@@ -588,17 +642,14 @@ impl App {
         if cancel {
             self.new_case = None;
         }
+        if let Some(f) = typed_file {
+            self.add_geometry(vec![f]);
+        }
         if pick_folder {
-            self.pick(|| rfd::FileDialog::new().set_title("Folder for the new case").pick_folder().map(Picked::Folder));
+            self.pick(|| Ok(crate::dialog::folder("Folder for the new case")?.map(Picked::Folder)));
         }
         if pick_geometry {
-            self.pick(|| {
-                rfd::FileDialog::new()
-                    .set_title("Geometry for the new case")
-                    .add_filter("STL", &["stl", "STL", "gz"])
-                    .pick_files()
-                    .map(Picked::Geometry)
-            });
+            self.pick(|| Ok(crate::dialog::geometry()?.map(Picked::Geometry)));
         }
     }
 
@@ -1091,7 +1142,7 @@ impl App {
             ui.painter().rect_stroke(rect.shrink(6.0), 8.0, egui::Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
         }
         let (Some(rs), Some(scene)) = (frame.wgpu_render_state(), self.scene.take()) else {
-            let text = if self.new_case.is_some() || hovering {
+            let text = if hovering || (self.new_case.is_some() && drops_arrive()) {
                 RichText::new("Drop STL files here for a new case")
                     .color(if hovering { ACCENT } else { DIM })
                     .size(16.0)

@@ -7,8 +7,8 @@ Studio: comments and layout are kept either way.
 
 ## A first case
 
-In Vortek Studio: **New case**, add the STL files (or drop them on the
-window), say whether the flow is inside the geometry or round it, **Create
+In Vortek Studio: **New case**, add the STL files (pick them, type a
+path, or drop them on the window), say whether the flow is inside the geometry or round it, **Create
 case**. Click the parts to set their conditions, then **Mesh**, **Set up**,
 **Run**. Studio opens on the folder it is given (`vortek-studio mycase`),
 and offers a new case there if it has none; **Open case** switches to

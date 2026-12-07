@@ -58,9 +58,12 @@ Vortek Studio shows the geometry in 3D, coloured by boundary condition;
 click a part to set its condition, edit the mesh, physics and run values
 on the left (they go straight into `case.toml`, comments kept), and mesh,
 set up, run or refine from the top, with residuals and forces live below.
-A case can start there too: **New case** takes STL files (picked, or
-dropped on the window) and makes the case; on a folder without one, Studio
-offers it at once. It needs a GPU with Vulkan, Metal, DirectX 12 or OpenGL.
+A case can start there too: **New case** takes STL files (picked in the
+desktop's file dialog, typed, or dropped on the window) and makes the case;
+on a folder without one, Studio offers it at once. It needs a GPU with
+Vulkan, Metal, DirectX 12 or OpenGL. File dialogs come from the desktop's
+xdg-desktop-portal on Linux; files dropped on the window do not arrive
+under Wayland yet.
 
 ## Scripts and agents
 
