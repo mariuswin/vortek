@@ -67,15 +67,22 @@ impl Scene {
             }
         }
         let tol = 1e-4 * (max - min).length();
-        let outer: Vec<bool> = (0..n)
-            .map(|p| {
-                domain_box.is_none() && n > 1 && {
-                    let faces = (0..3).filter(|&k| (lo[p][k] - min[k]).abs() < tol).count()
-                        + (0..3).filter(|&k| (hi[p][k] - max[k]).abs() < tol).count();
-                    faces >= 3
-                }
-            })
-            .collect();
+        // The sides of the whole box a part reaches, by axis.
+        let reaches = |p: usize| -> Vec<usize> {
+            (0..3)
+                .filter(|&k| (lo[p][k] - min[k]).abs() < tol)
+                .chain((0..3).filter(|&k| (hi[p][k] - max[k]).abs() < tol))
+                .collect()
+        };
+        // Something to look into: a part off the box's sides, or standing
+        // on one (stilts on a floor), but not lying flat in it (an inlet).
+        let inside = |p: usize| {
+            let r = reaches(p);
+            r.len() <= 1 && r.iter().all(|&k| hi[p][k] - lo[p][k] > tol)
+        };
+        let something_inside = (0..n).any(inside);
+        let outer: Vec<bool> =
+            (0..n).map(|p| domain_box.is_none() && something_inside && reaches(p).len() >= 3 && !inside(p)).collect();
         let mut focus = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
         for p in (0..n).filter(|&p| !outer[p]) {
             focus = (focus.0.min(lo[p]), focus.1.max(hi[p]));
@@ -135,11 +142,6 @@ impl Scene {
         (0.5 * (self.focus.1 - self.focus.0).length()).max(1e-6)
     }
 
-    /// The size of everything, for the depth range.
-    pub fn extent(&self) -> f32 {
-        (0.5 * (self.max - self.min).length()).max(1e-6)
-    }
-
     /// How each part is drawn by default.
     pub fn default_show(&self) -> Vec<Show> {
         self.outer.iter().map(|&o| if o { Show::FarSide } else { Show::Whole }).collect()
@@ -177,5 +179,52 @@ impl Scene {
             }
         }
         best
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The 12 triangles of a box, or of the faces of it that `keep` keeps
+    /// (by index: -x, +x, -y, +y, -z, +z), all of part `part`.
+    fn cuboid(g: &mut Geometry, lo: [f32; 3], hi: [f32; 3], part: u32, keep: &[usize]) {
+        let c = |i: usize| {
+            [
+                if i & 1 == 0 { lo[0] } else { hi[0] },
+                if i & 2 == 0 { lo[1] } else { hi[1] },
+                if i & 4 == 0 { lo[2] } else { hi[2] },
+            ]
+        };
+        let faces = [[0, 4, 6, 2], [1, 3, 7, 5], [0, 1, 5, 4], [2, 6, 7, 3], [0, 2, 3, 1], [4, 5, 7, 6]];
+        for &f in keep {
+            let base = g.points.len() as u32;
+            g.points.extend(faces[f].map(c));
+            g.triangles.extend([[base, base + 1, base + 2], [base, base + 2, base + 3]]);
+            g.triangle_part.extend([part, part]);
+        }
+    }
+
+    #[test]
+    fn only_what_encloses_something_is_cut_away() {
+        // A duct: walls round, an inlet and an outlet lying flat in its ends.
+        let mut duct = Geometry { parts: vec!["walls".into(), "inlet".into(), "outlet".into()], ..Default::default() };
+        cuboid(&mut duct, [0.0; 3], [4.0, 1.0, 1.0], 0, &[2, 3, 4, 5]);
+        cuboid(&mut duct, [0.0; 3], [4.0, 1.0, 1.0], 1, &[0]);
+        cuboid(&mut duct, [0.0; 3], [4.0, 1.0, 1.0], 2, &[1]);
+        assert_eq!(Scene::new(&duct).outer, [false, false, false]);
+
+        // A tunnel round a body on stilts: the tunnel is cut away.
+        let mut tunnel = Geometry {
+            parts: vec!["walls".into(), "floor".into(), "inlet".into(), "body".into(), "stilts".into()],
+            ..Default::default()
+        };
+        cuboid(&mut tunnel, [0.0; 3], [10.0, 4.0, 4.0], 0, &[2, 3, 5]);
+        cuboid(&mut tunnel, [0.0; 3], [10.0, 4.0, 4.0], 1, &[4]);
+        cuboid(&mut tunnel, [0.0; 3], [10.0, 4.0, 4.0], 2, &[0]);
+        cuboid(&mut tunnel, [3.0, 1.0, 0.5], [6.0, 3.0, 1.5], 3, &[0, 1, 2, 3, 4, 5]);
+        cuboid(&mut tunnel, [4.0, 1.9, 0.0], [4.2, 2.1, 0.5], 4, &[0, 1, 2, 3]);
+        let s = Scene::new(&tunnel);
+        assert_eq!(s.outer, [true, true, true, false, false]);
     }
 }

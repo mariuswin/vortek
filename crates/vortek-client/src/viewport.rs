@@ -115,6 +115,22 @@ fn fs_line() -> @location(0) vec4<f32> {
 }
 "#;
 
+/// How far along the view the box from `lo` to `hi` lies, from the eye at
+/// `eye` looking along `forward`: the nearest and farthest of its corners.
+fn depth_span(eye: Vec3, forward: Vec3, lo: Vec3, hi: Vec3) -> (f32, f32) {
+    let mut span = (f32::INFINITY, f32::NEG_INFINITY);
+    for i in 0..8 {
+        let c = Vec3::new(
+            if i & 1 == 0 { lo.x } else { hi.x },
+            if i & 2 == 0 { lo.y } else { hi.y },
+            if i & 4 == 0 { lo.z } else { hi.z },
+        );
+        let d = (c - eye).dot(forward);
+        span = (span.0.min(d), span.1.max(d));
+    }
+    span
+}
+
 /// An orbit camera round a target, z up.
 #[derive(Clone, Copy, Debug)]
 pub struct Camera {
@@ -137,14 +153,32 @@ impl Camera {
         }
     }
 
+    /// Near and far plane: a margin round the scene's box, and a near
+    /// plane close to the eye when the eye is inside the box.
+    pub fn depth_range(&self, scene: &Scene) -> (f32, f32) {
+        let eye = self.eye();
+        let forward = (self.target - eye).normalize_or_zero();
+        let (lo, hi) = match scene.domain_box {
+            Some((a, b)) => (a.min(scene.min), b.max(scene.max)),
+            None => (scene.min, scene.max),
+        };
+        let (dmin, dmax) = depth_span(eye, forward, lo, hi);
+        let pad = 0.02 * (hi - lo).length().max(1e-6);
+        let far = (dmax + pad).max(1e-6);
+        let near = (dmin - pad).max(far * 1e-5);
+        (near, far)
+    }
+
     pub fn eye(&self) -> Vec3 {
         let (cp, sp) = (self.pitch.cos(), self.pitch.sin());
         self.target + self.distance * Vec3::new(cp * self.yaw.cos(), cp * self.yaw.sin(), sp)
     }
 
-    pub fn view_proj(&self, aspect: f32, extent: f32) -> Mat4 {
-        let near = (self.distance - 2.0 * extent).max(self.distance * 1e-3);
-        let far = self.distance + 4.0 * extent;
+    /// Projection and view. The depth range is what the scene's box spans
+    /// in front of the eye, wherever the camera was turned, moved or
+    /// zoomed to, so nothing of it is cut off by the near or far plane.
+    pub fn view_proj(&self, aspect: f32, scene: &Scene) -> Mat4 {
+        let (near, far) = self.depth_range(scene);
         // wgpu's clip space: depth from 0 to 1, y up, as in Direct3D.
         glam::camera::rh::proj::directx::perspective(self.fov, aspect.max(1e-3), near, far)
             * glam::camera::rh::view::look_at_mat4(self.eye(), self.target, Vec3::Z)
@@ -398,7 +432,7 @@ impl Viewport {
     fn render(&mut self, rs: &RenderState, scene: &Scene, colors: &[[f32; 4]]) {
         let (Some(t), Some(cam)) = (&self.target, self.camera) else { return };
         let aspect = t.size[0] as f32 / t.size[1] as f32;
-        let mut u: Vec<f32> = cam.view_proj(aspect, scene.extent()).to_cols_array().to_vec();
+        let mut u: Vec<f32> = cam.view_proj(aspect, scene).to_cols_array().to_vec();
         let eye = cam.eye();
         u.extend([eye.x, eye.y, eye.z, 1.0]);
         // The key light: up and to the left of the eye, from in front.
@@ -508,7 +542,7 @@ impl Viewport {
                 (pos.x - rect.left()) / rect.width() * 2.0 - 1.0,
                 1.0 - (pos.y - rect.top()) / rect.height() * 2.0,
             );
-            let inv = cam.view_proj(rect.width() / rect.height(), scene.extent()).inverse();
+            let inv = cam.view_proj(rect.width() / rect.height(), scene).inverse();
             let near = inv * glam::Vec4::new(ndc.x, ndc.y, 0.0, 1.0);
             let far = inv * glam::Vec4::new(ndc.x, ndc.y, 1.0, 1.0);
             let (a, b) = (near.xyz() / near.w, far.xyz() / far.w);
@@ -536,5 +570,57 @@ impl Viewport {
             );
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vortek_protocol::Geometry;
+
+    #[test]
+    fn nothing_of_the_scene_is_cut_off_however_the_camera_moved() {
+        // Two triangles spanning a 10 x 2 x 2 box.
+        let g = Geometry {
+            parts: vec!["body".into()],
+            points: vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 2.0, 2.0], [0.0, 2.0, 2.0]],
+            triangles: vec![[0, 1, 2], [0, 2, 3]],
+            triangle_part: vec![0, 0],
+            domain_box: None,
+        };
+        let scene = Scene::new(&g);
+        let corners: Vec<Vec3> = (0..8)
+            .map(|i| {
+                Vec3::new(
+                    if i & 1 == 0 { 0.0 } else { 10.0 },
+                    if i & 2 == 0 { 0.0 } else { 2.0 },
+                    if i & 4 == 0 { 0.0 } else { 2.0 },
+                )
+            })
+            .collect();
+        let mut cam = Camera::fit(&scene);
+        for (target, distance, yaw, pitch) in [
+            (scene.centre(), cam.distance, -2.2, 0.45),
+            // Moved to the side, then turned back towards the body: it lies
+            // between the eye and the point turned round, all of it nearer
+            // than the old near plane (distance less twice the size).
+            (scene.centre() + Vec3::new(0.0, 40.0, 0.0), 60.0, -std::f32::consts::FRAC_PI_2, 0.0),
+            // Moved and zoomed out.
+            (scene.centre() + Vec3::new(0.0, 40.0, 0.0), 60.0, 1.0, 0.2),
+            // Looking straight down, from close.
+            (scene.centre(), 3.0, 0.0, 1.5),
+            // The eye inside the box.
+            (Vec3::new(5.0, 1.0, 1.0), 0.5, 0.3, 0.1),
+        ] {
+            (cam.target, cam.distance, cam.yaw, cam.pitch) = (target, distance, yaw, pitch);
+            let (near, far) = cam.depth_range(&scene);
+            let forward = (cam.target - cam.eye()).normalize();
+            assert!(near > 0.0 && near < far);
+            for c in &corners {
+                let d = (*c - cam.eye()).dot(forward);
+                assert!(d <= far, "{d} beyond the far plane {far}");
+                assert!(d < 0.0 || d >= near, "{d} before the near plane {near}");
+            }
+        }
     }
 }
