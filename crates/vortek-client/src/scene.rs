@@ -21,6 +21,19 @@ pub struct Scene {
     pub focus: (Vec3, Vec3),
 }
 
+/// An edge the view outlines, with the normals of the triangles on either
+/// side (the same twice on a border) and the part it belongs to.
+pub struct Edge {
+    pub a: Vec3,
+    pub b: Vec3,
+    pub n1: Vec3,
+    pub n2: Vec3,
+    pub part: u32,
+}
+
+/// Triangles meeting at more than this angle make a crease worth a line.
+const CREASE_DEG: f32 = 30.0;
+
 /// How a part is drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Show {
@@ -80,6 +93,36 @@ impl Scene {
             outer,
             focus,
         }
+    }
+
+    /// The edges that give the shape away: creases, borders, and where
+    /// two parts meet. Triangles of either winding count the same.
+    pub fn feature_edges(&self) -> Vec<Edge> {
+        let key = |p: Vec3| p.to_array().map(f32::to_bits);
+        let mut sides: std::collections::HashMap<([u32; 3], [u32; 3]), Vec<usize>> = Default::default();
+        for (t, tri) in self.corners.iter().enumerate() {
+            for k in 0..3 {
+                let (a, b) = (key(tri[k]), key(tri[(k + 1) % 3]));
+                sides.entry(if a < b { (a, b) } else { (b, a) }).or_default().push(t);
+            }
+        }
+        let normal = |t: usize| {
+            let c = self.corners[t];
+            (c[1] - c[0]).cross(c[2] - c[0]).normalize_or_zero()
+        };
+        let cos = CREASE_DEG.to_radians().cos();
+        let mut out = Vec::new();
+        for ((a, b), tris) in sides {
+            let (a, b) = (Vec3::from_array(a.map(f32::from_bits)), Vec3::from_array(b.map(f32::from_bits)));
+            let t1 = tris[0];
+            let t2 = tris.get(1).copied().unwrap_or(t1);
+            let (n1, n2) = (normal(t1), normal(t2));
+            let feature = tris.len() != 2 || self.part[t1] != self.part[t2] || n1.dot(n2).abs() < cos;
+            if feature {
+                out.push(Edge { a, b, n1, n2, part: self.part[t1] });
+            }
+        }
+        out
     }
 
     /// The middle of what the camera frames.

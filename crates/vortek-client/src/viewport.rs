@@ -20,6 +20,10 @@ const SHADER: &str = r#"
 struct Uniforms {
     view_proj: mat4x4<f32>,
     eye: vec4<f32>,
+    // The key light's direction (towards it), world space.
+    key: vec4<f32>,
+    // Distances from the eye at which the scene starts and ends.
+    depth: vec4<f32>,
     colors: array<vec4<f32>, 256>,
 };
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -49,13 +53,55 @@ fn fs(i: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     if (c.a < 0.25 || (c.a < 0.75 && front)) {
         discard;
     }
-    // A light at the eye: every face the camera sees is lit, front or back.
-    let n = normalize(i.normal);
+    // Lit as a surface facing the eye, whichever way the triangle is wound.
     let v = normalize(u.eye.xyz - i.world);
-    let lambert = abs(dot(n, v));
-    let base = c.rgb;
-    let rim = pow(1.0 - lambert, 4.0) * 0.12;
-    return vec4<f32>(base * (0.28 + 0.72 * lambert) + vec3<f32>(rim), 1.0);
+    var n = normalize(i.normal);
+    if (dot(n, v) < 0.0) {
+        n = -n;
+    }
+    return vec4<f32>(shade(c.rgb, n, v, i.world), 1.0);
+}
+
+// A key light from above and to the left of the eye, a sky above and the
+// ground below: the eye takes light to come from above, so it can tell the
+// inside of a box from its outside, which a light at the eye cannot.
+fn shade(base: vec3<f32>, n: vec3<f32>, v: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
+    let l = u.key.xyz;
+    let diffuse = max(dot(n, l), 0.0);
+    let fill = max(dot(n, normalize(v - l)), 0.0);
+    let sky = mix(0.16, 0.34, 0.5 + 0.5 * n.z);
+    let h = normalize(l + v);
+    let spec = pow(max(dot(n, h), 0.0), 48.0) * 0.18;
+    let lit = base * (sky + 0.62 * diffuse + 0.14 * fill) + vec3<f32>(spec);
+    // Farther is a little darker, nearer stands out.
+    let d = clamp((distance(u.eye.xyz, world) - u.depth.x) / max(u.depth.y - u.depth.x, 1e-6), 0.0, 1.0);
+    return lit * (1.0 - 0.3 * d);
+}
+
+struct EdgeOut {
+    @builtin(position) clip: vec4<f32>,
+};
+
+// An edge worth seeing: a crease, a border, where parts meet. Drawn where
+// its part is: not at all for a hidden part, and for one cut away only
+// where a face of the far side, the side shown, meets it.
+@vertex
+fn vs_edge(@location(0) pos: vec3<f32>, @location(1) n1: vec3<f32>, @location(2) n2: vec3<f32>, @location(3) part: u32) -> EdgeOut {
+    var o: EdgeOut;
+    let a = u.colors[min(part, 255u)].a;
+    let to_eye = u.eye.xyz - pos;
+    let far_side = dot(n1, to_eye) < 0.0 || dot(n2, to_eye) < 0.0;
+    if (a < 0.25 || (a < 0.75 && !far_side)) {
+        o.clip = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        return o;
+    }
+    o.clip = u.view_proj * vec4<f32>(pos, 1.0);
+    return o;
+}
+
+@fragment
+fn fs_edge() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.008, 0.008, 0.010, 1.0);
 }
 
 @vertex
@@ -124,9 +170,12 @@ pub struct Interaction {
 pub struct Viewport {
     pipeline: wgpu::RenderPipeline,
     lines: wgpu::RenderPipeline,
+    edge_pipeline: wgpu::RenderPipeline,
     uniforms: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     mesh: Option<(wgpu::Buffer, u32)>,
+    /// The scene's feature edges.
+    edges: Option<(wgpu::Buffer, u32)>,
     box_lines: Option<(wgpu::Buffer, u32)>,
     target: Option<Target>,
     texture: Option<egui::TextureId>,
@@ -148,7 +197,7 @@ impl Viewport {
         });
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("viewport uniforms"),
-            size: (16 + 4 + 4 * MAX_PARTS as u64) * 4,
+            size: (16 + 4 + 4 + 4 + 4 * MAX_PARTS as u64) * 4,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -175,12 +224,17 @@ impl Viewport {
             bind_group_layouts: &[&layout],
             push_constant_ranges: &[],
         });
+        // Triangles pushed back a little, so that edges lying on them win.
         let depth = |write: bool| wgpu::DepthStencilState {
             format: DEPTH,
             depth_write_enabled: write,
             depth_compare: wgpu::CompareFunction::LessEqual,
             stencil: Default::default(),
-            bias: Default::default(),
+            bias: if write {
+                wgpu::DepthBiasState { constant: 2, slope_scale: 1.5, clamp: 0.0 }
+            } else {
+                Default::default()
+            },
         };
         let make = |vs: &str, fs: &str, buffers: &[wgpu::VertexBufferLayout], topology: wgpu::PrimitiveTopology| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -219,17 +273,23 @@ impl Viewport {
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &wgpu::vertex_attr_array![0 => Float32x3],
         };
+        let edge_layout = wgpu::VertexBufferLayout {
+            array_stride: 40,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Uint32],
+        };
         Viewport {
             pipeline: make("vs", "fs", &[tri_layout], wgpu::PrimitiveTopology::TriangleList),
             lines: make("vs_line", "fs_line", &[line_layout], wgpu::PrimitiveTopology::LineList),
+            edge_pipeline: make("vs_edge", "fs_edge", &[edge_layout], wgpu::PrimitiveTopology::LineList),
             uniforms,
             bind_group,
             mesh: None,
+            edges: None,
             box_lines: None,
             target: None,
             texture: None,
             camera: None,
-            // sRGB (30, 33, 40), as linear.
             // The window's background (28, 28, 30), in linear light.
             background: [0.0116, 0.0116, 0.0130],
         }
@@ -251,6 +311,22 @@ impl Viewport {
             usage: wgpu::BufferUsages::VERTEX,
         });
         self.mesh = Some((buffer, (scene.corners.len() * 3) as u32));
+        let edges = scene.feature_edges();
+        let mut data: Vec<u8> = Vec::with_capacity(edges.len() * 2 * 40);
+        for e in &edges {
+            for p in [e.a, e.b] {
+                data.extend(floats_to_bytes(&[p.x, p.y, p.z, e.n1.x, e.n1.y, e.n1.z, e.n2.x, e.n2.y, e.n2.z]));
+                data.extend(e.part.min(MAX_PARTS as u32 - 1).to_le_bytes());
+            }
+        }
+        self.edges = (!edges.is_empty()).then(|| {
+            let buffer = rs.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("edges"),
+                contents: &data,
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            (buffer, (edges.len() * 2) as u32)
+        });
         self.box_lines = scene.domain_box.map(|(lo, hi)| {
             let c = |i: usize| {
                 [
@@ -325,6 +401,15 @@ impl Viewport {
         let mut u: Vec<f32> = cam.view_proj(aspect, scene.extent()).to_cols_array().to_vec();
         let eye = cam.eye();
         u.extend([eye.x, eye.y, eye.z, 1.0]);
+        // The key light: up and to the left of the eye, from in front.
+        let back = (eye - cam.target).normalize_or_zero();
+        let right = Vec3::Z.cross(back).normalize_or_zero();
+        let up = back.cross(right);
+        let key = (-0.55 * right + 0.75 * up + 0.6 * back).normalize_or_zero();
+        u.extend([key.x, key.y, key.z, 0.0]);
+        let to_centre = (scene.centre() - eye).length();
+        let r = scene.radius();
+        u.extend([(to_centre - r).max(0.0), to_centre + r, 0.0, 0.0]);
         for i in 0..MAX_PARTS {
             let c = colors.get(i).copied().unwrap_or([0.6, 0.6, 0.6, 1.0]);
             u.extend(c);
@@ -355,6 +440,11 @@ impl Viewport {
             pass.set_bind_group(0, &self.bind_group, &[]);
             if let Some((buf, n)) = &self.mesh {
                 pass.set_pipeline(&self.pipeline);
+                pass.set_vertex_buffer(0, buf.slice(..));
+                pass.draw(0..*n, 0..1);
+            }
+            if let Some((buf, n)) = &self.edges {
+                pass.set_pipeline(&self.edge_pipeline);
                 pass.set_vertex_buffer(0, buf.slice(..));
                 pass.draw(0..*n, 0..1);
             }
