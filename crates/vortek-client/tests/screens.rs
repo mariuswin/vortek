@@ -31,6 +31,17 @@ fn screens() {
         h.run_steps(4);
         h.render().unwrap().save(out.join("selected.png")).unwrap();
     }
+    // The mesh, cut through the middle along VORTEK_SCREEN_CUT (x, y or z),
+    // and the worst face.
+    if let Ok(axis) = std::env::var("VORTEK_SCREEN_CUT") {
+        let axis = ["x", "y", "z"].iter().position(|a| *a == axis);
+        h.state_mut().show_mesh(axis, 0.5, std::time::Duration::from_secs(60));
+        h.run_steps(4);
+        h.render().unwrap().save(out.join("mesh.png")).unwrap();
+        h.state_mut().show_next_bad_face(std::time::Duration::from_secs(60));
+        h.run_steps(4);
+        h.render().unwrap().save(out.join("bad.png")).unwrap();
+    }
 }
 
 /// A case made in the window: an empty folder, an STL dropped on it, the

@@ -21,7 +21,8 @@ use vortek_case::{Around, CaseFile, TimeMode};
 use vortek_engine::refine::{RefineOptions, refine};
 use vortek_engine::{Progress, Project, forces, mesh, run_with, setup};
 use vortek_protocol::{
-    Command, Connection, Edit, Event, ForceSummary, Forces, Geometry, Job, Message, Request, Results, State, Step,
+    BadFace, Command, Connection, Cut, Edit, Event, ForceSummary, Forces, Geometry, Job, MeshSurface, Message, Request,
+    Results, State, Step,
 };
 
 pub use vortek_engine::CASE_FILE;
@@ -88,7 +89,19 @@ struct Service {
     seen: Option<SystemTime>,
     running: Option<Running>,
     results_sent: Instant,
+    /// The mesh, while a viewer looks at it (see `mesh_view`).
+    mesh: Option<HeldMesh>,
 }
+
+/// A mesh held for a viewer: what it was read from, and when it was last
+/// asked for. Let go after `MESH_IDLE` without a question.
+struct HeldMesh {
+    view: vortek_engine::meshview::MeshView,
+    file: Option<SystemTime>,
+    used: Instant,
+}
+
+const MESH_IDLE: Duration = Duration::from_secs(60);
 
 /// FNV-1a, 64 bits, as hex: the revision of a text.
 fn revision(text: &str) -> String {
@@ -106,7 +119,7 @@ fn modified(path: &Path) -> Option<SystemTime> {
 
 impl Service {
     fn new(out: Sender<Message>) -> Service {
-        Service { out, dir: None, geometry: None, seen: None, running: None, results_sent: Instant::now() }
+        Service { out, dir: None, geometry: None, seen: None, running: None, results_sent: Instant::now(), mesh: None }
     }
 
     fn send(&self, reply_to: Option<u64>, event: Event) {
@@ -192,7 +205,73 @@ impl Service {
                     _ => self.reject(r.id, "no job is running"),
                 }
             }
+            Command::GetMesh => match self.mesh_view() {
+                Ok(v) => {
+                    let s = v.surface();
+                    let bad = s
+                        .bad
+                        .iter()
+                        .map(|b| BadFace {
+                            position: b.position,
+                            angle: match b.why {
+                                vortek_engine::meshview::Bad::Pyramid => None,
+                                vortek_engine::meshview::Bad::NonOrtho(a) => Some(a),
+                            },
+                        })
+                        .collect();
+                    let surface = MeshSurface {
+                        patches: s.patches,
+                        points: s.points,
+                        face_start: s.face_start,
+                        face_points: s.face_points,
+                        face_patch: s.face_patch,
+                        cells: s.cells,
+                        bounds: s.bounds,
+                        bad,
+                    };
+                    self.send(id, Event::Mesh(surface));
+                }
+                Err(e) => self.reject(r.id, e),
+            },
+            Command::GetCut { axis, position } => match self.mesh_view() {
+                Ok(v) => {
+                    let c = v.cut(axis as usize, position);
+                    let cut = Cut {
+                        axis: c.axis as u8,
+                        position: c.position,
+                        points: c.points,
+                        segments: c.segments,
+                        cell_start: c.cell_start,
+                        cell_kind: c.cell_kind,
+                    };
+                    self.send(id, Event::Cut(cut));
+                }
+                Err(e) => self.reject(r.id, e),
+            },
         }
+    }
+
+    /// The case's mesh for a viewer: held from the last question, read
+    /// again when the mesh changed.
+    fn mesh_view(&mut self) -> Result<&vortek_engine::meshview::MeshView, String> {
+        let project = Project::open(self.dir.as_ref().expect("a case is open")).map_err(|e| e.to_string())?;
+        let file = modified(&project.path(".vortek/mesh.view"));
+        let fresh = self.mesh.as_ref().is_some_and(|m| m.file.is_some() && m.file == file);
+        if !fresh {
+            self.mesh = None;
+            let had_file = file.is_some();
+            let view = vortek_engine::meshview::load(&project).map_err(|e| e.to_string())?;
+            let file = modified(&project.path(".vortek/mesh.view"));
+            self.mesh = Some(HeldMesh { view, file, used: Instant::now() });
+            if !had_file {
+                // Made from constant/polyMesh just now: the state can say
+                // how many faces to check.
+                self.send_state(None);
+            }
+        }
+        let held = self.mesh.as_mut().expect("held above");
+        held.used = Instant::now();
+        Ok(&held.view)
     }
 
     fn open(&mut self, id: u64, dir: PathBuf) {
@@ -205,6 +284,7 @@ impl Service {
             }
             self.dir = Some(dir);
             self.geometry = None;
+            self.mesh = None;
         }
         self.send_state(Some(id));
         self.send_geometry(Some(id));
@@ -283,6 +363,7 @@ impl Service {
             }
         };
         state.cells = vortek_engine::mesh_cells(&project);
+        state.bad_faces = vortek_engine::meshview::summary(&project).map(|(_, bad)| bad);
         let around = project.case().domain.around.is_some();
         match self.geometry_for(&project) {
             Ok(g) => {
@@ -395,6 +476,9 @@ impl Service {
     /// Between commands: a job that ended, a case changed on disk, results
     /// of a run going on.
     fn tick(&mut self) {
+        if self.mesh.as_ref().is_some_and(|m| m.used.elapsed() > MESH_IDLE) {
+            self.mesh = None;
+        }
         if self.dir.is_none() {
             return;
         }

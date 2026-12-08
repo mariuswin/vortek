@@ -265,7 +265,12 @@ impl Case {
         let own = self.next_id.fetch_add(1, Ordering::Relaxed);
         let question = matches!(
             command,
-            Command::Open { .. } | Command::GetState | Command::GetGeometry | Command::GetResults
+            Command::Open { .. }
+                | Command::GetState
+                | Command::GetGeometry
+                | Command::GetResults
+                | Command::GetMesh
+                | Command::GetCut { .. }
         );
         self.routes.lock().unwrap().asked.insert(own, Asked { member, id, question });
         requests.send(Request { id: own, command }).map_err(|_| STOPPING.to_owned())

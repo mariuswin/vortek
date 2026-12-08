@@ -20,7 +20,7 @@ use eframe::egui::{self, Color32, RichText};
 use egui_plot::{Legend, Line, Plot, PlotPoints};
 use toml_edit::{InlineTable, Value};
 use vortek_case::{Boundary, CaseError, CaseFile, Fluid, Inflow, TimeMode, Turbulence, WallTreatment};
-use vortek_protocol::{Command, Connection, Event, GeometryFile, Job, Results, State, Step};
+use vortek_protocol::{Command, Connection, Cut, Event, GeometryFile, Job, MeshSurface, Results, State, Step};
 
 use crate::scene::{Scene, Show};
 use crate::theme::{self, ACCENT, DIM, ERROR, ROW_HOVER, SELECTED, TEXT, WARN};
@@ -198,6 +198,27 @@ pub struct App {
     open_typed: Option<String>,
     /// The log asked for, by a click on the status.
     show_log: bool,
+    /// The view shows the mesh rather than the geometry.
+    mesh_mode: bool,
+    /// The mesh's boundary, asked for once per mesh, and whether the view
+    /// has it.
+    surface: Option<MeshSurface>,
+    surface_asked: Option<u64>,
+    surface_shown: bool,
+    /// The cut: along which axis, where (0 to 1 of the mesh's extent), the
+    /// last that came, the one asked for and not come yet, whether to ask
+    /// again when it comes (one at a time, the latest), and whether the
+    /// view has it.
+    cut_axis: Option<usize>,
+    cut_at: f32,
+    cut: Option<Cut>,
+    cut_asked: Option<u64>,
+    cut_again: bool,
+    cut_shown: bool,
+    /// The bad face shown, of `surface.bad`; and one to show once the
+    /// surface comes.
+    spot: Option<usize>,
+    spot_wanted: bool,
 }
 
 impl App {
@@ -238,6 +259,18 @@ impl App {
             picks: channel(),
             open_typed: None,
             show_log: false,
+            mesh_mode: false,
+            surface: None,
+            surface_asked: None,
+            surface_shown: false,
+            cut_axis: None,
+            cut_at: 0.5,
+            cut: None,
+            cut_asked: None,
+            cut_again: false,
+            cut_shown: false,
+            spot: None,
+            spot_wanted: false,
         }
     }
 
@@ -257,6 +290,35 @@ impl App {
         }
     }
 
+    /// Shows the mesh, cut along `axis` at `at` (0 to 1 of its extent), as
+    /// the controls over the view would, and waits until it has come (for
+    /// pictures taken without a window).
+    pub fn show_mesh(&mut self, axis: Option<usize>, at: f32, timeout: Duration) {
+        self.mesh_mode = true;
+        (self.cut_axis, self.cut_at) = (axis, at);
+        self.ask_mesh();
+        self.wait_mesh(timeout);
+    }
+
+    /// Shows the next bad face, as the button in the panel would, and waits.
+    pub fn show_next_bad_face(&mut self, timeout: Duration) {
+        self.show_spot(self.spot.map_or(0, |i| i + 1));
+        self.wait_mesh(timeout);
+    }
+
+    fn wait_mesh(&mut self, timeout: Duration) {
+        let t = Instant::now();
+        while t.elapsed() < timeout {
+            self.take_events();
+            let surface = self.surface.is_some() && !self.spot_wanted;
+            let cut = self.cut_axis.is_none() || (self.cut.is_some() && self.cut_asked.is_none());
+            if surface && cut {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// Selects a part by name, as a click on it would.
     pub fn select(&mut self, part: &str) {
         self.selected = Some(part.to_owned());
@@ -267,6 +329,8 @@ impl App {
     fn apply_state(&mut self, state: State) {
         if self.state.as_ref().is_some_and(|s| s.dir != state.dir) {
             // Another case: nothing of the last one stays.
+            self.forget_mesh();
+            self.mesh_mode = false;
             self.selected = None;
             self.scene = None;
             self.log.clear();
@@ -344,6 +408,34 @@ impl App {
                         self.uploaded = false;
                     }
                 }
+                Event::Mesh(surface) => {
+                    self.surface = Some(surface);
+                    self.surface_asked = None;
+                    self.surface_shown = false;
+                    if std::mem::take(&mut self.spot_wanted) {
+                        self.show_spot(0);
+                    } else {
+                        self.ask_cut();
+                    }
+                }
+                Event::Cut(cut) => {
+                    if m.reply_to.is_some() && m.reply_to == self.cut_asked {
+                        self.cut_asked = None;
+                    }
+                    self.cut = Some(cut);
+                    self.cut_shown = false;
+                    if self.cut_again {
+                        self.ask_cut();
+                    }
+                }
+                Event::Rejected { reason }
+                    if m.reply_to.is_some() && (m.reply_to == self.surface_asked || m.reply_to == self.cut_asked) =>
+                {
+                    // No mesh to show after all (it is being made anew, say).
+                    self.forget_mesh();
+                    self.mesh_mode = false;
+                    self.last = Some(Err(reason));
+                }
                 Event::Results(r) => {
                     // While a run goes on its steps come one by one.
                     if self.job.is_none() {
@@ -386,6 +478,15 @@ impl App {
                 }
                 Event::JobLog { line } => self.log.push(line),
                 Event::JobProgress { step } => self.residuals.push(step),
+                Event::JobFinished { job: Job::Mesh | Job::Refine { .. }, ok, summary } => {
+                    // A new mesh: the one shown is gone.
+                    self.forget_mesh();
+                    if !ok {
+                        self.log.push(format!("error: {summary}"));
+                    }
+                    self.last = Some(if ok { Ok(summary) } else { Err(summary) });
+                    self.job = None;
+                }
                 Event::JobFinished { ok, summary, .. } => {
                     if !ok {
                         self.log.push(format!("error: {summary}"));
@@ -430,6 +531,68 @@ impl App {
         }
         // The engine tells about changes as they happen; look again soon.
         ctx.request_repaint_after(Duration::from_millis(if self.job.is_some() { 100 } else { 250 }));
+    }
+
+    fn ask_mesh(&mut self) {
+        if self.surface.is_none() && self.surface_asked.is_none() {
+            self.surface_asked = Some(self.connection.send(Command::GetMesh));
+        }
+    }
+
+    /// Asks for the cut where it is set now: at once, or when the one on
+    /// its way has come.
+    fn ask_cut(&mut self) {
+        let (Some(axis), Some(s)) = (self.cut_axis, &self.surface) else { return };
+        if self.cut_asked.is_some() {
+            self.cut_again = true;
+            return;
+        }
+        let (lo, hi) = (s.bounds.0[axis], s.bounds.1[axis]);
+        let position = f64::from(lo + self.cut_at.clamp(0.0, 1.0) * (hi - lo));
+        self.cut_asked = Some(self.connection.send(Command::GetCut { axis: axis as u8, position }));
+        self.cut_again = false;
+    }
+
+    fn forget_mesh(&mut self) {
+        (self.surface, self.surface_asked, self.surface_shown) = (None, None, false);
+        (self.cut, self.cut_asked, self.cut_again, self.cut_shown) = (None, None, false, false);
+        (self.spot, self.spot_wanted) = (None, false);
+        if let Some(v) = &mut self.viewport {
+            v.clear_mesh();
+        }
+    }
+
+    /// Shows bad face `i`: the mesh, cut through it across the view, the
+    /// camera on it.
+    fn show_spot(&mut self, i: usize) {
+        self.mesh_mode = true;
+        let Some(s) = &self.surface else {
+            self.spot_wanted = true;
+            self.ask_mesh();
+            return;
+        };
+        if s.bad.is_empty() {
+            return;
+        }
+        let i = i % s.bad.len();
+        let spot = glam::Vec3::from_array(s.bad[i].position);
+        let (lo, hi) = (glam::Vec3::from_array(s.bounds.0), glam::Vec3::from_array(s.bounds.1));
+        if let Some(cam) = self.viewport.as_mut().and_then(|v| v.camera.as_mut()) {
+            let along = (cam.target - cam.eye()).abs();
+            let axis = if along.x >= along.y && along.x >= along.z {
+                0
+            } else if along.y >= along.z {
+                1
+            } else {
+                2
+            };
+            self.cut_axis = Some(axis);
+            self.cut_at = (spot[axis] - lo[axis]) / (hi[axis] - lo[axis]).max(1e-30);
+            cam.target = spot;
+            cam.distance = cam.distance.min(0.06 * (hi - lo).length());
+        }
+        self.spot = Some(i);
+        self.ask_cut();
     }
 
     fn open(&mut self, dir: &Path) {
@@ -1051,6 +1214,25 @@ impl App {
         if let Some(n) = state.cells {
             ui.label(RichText::new(format!("{} cells", thousands(n))).small().color(DIM));
         }
+        if let Some(n) = state.bad_faces.filter(|&n| n > 0) {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("{} faces to check", thousands(n))).small().color(WARN)).on_hover_text(
+                    "Faces OpenFOAM complains about: failing the pyramid test, or over 70 degrees non-orthogonal",
+                );
+                if ui.small_button(if self.spot.is_some() { "Next" } else { "Show" }).clicked() {
+                    self.show_spot(self.spot.map_or(0, |i| i + 1));
+                }
+            });
+            if let (Some(i), Some(s)) = (self.spot, &self.surface)
+                && let Some(b) = s.bad.get(i)
+            {
+                let what = match b.angle {
+                    Some(a) => format!("{a:.0}° non-orthogonal"),
+                    None => "fails the pyramid test".to_owned(),
+                };
+                ui.label(RichText::new(format!("{} of the {} worst: {what}", i + 1, s.bad.len())).small().color(DIM));
+            }
+        }
         if let Some(w) = &state.sizes_warning {
             ui.label(RichText::new(capitalised(w)).small().color(WARN));
         } else if let Some(e) = &state.sizes_problem {
@@ -1311,12 +1493,55 @@ impl App {
             })
             .collect();
         let rect = ui.available_rect_before_wrap();
+        let meshed = self.state.as_ref().is_some_and(|s| s.cells.is_some());
+        if !meshed {
+            self.mesh_mode = false;
+        }
+        if self.mesh_mode {
+            self.ask_mesh();
+        }
+        // The mesh's patches drawn as the parts of the same name are.
+        let mesh_colors: Option<Vec<[f32; 4]>> = self.surface.as_ref().map(|m| {
+            m.patches
+                .iter()
+                .map(|name| {
+                    let i = scene.part_names.iter().position(|n| n == name);
+                    let [r, g, b] = theme::linear(self.part_color(name));
+                    let a = match i.and_then(|i| self.show.get(i)) {
+                        Some(Show::Hidden) => 0.0,
+                        Some(Show::FarSide) => 0.5,
+                        _ => 1.0,
+                    };
+                    [r, g, b, a]
+                })
+                .collect()
+        });
         if let Some(viewport) = &mut self.viewport {
             if !self.uploaded {
                 viewport.set_scene(rs, &scene);
                 self.uploaded = true;
             }
-            let interaction = viewport.show(ui, rs, &scene, &colors, &self.show);
+            if let Some(m) = &self.surface
+                && !self.surface_shown
+            {
+                viewport.set_mesh(rs, m);
+                self.surface_shown = true;
+            }
+            if !self.cut_shown {
+                viewport.set_cut(rs, self.cut.as_ref(), cut_color);
+                self.cut_shown = true;
+            }
+            viewport.mesh_mode = self.mesh_mode && self.surface.is_some();
+            viewport.clip = self
+                .cut
+                .as_ref()
+                .filter(|c| Some(c.axis as usize) == self.cut_axis)
+                .map(|c| (c.axis as usize, c.position as f32));
+            let colors = match (&mesh_colors, viewport.mesh_mode) {
+                (Some(m), true) => m.as_slice(),
+                _ => colors.as_slice(),
+            };
+            let interaction = viewport.show(ui, rs, &scene, colors, &self.show);
             self.hovered = interaction.hovered;
             match interaction.clicked {
                 Some(Some(part)) => self.select(&scene.part_names[part]),
@@ -1340,7 +1565,78 @@ impl App {
                 TEXT,
             );
         }
+        // A ring round the bad face shown.
+        if let (true, Some(i), Some(s), Some(v)) = (self.mesh_mode, self.spot, &self.surface, &self.viewport)
+            && let (Some(b), Some(cam)) = (s.bad.get(i), v.camera)
+        {
+            let clip = cam.view_proj(rect.width() / rect.height(), &scene)
+                * glam::Vec4::new(b.position[0], b.position[1], b.position[2], 1.0);
+            if clip.w > 0.0 {
+                let ndc = clip.truncate() / clip.w;
+                let at = egui::pos2(
+                    rect.left() + (ndc.x + 1.0) * 0.5 * rect.width(),
+                    rect.top() + (1.0 - ndc.y) * 0.5 * rect.height(),
+                );
+                painter.circle_stroke(at, 9.0, egui::Stroke::new(2.0, ACCENT));
+            }
+        }
         self.scene = Some(scene);
+        if meshed {
+            self.view_controls(ui.ctx(), rect);
+        }
+    }
+
+    /// Over the view, once there is a mesh: geometry or mesh, and in the
+    /// mesh, the cut.
+    fn view_controls(&mut self, ctx: &egui::Context, rect: egui::Rect) {
+        let frame = egui::Frame::new()
+            .fill(Color32::from_rgba_unmultiplied(44, 44, 46, 235))
+            .corner_radius(8)
+            .inner_margin(egui::Margin::same(4));
+        egui::Area::new(egui::Id::new("view-mode"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(rect.right_top() + egui::vec2(-12.0, 12.0))
+            .pivot(egui::Align2::RIGHT_TOP)
+            .show(ctx, |ui| {
+                frame.show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.mesh_mode, false, "Geometry");
+                        ui.selectable_value(&mut self.mesh_mode, true, "Mesh");
+                        if self.mesh_mode && self.surface.is_none() {
+                            ui.spinner();
+                        }
+                    });
+                });
+            });
+        if !self.mesh_mode || self.surface.is_none() {
+            return;
+        }
+        egui::Area::new(egui::Id::new("cut"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(rect.center_bottom() + egui::vec2(0.0, -16.0))
+            .pivot(egui::Align2::CENTER_BOTTOM)
+            .show(ctx, |ui| {
+                frame.show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("Cut").color(DIM));
+                        for (k, label) in ["X", "Y", "Z"].into_iter().enumerate() {
+                            let on = self.cut_axis == Some(k);
+                            if ui.selectable_label(on, label).clicked() {
+                                self.cut_axis = if on { None } else { Some(k) };
+                                self.spot = None;
+                                self.ask_cut();
+                            }
+                        }
+                        if self.cut_axis.is_some() {
+                            ui.spacing_mut().slider_width = 280.0;
+                            if ui.add(egui::Slider::new(&mut self.cut_at, 0.0..=1.0).show_value(false)).changed() {
+                                self.ask_cut();
+                            }
+                        }
+                    });
+                });
+            });
     }
 }
 
@@ -1486,6 +1782,24 @@ fn model_tip((t, w): (Turbulence, WallTreatment)) -> &'static str {
         (_, WallTreatment::WallFunctions) => "Wall functions: the first layer in the log region, y+ about 60.",
         (_, WallTreatment::WallResolved) => "The boundary layer resolved: y+ about 1 at the first layer, 40 layers.",
     }
+}
+
+/// The colour of a cell in a cut (linear RGB): red next to a face that
+/// fails the pyramid test, orange next to one over 70 degrees, else by
+/// kind: hex, layer, polyhedron.
+fn cut_color(kind: u8) -> [f32; 3] {
+    let c = if kind & 0x80 != 0 {
+        Color32::from_rgb(240, 84, 72)
+    } else if kind & 0x40 != 0 {
+        Color32::from_rgb(242, 170, 64)
+    } else {
+        match kind & 0x3 {
+            0 => Color32::from_rgb(150, 156, 168),
+            1 => Color32::from_rgb(104, 168, 182),
+            _ => Color32::from_rgb(190, 172, 140),
+        }
+    };
+    theme::linear(c)
 }
 
 /// `s` with its first letter a capital.

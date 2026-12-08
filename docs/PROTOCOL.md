@@ -46,6 +46,8 @@ and make the edit anew. Without `base` an edit applies to whatever is there.
 | `replace` | `base`, `text`: the whole `case.toml` | `state` or `rejected` |
 | `start` | `job` | `job_started`, `job_*` events, `job_finished` |
 | `stop` | | the job's `job_finished` |
+| `get_mesh` | | `mesh` |
+| `get_cut` | `axis` (0 x, 1 y, 2 z), `position` | `cut` |
 
 Edits; keys go from the top of `case.toml`, values are TOML as written in
 the file (so a string carries its quotes):
@@ -76,15 +78,22 @@ Jobs, one at a time:
 ```
 
 `setup` keeps files changed by hand unless `force`; `run` sets the case up
-first the same way, so a client need not. A `run` goes on from the
+first the same way, so a client need not.
+
+The engine reads a mesh for `get_mesh` and `get_cut` from a compact file it
+writes when meshing (`.vortek/mesh.view`), and lets it go when nobody has
+asked for a minute; a client asks for one cut at a time, the next when the
+last has come. A `run` goes on from the
 latest saved time; `stop` ends it, and the next `run` goes on again.
 
 ## Events
 
 | event | fields |
 |---|---|
-| `state` | `dir`, `name`, `revision`, `text` (the `case.toml`), `problem` (why the case cannot be meshed, if so), `parts` (every part a condition can be set on), `sizes` (what the mesher derives, in metres, by name) or `sizes_problem`, `sizes_warning` (what is off about them, if anything), `cells` (of the mesh, if any), `job` (running, if any) |
+| `state` | `dir`, `name`, `revision`, `text` (the `case.toml`), `problem` (why the case cannot be meshed, if so), `parts` (every part a condition can be set on), `sizes` (what the mesher derives, in metres, by name) or `sizes_problem`, `sizes_warning` (what is off about them, if anything), `bad_faces` (of the mesh, if any), `cells` (of the mesh, if any), `job` (running, if any) |
 | `geometry` | `parts`, `points`, `triangles`, `triangle_part`, `domain_box` (lowest and highest corner of the box round the geometry, if any) |
+| `mesh` | the boundary faces: `patches`, `points`, `face_start`, `face_points` (face `i` is `face_points[face_start[i]..face_start[i+1]]`), `face_patch`; `cells`, `bounds`, and `bad`: the worst faces, `position` and `angle` (none for a face failing the pyramid test) |
+| `cut` | `axis`, `position`, `points` (in the plane: the two axes after `axis` in turn), `segments` (pairs of points), `cell_start` (cell `i`'s segments are `segments[cell_start[i]..cell_start[i+1]]`), `cell_kind` (0 hex, 1 layer, 2 polyhedron; +64 next to a face over 70 degrees, +128 next to one failing the pyramid test) |
 | `results` | `steps` (time and initial residuals per field), `forces` (per `[forces.<name>]`: `patches`, `summary` with `cd`, `cl`, their means over the last third and the range of Cd, and the history as `columns` and `rows`) |
 | `rejected` | `reason` |
 | `job_started` | `job` |

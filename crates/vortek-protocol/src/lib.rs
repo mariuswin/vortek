@@ -74,6 +74,11 @@ pub enum Command {
     /// Stops the running job. A run goes on from its last saved time when
     /// started again.
     Stop,
+    /// The mesh's boundary faces and its worst faces. Answered with `mesh`.
+    GetMesh,
+    /// The mesh's cells cut by the plane where coordinate `axis` (0 x, 1 y,
+    /// 2 z) is `position`. Answered with `cut`.
+    GetCut { axis: u8, position: f64 },
 }
 
 /// A geometry file for a new case: the name it gets in the case's
@@ -175,6 +180,8 @@ pub enum Event {
     State(State),
     Geometry(Geometry),
     Results(Results),
+    Mesh(MeshSurface),
+    Cut(Cut),
     /// A command that could not be carried out, and why.
     Rejected {
         reason: String,
@@ -223,6 +230,10 @@ pub struct State {
     pub sizes: Vec<(String, f64)>,
     /// Why there are no sizes, if there are none.
     pub sizes_problem: Option<String>,
+    /// Faces of the mesh OpenFOAM complains about (failing the pyramid
+    /// test, or over 70 degrees), if there is a mesh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bad_faces: Option<usize>,
     /// What is off about the sizes, if anything (layers thicker than the
     /// cells next to them).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -231,6 +242,47 @@ pub struct State {
     pub cells: Option<usize>,
     /// The job running, if any.
     pub job: Option<Job>,
+}
+
+/// The mesh's boundary, for drawing.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MeshSurface {
+    pub patches: Vec<String>,
+    pub points: Vec<[f32; 3]>,
+    /// Face `i` is `face_points[face_start[i]..face_start[i + 1]]`.
+    pub face_start: Vec<u32>,
+    pub face_points: Vec<u32>,
+    /// The patch of each face, an index into `patches`.
+    pub face_patch: Vec<u32>,
+    pub cells: usize,
+    /// The lowest and highest corner of the mesh.
+    pub bounds: ([f32; 3], [f32; 3]),
+    /// The worst faces, worst first (at most a few hundred).
+    pub bad: Vec<BadFace>,
+}
+
+/// A face OpenFOAM complains about: one that fails the pyramid test
+/// (`angle` none), or one over 70 degrees of non-orthogonality.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BadFace {
+    pub position: [f32; 3],
+    pub angle: Option<f32>,
+}
+
+/// The cells a plane cuts: for each, the segments where its faces cross
+/// the plane. Points are in the plane, given by the two axes after `axis`
+/// in turn (for a cut along y: z, then x).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Cut {
+    pub axis: u8,
+    pub position: f64,
+    pub points: Vec<[f32; 2]>,
+    pub segments: Vec<[u32; 2]>,
+    /// Cell `i`'s segments are `segments[cell_start[i]..cell_start[i + 1]]`.
+    pub cell_start: Vec<u32>,
+    /// Per cell: 0 hex, 1 prism layer, 2 polyhedron; plus 64 next to a
+    /// face over 70 degrees, 128 next to one failing the pyramid test.
+    pub cell_kind: Vec<u8>,
 }
 
 /// The geometry: triangles with their part.
@@ -350,6 +402,8 @@ mod tests {
             Command::Replace { base: None, text: "[run]\niterations = 10\n".into() },
             Command::Start { job: Job::Refine { factor: 2.0, yplus: Some(50.0), map: true, then_run: true } },
             Command::Stop,
+            Command::GetMesh,
+            Command::GetCut { axis: 2, position: 0.25 },
         ];
         let car = GeometryFile::with_contents("car.stl", b"solid car\n");
         assert_eq!(car.contents(), Some(Ok(b"solid car\n".to_vec())));

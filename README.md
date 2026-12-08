@@ -59,7 +59,11 @@ Click a part to set its condition; the few values most cases need are on
 the left, the rest under **More** (they go straight into `case.toml`,
 comments kept). **Mesh**, then **Run** (which sets the case up), from the
 top; residuals and forces appear below once there is a run, and a click
-on the status shows the log. The case's name at the top left is its menu:
+on the status shows the log. Once meshed, **Mesh** over the view shows the
+mesh: its boundary faces, and a cut through the cells along x, y or z,
+coloured by kind (hex, layer, polyhedron); cells OpenFOAM would complain
+about are orange (a face over 70 degrees) or red (a failed pyramid), and
+the Mesh panel steps through the worst of them. The case's name at the top left is its menu:
 **New Case…** takes STL files and makes the case (on a folder without one,
 Studio offers it at once), **Open Case…** opens another. It needs a GPU
 with Vulkan, Metal, DirectX 12 or OpenGL. File dialogs come from the

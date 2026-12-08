@@ -367,8 +367,9 @@ impl Mcp {
                 json!({ "event": "job_finished", "job": job, "ok": ok, "summary": summary })
             }
             // Results come every few seconds of a run; they are asked for
-            // when wanted. Geometry never comes on its own.
-            Event::Results(_) | Event::Geometry(_) => return,
+            // when wanted. Geometry and the mesh's pictures never come on
+            // their own, and are of no use to an agent.
+            Event::Results(_) | Event::Geometry(_) | Event::Mesh(_) | Event::Cut(_) => return,
             Event::Rejected { reason } => json!({ "event": "rejected", "reason": reason }),
         };
         self.journal.push(v);

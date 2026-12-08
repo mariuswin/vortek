@@ -129,8 +129,18 @@ pub fn mesh_with(
         std::fs::remove_dir_all(&poly).map_err(io(&poly))?;
     }
     foam::write_poly_mesh(&poly, &done.mesh).map_err(io(&poly))?;
-
     let d = &done.dual;
+    // For viewers, while the mesh is at hand: reading it back from
+    // constant/polyMesh would cost seconds each time.
+    crate::meshview::write(
+        project,
+        &done.mesh,
+        d.core_cells,
+        d.layer_cells,
+        &done.quality.bad_pyramid_faces,
+        &done.quality.severe_non_ortho_faces,
+    )?;
+
     Ok(MeshSummary {
         cells: done.mesh.n_cells,
         hexes: d.core_cells,

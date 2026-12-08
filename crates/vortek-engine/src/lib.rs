@@ -14,6 +14,7 @@ pub mod forces;
 pub mod geometry;
 pub mod init;
 pub mod mesh;
+pub mod meshview;
 pub mod physics;
 pub mod refine;
 pub mod run;

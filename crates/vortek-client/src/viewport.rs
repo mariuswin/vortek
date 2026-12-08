@@ -24,8 +24,14 @@ struct Uniforms {
     key: vec4<f32>,
     // Distances from the eye at which the scene starts and ends.
     depth: vec4<f32>,
+    // What a cut removes: where dot(xyz, p) + w > 0 (nothing when zero).
+    clip: vec4<f32>,
     colors: array<vec4<f32>, 256>,
 };
+
+fn clipped(p: vec3<f32>) -> bool {
+    return dot(u.clip.xyz, p) + u.clip.w > 0.0;
+}
 @group(0) @binding(0) var<uniform> u: Uniforms;
 
 struct VsOut {
@@ -50,7 +56,7 @@ fn fs(i: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     // Alpha says how the part is drawn: 1 whole, 0.5 only its far side
     // (an enclosure, cut away), 0 not at all.
     let c = u.colors[min(i.part, 255u)];
-    if (c.a < 0.25 || (c.a < 0.75 && front)) {
+    if (c.a < 0.25 || (c.a < 0.75 && front) || clipped(i.world)) {
         discard;
     }
     // Lit as a surface facing the eye, whichever way the triangle is wound.
@@ -80,17 +86,15 @@ fn shade(base: vec3<f32>, n: vec3<f32>, v: vec3<f32>, world: vec3<f32>) -> vec3<
 
 struct EdgeOut {
     @builtin(position) clip: vec4<f32>,
+    @location(0) world: vec3<f32>,
 };
 
-// An edge worth seeing: a crease, a border, where parts meet. Drawn where
-// its part is: not at all for a hidden part, and for one cut away only
-// where a face of the far side, the side shown, meets it.
-@vertex
-fn vs_edge(@location(0) pos: vec3<f32>, @location(1) n1: vec3<f32>, @location(2) n2: vec3<f32>, @location(3) part: u32) -> EdgeOut {
+fn edge_out(pos: vec3<f32>, n1: vec3<f32>, n2: vec3<f32>, part: u32) -> EdgeOut {
     var o: EdgeOut;
     let a = u.colors[min(part, 255u)].a;
     let to_eye = u.eye.xyz - pos;
     let far_side = dot(n1, to_eye) < 0.0 || dot(n2, to_eye) < 0.0;
+    o.world = pos;
     if (a < 0.25 || (a < 0.75 && !far_side)) {
         o.clip = vec4<f32>(2.0, 2.0, 2.0, 1.0);
         return o;
@@ -99,9 +103,60 @@ fn vs_edge(@location(0) pos: vec3<f32>, @location(1) n1: vec3<f32>, @location(2)
     return o;
 }
 
+// An edge worth seeing: a crease, a border, where parts meet. Drawn where
+// its part is: not at all for a hidden part, and for one cut away only
+// where a face of the far side, the side shown, meets it.
+@vertex
+fn vs_edge(@location(0) pos: vec3<f32>, @location(1) n1: vec3<f32>, @location(2) n2: vec3<f32>, @location(3) part: u32) -> EdgeOut {
+    return edge_out(pos, n1, n2, part);
+}
+
+// The mesh's face edges: the normal of one face they bound, packed.
+@vertex
+fn vs_mesh_edge(@location(0) pos: vec3<f32>, @location(1) n: vec4<f32>, @location(2) part: u32) -> EdgeOut {
+    return edge_out(pos, n.xyz, n.xyz, part);
+}
+
 @fragment
-fn fs_edge() -> @location(0) vec4<f32> {
+fn fs_edge(i: EdgeOut) -> @location(0) vec4<f32> {
+    if (clipped(i.world)) {
+        discard;
+    }
     return vec4<f32>(0.008, 0.008, 0.010, 1.0);
+}
+
+// A cut: cells flat in their colour, outlined.
+struct CutOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) color: vec4<f32>,
+};
+
+@vertex
+fn vs_cut(@location(0) pos: vec3<f32>, @location(1) color: vec4<f32>) -> CutOut {
+    var o: CutOut;
+    o.clip = u.view_proj * vec4<f32>(pos, 1.0);
+    o.color = color;
+    return o;
+}
+
+@fragment
+fn fs_cut(i: CutOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(i.color.rgb, 1.0);
+}
+
+// Mesh lines are see-through: crisp when the cells are large on screen,
+// a darker tint rather than black where there are more lines than pixels.
+@fragment
+fn fs_cut_line() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.006, 0.006, 0.008, 0.6);
+}
+
+@fragment
+fn fs_mesh_edge(i: EdgeOut) -> @location(0) vec4<f32> {
+    if (clipped(i.world)) {
+        discard;
+    }
+    return vec4<f32>(0.006, 0.006, 0.008, 0.4);
 }
 
 @vertex
@@ -114,6 +169,18 @@ fn fs_line() -> @location(0) vec4<f32> {
     return vec4<f32>(0.42, 0.47, 0.55, 1.0);
 }
 "#;
+
+/// A vertex buffer of `bytes`, `stride` to a vertex; none when empty.
+fn upload(rs: &RenderState, label: &str, bytes: &[u8], stride: usize) -> Option<(wgpu::Buffer, u32)> {
+    (!bytes.is_empty()).then(|| {
+        let buffer = rs.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(label),
+            contents: bytes,
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        (buffer, (bytes.len() / stride) as u32)
+    })
+}
 
 /// How far along the view the box from `lo` to `hi` lies, from the eye at
 /// `eye` looking along `forward`: the nearest and farthest of its corners.
@@ -205,12 +272,26 @@ pub struct Viewport {
     pipeline: wgpu::RenderPipeline,
     lines: wgpu::RenderPipeline,
     edge_pipeline: wgpu::RenderPipeline,
+    mesh_edge_pipeline: wgpu::RenderPipeline,
+    cut_pipeline: wgpu::RenderPipeline,
+    cut_line_pipeline: wgpu::RenderPipeline,
     uniforms: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     mesh: Option<(wgpu::Buffer, u32)>,
     /// The scene's feature edges.
     edges: Option<(wgpu::Buffer, u32)>,
     box_lines: Option<(wgpu::Buffer, u32)>,
+    /// The mesh's boundary faces and their edges, and a cut through its
+    /// cells: filled, and outlined.
+    mesh_faces: Option<(wgpu::Buffer, u32)>,
+    mesh_edges: Option<(wgpu::Buffer, u32)>,
+    cut_faces: Option<(wgpu::Buffer, u32)>,
+    cut_edges: Option<(wgpu::Buffer, u32)>,
+    /// Draw the mesh's boundary rather than the geometry.
+    pub mesh_mode: bool,
+    /// The cut, by axis and position: the side of it towards the eye is
+    /// left out.
+    pub clip: Option<(usize, f32)>,
     target: Option<Target>,
     texture: Option<egui::TextureId>,
     pub camera: Option<Camera>,
@@ -231,7 +312,7 @@ impl Viewport {
         });
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("viewport uniforms"),
-            size: (16 + 4 + 4 + 4 + 4 * MAX_PARTS as u64) * 4,
+            size: (16 + 4 + 4 + 4 + 4 + 4 * MAX_PARTS as u64) * 4,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -270,7 +351,11 @@ impl Viewport {
                 Default::default()
             },
         };
-        let make = |vs: &str, fs: &str, buffers: &[wgpu::VertexBufferLayout], topology: wgpu::PrimitiveTopology| {
+        let make = |vs: &str,
+                    fs: &str,
+                    buffers: &[wgpu::VertexBufferLayout],
+                    topology: wgpu::PrimitiveTopology,
+                    blend: Option<wgpu::BlendState>| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(vs),
                 layout: Some(&pipeline_layout),
@@ -285,7 +370,7 @@ impl Viewport {
                     entry_point: Some(fs),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: COLOR,
-                        blend: None,
+                        blend,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
                     compilation_options: Default::default(),
@@ -307,26 +392,152 @@ impl Viewport {
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &wgpu::vertex_attr_array![0 => Float32x3],
         };
+        let mesh_edge_layout = wgpu::VertexBufferLayout {
+            array_stride: 20,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Snorm8x4, 2 => Uint32],
+        };
+        let cut_layout = wgpu::VertexBufferLayout {
+            array_stride: 16,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Unorm8x4],
+        };
         let edge_layout = wgpu::VertexBufferLayout {
             array_stride: 40,
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Uint32],
         };
         Viewport {
-            pipeline: make("vs", "fs", &[tri_layout], wgpu::PrimitiveTopology::TriangleList),
-            lines: make("vs_line", "fs_line", &[line_layout], wgpu::PrimitiveTopology::LineList),
-            edge_pipeline: make("vs_edge", "fs_edge", &[edge_layout], wgpu::PrimitiveTopology::LineList),
+            pipeline: make("vs", "fs", &[tri_layout], wgpu::PrimitiveTopology::TriangleList, None),
+            lines: make(
+                "vs_line",
+                "fs_line",
+                std::slice::from_ref(&line_layout),
+                wgpu::PrimitiveTopology::LineList,
+                None,
+            ),
+            edge_pipeline: make("vs_edge", "fs_edge", &[edge_layout], wgpu::PrimitiveTopology::LineList, None),
+            mesh_edge_pipeline: make(
+                "vs_mesh_edge",
+                "fs_mesh_edge",
+                &[mesh_edge_layout],
+                wgpu::PrimitiveTopology::LineList,
+                Some(wgpu::BlendState::ALPHA_BLENDING),
+            ),
+            cut_pipeline: make("vs_cut", "fs_cut", &[cut_layout], wgpu::PrimitiveTopology::TriangleList, None),
+            cut_line_pipeline: make(
+                "vs_line",
+                "fs_cut_line",
+                std::slice::from_ref(&line_layout),
+                wgpu::PrimitiveTopology::LineList,
+                Some(wgpu::BlendState::ALPHA_BLENDING),
+            ),
             uniforms,
             bind_group,
             mesh: None,
             edges: None,
             box_lines: None,
+            mesh_faces: None,
+            mesh_edges: None,
+            cut_faces: None,
+            cut_edges: None,
+            mesh_mode: false,
+            clip: None,
             target: None,
             texture: None,
             camera: None,
             // The window's background (28, 28, 30), in linear light.
             background: [0.0116, 0.0116, 0.0130],
         }
+    }
+
+    /// Uploads the mesh's boundary: its faces as fans round their centres,
+    /// shaded flat, and their edges, each once.
+    pub fn set_mesh(&mut self, rs: &RenderState, m: &vortek_protocol::MeshSurface) {
+        let p = |i: u32| Vec3::from_array(m.points[i as usize]);
+        let (mut faces, mut edges) = (Vec::new(), Vec::new());
+        let mut seen = std::collections::HashSet::new();
+        for (f, w) in m.face_start.windows(2).enumerate() {
+            let ids = &m.face_points[w[0] as usize..w[1] as usize];
+            if ids.len() < 3 {
+                continue;
+            }
+            let part = m.face_patch[f].min(MAX_PARTS as u32 - 1);
+            let centre = ids.iter().map(|&i| p(i)).sum::<Vec3>() / ids.len() as f32;
+            // Newell's normal: right for any polygon, flat or not.
+            let mut n = Vec3::ZERO;
+            for k in 0..ids.len() {
+                let (a, b) = (p(ids[k]), p(ids[(k + 1) % ids.len()]));
+                n += (a - centre).cross(b - centre);
+            }
+            let n = n.normalize_or_zero();
+            let packed = [n.x, n.y, n.z, 0.0].map(|x| (x * 127.0).round() as i8 as u8);
+            for k in 0..ids.len() {
+                let (a, b) = (ids[k], ids[(k + 1) % ids.len()]);
+                for c in [centre, p(a), p(b)] {
+                    faces.extend(floats_to_bytes(&[c.x, c.y, c.z, n.x, n.y, n.z]));
+                    faces.extend(part.to_le_bytes());
+                }
+                if seen.insert((a.min(b), a.max(b))) {
+                    for c in [p(a), p(b)] {
+                        edges.extend(floats_to_bytes(&[c.x, c.y, c.z]));
+                        edges.extend(packed);
+                        edges.extend(part.to_le_bytes());
+                    }
+                }
+            }
+        }
+        self.mesh_faces = upload(rs, "mesh faces", &faces, 28);
+        self.mesh_edges = upload(rs, "mesh edges", &edges, 20);
+    }
+
+    /// Uploads a cut: each cell as a fan from the middle of its segments,
+    /// in its colour (linear RGB, by `color_of` its kind), and the segments
+    /// as lines.
+    pub fn set_cut(&mut self, rs: &RenderState, cut: Option<&vortek_protocol::Cut>, color_of: impl Fn(u8) -> [f32; 3]) {
+        let Some(cut) = cut else {
+            (self.cut_faces, self.cut_edges) = (None, None);
+            return;
+        };
+        let axis = (cut.axis as usize).min(2);
+        let at = cut.position as f32;
+        let to3 = |q: [f32; 2]| {
+            let mut v = [0.0f32; 3];
+            v[axis] = at;
+            v[(axis + 1) % 3] = q[0];
+            v[(axis + 2) % 3] = q[1];
+            v
+        };
+        let (mut faces, mut edges) = (Vec::new(), Vec::new());
+        for (c, w) in cut.cell_start.windows(2).enumerate() {
+            let segs = &cut.segments[w[0] as usize..w[1] as usize];
+            let mut mid = [0.0f32; 2];
+            for s in segs {
+                for &i in s {
+                    let q = cut.points[i as usize];
+                    mid = [mid[0] + q[0], mid[1] + q[1]];
+                }
+            }
+            let k = (2 * segs.len()).max(1) as f32;
+            let mid = to3([mid[0] / k, mid[1] / k]);
+            let color = color_of(cut.cell_kind[c]).map(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u8);
+            for s in segs {
+                let (a, b) = (to3(cut.points[s[0] as usize]), to3(cut.points[s[1] as usize]));
+                for v in [mid, a, b] {
+                    faces.extend(floats_to_bytes(&v));
+                    faces.extend([color[0], color[1], color[2], 255]);
+                }
+                edges.extend(floats_to_bytes(&a));
+                edges.extend(floats_to_bytes(&b));
+            }
+        }
+        self.cut_faces = upload(rs, "cut faces", &faces, 16);
+        self.cut_edges = upload(rs, "cut edges", &edges, 12);
+    }
+
+    /// Lets go of the mesh and the cut.
+    pub fn clear_mesh(&mut self) {
+        (self.mesh_faces, self.mesh_edges, self.cut_faces, self.cut_edges) = (None, None, None, None);
     }
 
     /// Uploads the scene's triangles (once per scene).
@@ -444,6 +655,18 @@ impl Viewport {
         let to_centre = (scene.centre() - eye).length();
         let r = scene.radius();
         u.extend([(to_centre - r).max(0.0), to_centre + r, 0.0, 0.0]);
+        // The half towards the eye goes, and a hair more, so that boundary
+        // faces lying in the plane go too rather than flicker with the cut.
+        match self.clip.filter(|_| self.mesh_mode) {
+            Some((axis, at)) => {
+                let side = if eye[axis] > at { 1.0 } else { -1.0 };
+                let mut n = [0.0f32; 3];
+                n[axis] = side;
+                let hair = 1e-5 * (scene.max - scene.min).length();
+                u.extend([n[0], n[1], n[2], -side * at + hair]);
+            }
+            None => u.extend([0.0; 4]),
+        }
         for i in 0..MAX_PARTS {
             let c = colors.get(i).copied().unwrap_or([0.6, 0.6, 0.6, 1.0]);
             u.extend(c);
@@ -472,20 +695,24 @@ impl Viewport {
                 occlusion_query_set: None,
             });
             pass.set_bind_group(0, &self.bind_group, &[]);
-            if let Some((buf, n)) = &self.mesh {
-                pass.set_pipeline(&self.pipeline);
-                pass.set_vertex_buffer(0, buf.slice(..));
-                pass.draw(0..*n, 0..1);
-            }
-            if let Some((buf, n)) = &self.edges {
-                pass.set_pipeline(&self.edge_pipeline);
-                pass.set_vertex_buffer(0, buf.slice(..));
-                pass.draw(0..*n, 0..1);
-            }
-            if let Some((buf, n)) = &self.box_lines {
-                pass.set_pipeline(&self.lines);
-                pass.set_vertex_buffer(0, buf.slice(..));
-                pass.draw(0..*n, 0..1);
+            let mut draw = |pipeline: &wgpu::RenderPipeline, what: &Option<(wgpu::Buffer, u32)>| {
+                if let Some((buf, n)) = what {
+                    pass.set_pipeline(pipeline);
+                    pass.set_vertex_buffer(0, buf.slice(..));
+                    pass.draw(0..*n, 0..1);
+                }
+            };
+            if self.mesh_mode && self.mesh_faces.is_some() {
+                draw(&self.pipeline, &self.mesh_faces);
+                draw(&self.mesh_edge_pipeline, &self.mesh_edges);
+                if self.clip.is_some() {
+                    draw(&self.cut_pipeline, &self.cut_faces);
+                    draw(&self.cut_line_pipeline, &self.cut_edges);
+                }
+            } else {
+                draw(&self.pipeline, &self.mesh);
+                draw(&self.edge_pipeline, &self.edges);
+                draw(&self.lines, &self.box_lines);
             }
         }
         rs.queue.submit([encoder.finish()]);
