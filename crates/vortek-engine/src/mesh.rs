@@ -117,7 +117,7 @@ pub(crate) fn initial_layer_plan(case: &Case, bounds: &hexcoremesher::Aabb) -> (
     let (re_len, stream, min_ext, domain_size) = scales(case, bounds);
     let nu = case.physics.fluid.kinematic_viscosity();
     let re = u * re_len / nu;
-    if !(re > 2000.0) {
+    if re.is_nan() || re <= 2000.0 {
         return (layers, growth, None);
     }
     // Schlichting turbulent skin-friction correlation for initial y+ ≈ 50.

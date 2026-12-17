@@ -222,7 +222,7 @@ impl<'a> Reader<'a> {
             Tok::Punct(b'(') if self.binary && count > 0 => {
                 let bytes = count * n * 8;
                 let data = self.b.get(self.pos..self.pos + bytes).ok_or_else(|| self.bad("the list's bytes"))?;
-                v.extend(data.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().expect("chunks of 8"))));
+                v.extend(data.as_chunks::<8>().0.iter().map(|c| f64::from_le_bytes(*c)));
                 self.pos += bytes;
                 self.expect(b')')?;
             }

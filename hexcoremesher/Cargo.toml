@@ -15,3 +15,23 @@ exclude = ["tests/output/*"]
 # STL files are often gzipped, and the PNG writer needs deflate.
 flate2 = "1"
 robust = "1.2.0"
+
+[lints.clippy]
+# Style lints the mesher's numerical code does not follow. Index loops over
+# several parallel arrays read better than zipped iterators there, and the
+# negated comparisons are deliberate: `!(a < b)` is also true for NaN.
+needless_range_loop = "allow"
+neg_cmp_op_on_partial_ord = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
+manual_clamp = "allow"
+doc_overindented_list_items = "allow"
+unnecessary_map_or = "allow"
+while_let_loop = "allow"
+map_entry = "allow"
+question_mark = "allow"
+if_same_then_else = "allow"
+len_zero = "allow"
+unnecessary_sort_by = "allow"
+ptr_arg = "allow"
+items_after_test_module = "allow"

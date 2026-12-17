@@ -795,7 +795,7 @@ mod tests {
         let a = answer(&got[5]);
         assert_eq!(a["job_finished"]["ok"], false, "{a}");
         assert!(a["job_finished"]["summary"].as_str().unwrap().contains("geometry"), "{a}");
-        assert!(a["recent"].as_array().unwrap().iter().any(|v| job_finished(v)), "{a}");
+        assert!(a["recent"].as_array().unwrap().iter().any(job_finished), "{a}");
 
         // Stopping with no job says so.
         let a = answer(&got[6]);

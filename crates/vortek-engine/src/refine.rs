@@ -88,9 +88,9 @@ pub fn cell_samples(dir: &Path, time: &str) -> Result<CellSamples, EngineError> 
         if c.components != 3 || g.components != 9 || centres.len() != 3 * n || grad.len() != 9 * n {
             return Err(message(format!("{}: C, V and grad(U) do not fit together", t.display())));
         }
-        all.centres.extend(centres.chunks_exact(3).map(|p| [p[0], p[1], p[2]]));
+        all.centres.extend(centres.as_chunks::<3>().0.iter().copied());
         all.volumes.extend(volumes);
-        all.grad_u.extend(grad.chunks_exact(9).map(|t| t.iter().map(|x| x * x).sum::<f64>().sqrt()));
+        all.grad_u.extend(grad.as_chunks::<9>().0.iter().map(|t| t.iter().map(|x| x * x).sum::<f64>().sqrt()));
     }
     Ok(all)
 }
@@ -109,8 +109,8 @@ pub fn wall_shear(project: &Project, time: &str) -> Result<WallShear, EngineErro
         for p in patches.iter().filter(|p| p.kind == "wall" && p.n_faces > 0) {
             let (Some(centres), Some(tv)) = (c.patch(&p.name), tau.patch(&p.name)) else { continue };
             let (centres, tv) = (centres.expand(p.n_faces), tv.expand(p.n_faces));
-            points.extend(centres.chunks_exact(3).map(|x| [x[0], x[1], x[2]]));
-            shear.extend(tv.chunks_exact(3).map(|x| [x[0], x[1], x[2]]));
+            points.extend(centres.as_chunks::<3>().0.iter().copied());
+            shear.extend(tv.as_chunks::<3>().0.iter().copied());
         }
     }
     if points.is_empty() {

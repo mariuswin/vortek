@@ -422,10 +422,10 @@ impl Reader<'_> {
         Some(s)
     }
     fn u32s(&mut self, n: usize) -> Option<Vec<u32>> {
-        Some(self.take(4 * n)?.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect())
+        Some(self.take(4 * n)?.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect())
     }
     fn f32s(&mut self, n: usize) -> Option<Vec<f32>> {
-        Some(self.take(4 * n)?.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect())
+        Some(self.take(4 * n)?.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect())
     }
 }
 
@@ -442,13 +442,13 @@ fn decode(bytes: &[u8], stamp: [u64; 2]) -> Option<MeshView> {
         let v = r.u32s(2)?;
         patches.push((name, v[0], v[1]));
     }
-    let points: Vec<[f32; 3]> = r.f32s(3 * h.n_points as usize)?.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+    let points: Vec<[f32; 3]> = r.f32s(3 * h.n_points as usize)?.as_chunks::<3>().0.to_vec();
     let face_start = r.u32s(h.n_faces as usize + 1)?;
     let face_points = r.u32s(h.n_face_points as usize)?;
     let cell_start = r.u32s(h.n_cells as usize + 1)?;
     let cell_faces = r.u32s(h.n_cell_faces as usize)?;
     let cell_kind = r.take(h.n_cells as usize)?.to_vec();
-    let corners = |v: Vec<f32>| -> Vec<[f32; 3]> { v.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect() };
+    let corners = |v: Vec<f32>| -> Vec<[f32; 3]> { v.as_chunks::<3>().0.to_vec() };
     let lo = corners(r.f32s(3 * h.n_cells as usize)?);
     let hi = corners(r.f32s(3 * h.n_cells as usize)?);
     let mut bad = Vec::with_capacity(h.n_bad as usize);
@@ -573,7 +573,7 @@ impl MeshView {
                     });
                     crossings.push(id);
                 }
-                for pair in crossings.chunks_exact(2) {
+                for pair in crossings.as_chunks::<2>().0 {
                     out.segments.push([pair[0], pair[1]]);
                 }
             }
@@ -599,7 +599,7 @@ pub(crate) fn read_poly_mesh(dir: &Path) -> Result<PolyMesh, EngineError> {
     let points: Vec<[f64; 3]> = {
         let b = read("points")?;
         let flat = list_f64(&b, 3).ok_or_else(|| bad("points"))?;
-        flat.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect()
+        flat.as_chunks::<3>().0.to_vec()
     };
     let faces = {
         let b = read("faces")?;
@@ -686,7 +686,7 @@ fn list_f64(b: &[u8], per: usize) -> Option<Vec<f64>> {
     let (n, mut i) = list_start(b, 0)?;
     if binary {
         let raw = b.get(i..i + 8 * n * per)?;
-        return Some(raw.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap())).collect());
+        return Some(raw.as_chunks::<8>().0.iter().map(|c| f64::from_le_bytes(*c)).collect());
     }
     let mut out = Vec::with_capacity(n * per);
     while out.len() < n * per {
@@ -708,7 +708,7 @@ fn list_u32(b: &[u8]) -> Option<Vec<u32>> {
     if binary {
         let (n, i) = list_start(body, 0)?;
         let raw = body.get(i..i + 4 * n)?;
-        return Some(raw.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect());
+        return Some(raw.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect());
     }
     Some(list_f64(b, 1)?.into_iter().map(|x| x as u32).collect())
 }
@@ -722,7 +722,7 @@ fn faces_list(b: &[u8]) -> Option<Vec<Vec<u32>>> {
         let (n, i) = list_start(body, 0)?;
         let (offsets, rest) = if binary {
             let raw = body.get(i..i + 4 * n)?;
-            (raw.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<_>>(), i + 4 * n + 1)
+            (raw.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect::<Vec<_>>(), i + 4 * n + 1)
         } else {
             let mut v = Vec::with_capacity(n);
             let mut i = i;
@@ -736,7 +736,7 @@ fn faces_list(b: &[u8]) -> Option<Vec<Vec<u32>>> {
         };
         let (m, j) = list_start(body, rest)?;
         let points: Vec<u32> = if binary {
-            body.get(j..j + 4 * m)?.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+            body.get(j..j + 4 * m)?.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect()
         } else {
             let mut v = Vec::with_capacity(m);
             let mut i = j;
