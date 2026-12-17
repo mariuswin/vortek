@@ -62,7 +62,7 @@ fn a_full_case_reads_in_si() {
 #[test]
 fn an_empty_file_is_all_defaults() {
     let c = case("");
-    assert_eq!(c.mesh.mesher, Mesher::Hexcore);
+    assert_eq!(c.mesh.mesher, Mesher::Snappy);
     assert_eq!(c.physics.time, TimeMode::Steady);
     assert!(c.domain.around.is_none());
     assert_eq!(c.problems(), ["no geometry: add files to [geometry]"]);
@@ -145,11 +145,12 @@ fn problems_between_values() {
 fn wall_treatment_decides_the_layer_defaults() {
     let c = case("");
     assert_eq!(c.physics.wall_treatment, WallTreatment::WallFunctions);
-    assert_eq!(c.physics.wall_treatment.layer_defaults(), (7, 1.2));
-    assert_eq!(c.physics.wall_treatment.yplus(), 60.0);
+    assert_eq!(WallTreatment::initial_layers(), (3, 1.2));
+    assert_eq!(c.physics.wall_treatment.layer_defaults(), (3, 1.2));
+    assert_eq!(c.physics.wall_treatment.yplus(), 50.0);
     let c = case("[physics]\nwall_treatment = \"wall-resolved\"\n");
     assert_eq!(c.physics.wall_treatment, WallTreatment::WallResolved);
-    assert_eq!(c.physics.wall_treatment.layer_defaults(), (40, 1.15));
+    assert_eq!(c.physics.wall_treatment.layer_defaults(), (25, 1.15));
     assert_eq!(c.physics.wall_treatment.yplus(), 1.0);
 }
 

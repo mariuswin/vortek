@@ -11,19 +11,19 @@
 //! runs in the same process (`vortek_service::Local`); in the browser it
 //! will be `vortek serve`, over a WebSocket.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText};
-use egui_plot::{Legend, Line, Plot, PlotPoints};
+use egui_plot::{CoordinatesFormatter, Corner, GridInput, GridMark, Legend, Line, Plot, PlotPoints};
 use toml_edit::{InlineTable, Value};
-use vortek_case::{Boundary, CaseError, CaseFile, Fluid, Inflow, TimeMode, Turbulence, WallTreatment};
-use vortek_protocol::{Command, Connection, Cut, Event, GeometryFile, Job, MeshSurface, Results, State, Step};
+use vortek_case::{Boundary, CaseError, CaseFile, Fluid, Inflow, Mesher, TimeMode, Turbulence, WallTreatment};
+use vortek_protocol::{Command, Connection, Cut, Event, GeometryFile, Job, MeshSurface, Results, RunState, State, Step};
 
 use crate::scene::{Scene, Show};
-use crate::theme::{self, ACCENT, DIM, ERROR, ROW_HOVER, SELECTED, TEXT, WARN};
+use crate::theme::{self, ACCENT, DIM, ERROR, OK, ROW_HOVER, SELECTED, TEXT, WARN};
 use crate::viewport::Viewport;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -58,35 +58,21 @@ struct Field {
     integer: bool,
 }
 
-const CELL_SIZE: Field = Field {
-    keys: &["mesh", "max_cell_size"],
-    label: "Cell size",
-    hint: "",
-    tip: "The largest cell. Near walls the cells are finer, and the layers follow them unless a first layer is given.",
-    integer: false,
-};
 const MESH_MORE: &[Field] = &[
     Field {
-        keys: &["mesh", "first_layer_height"],
-        label: "First layer",
+        keys: &["mesh", "max_cell_size"],
+        label: "Cell size",
         hint: "",
-        tip: "Height of the first prism layer, for the y+ you want. By default half the cell at the wall for the top layer.",
+        tip: "The largest cell. Near walls cells are refined automatically; the outermost boundary layer is 0.5× the adjacent cell.",
         integer: false,
     },
-    Field { keys: &["mesh", "layers"], label: "Layers", hint: "", tip: "Number of prism layers.", integer: true },
+    Field { keys: &["mesh", "layers"], label: "Layers", hint: "", tip: "Number of boundary layers.", integer: true },
     Field {
         keys: &["mesh", "layer_growth"],
-        label: "Growth",
+        label: "Expansion",
         hint: "",
-        tip: "Height ratio between neighbouring layers.",
+        tip: "Layer expansion ratio (the outermost layer next to the volume mesh is always 0.5× the adjacent cell).",
         integer: false,
-    },
-    Field {
-        keys: &["mesh", "bare_coarsening"],
-        label: "Bare walls",
-        hint: "by the box",
-        tip: "Octree levels by which walls without layers are coarser: 3 makes their cells eight times larger.",
-        integer: true,
     },
 ];
 const ITERATIONS: Field = Field {
@@ -219,6 +205,10 @@ pub struct App {
     /// surface comes.
     spot: Option<usize>,
     spot_wanted: bool,
+    /// Reset residual plot zoom/pan to fit all points on the next frame.
+    reset_plot: bool,
+    /// Residual series toggled off in the legend.
+    hidden_residuals: HashSet<String>,
 }
 
 impl App {
@@ -271,6 +261,8 @@ impl App {
             cut_shown: false,
             spot: None,
             spot_wanted: false,
+            reset_plot: false,
+            hidden_residuals: HashSet::new(),
         }
     }
 
@@ -337,12 +329,20 @@ impl App {
             self.residuals.clear();
             self.results = Results::default();
             self.last = None;
+            self.reset_plot = true;
+        } else if self
+            .state
+            .as_ref()
+            .is_some_and(|s| s.cells != state.cells || s.bad_faces != state.bad_faces)
+        {
+            // Mesh changed (remeshed, refined, or updated on disk): drop cached surface and cut.
+            self.forget_mesh();
         }
         self.text.clear();
         self.bc = None;
         self.file = CaseFile::parse(&state.text).ok();
         if let Some(f) = &self.file {
-            for field in MESH_MORE.iter().chain([&CELL_SIZE, &ITERATIONS, &END_TIME, &PROCESSES]) {
+            for field in MESH_MORE.iter().chain([&ITERATIONS, &END_TIME, &PROCESSES]) {
                 self.text.insert(field.label, f.raw_value(field.keys).unwrap_or_default());
             }
             self.fluid_custom = [
@@ -374,11 +374,29 @@ impl App {
 
     fn start(&mut self, job: Job) {
         self.log.clear();
-        if matches!(job, Job::Run | Job::Refine { .. }) {
+        let continuing = matches!(job, Job::Run)
+            && self.state.as_ref().is_some_and(|s| s.run_state == RunState::Continue);
+        if matches!(job, Job::Run | Job::Refine { .. }) && !continuing {
             self.residuals.clear();
+            self.reset_plot = true;
         }
         self.last = None;
         self.connection.send(Command::Start { job });
+    }
+
+    fn refine_with(&mut self, treatment: WallTreatment) {
+        let switch_to_sst = treatment == WallTreatment::WallResolved
+            && self.file.as_ref().is_some_and(|f| f.case().physics.turbulence == Turbulence::KEpsilon);
+        self.commit("physics", |f| {
+            if switch_to_sst {
+                f.set_value(&["physics", "turbulence"], turbulence_name(Turbulence::KOmegaSst))?;
+            }
+            match treatment {
+                WallTreatment::WallFunctions => f.remove_value(&["physics", "wall_treatment"]).map(|_| ()),
+                WallTreatment::WallResolved => f.set_value(&["physics", "wall_treatment"], wall_name(treatment)),
+            }
+        });
+        self.start(Job::Refine { factor: 2.0, yplus: Some(treatment.yplus()), map: true, then_run: true });
     }
 
     /// What came from the engine since the last frame.
@@ -409,6 +427,9 @@ impl App {
                     }
                 }
                 Event::Mesh(surface) => {
+                    if m.reply_to.is_some() && m.reply_to != self.surface_asked {
+                        continue;
+                    }
                     self.surface = Some(surface);
                     self.surface_asked = None;
                     self.surface_shown = false;
@@ -437,8 +458,10 @@ impl App {
                     self.last = Some(Err(reason));
                 }
                 Event::Results(r) => {
-                    // While a run goes on its steps come one by one.
-                    if self.job.is_none() {
+                    // While a run goes on its steps come one by one. Once
+                    // finished, take the full log (and never let a stale
+                    // background tick overwrite newer streamed steps).
+                    if self.job.is_none() && (m.reply_to.is_some() || r.steps.len() >= self.residuals.len()) {
                         self.residuals = r.steps.clone();
                     }
                     self.results = r;
@@ -472,8 +495,14 @@ impl App {
                     self.job = Some(Working { job, stage: String::new(), started: Instant::now() })
                 }
                 Event::JobStage { stage } => {
+                    let refined_ready = stage == "solver"
+                        && self.job.as_ref().is_some_and(|w| matches!(w.job, Job::Refine { .. }));
                     if let Some(w) = &mut self.job {
                         w.stage = stage;
+                    }
+                    if refined_ready {
+                        // Refine finished writing the new mesh and is now solving: refresh the view immediately.
+                        self.forget_mesh();
                     }
                 }
                 Event::JobLog { line } => self.log.push(line),
@@ -486,13 +515,17 @@ impl App {
                     }
                     self.last = Some(if ok { Ok(summary) } else { Err(summary) });
                     self.job = None;
+                    self.connection.send(Command::GetResults);
                 }
-                Event::JobFinished { ok, summary, .. } => {
+                Event::JobFinished { job, ok, summary } => {
                     if !ok {
                         self.log.push(format!("error: {summary}"));
                     }
                     self.last = Some(if ok { Ok(summary) } else { Err(summary) });
                     self.job = None;
+                    if matches!(job, Job::Run) {
+                        self.connection.send(Command::GetResults);
+                    }
                 }
             }
         }
@@ -530,7 +563,14 @@ impl App {
             self.add_geometry(dropped);
         }
         // The engine tells about changes as they happen; look again soon.
-        ctx.request_repaint_after(Duration::from_millis(if self.job.is_some() { 100 } else { 250 }));
+        let wait = if self.opening.is_some() || self.surface_asked.is_some() || self.cut_asked.is_some() {
+            16
+        } else if self.job.is_some() {
+            100
+        } else {
+            250
+        };
+        ctx.request_repaint_after(Duration::from_millis(wait));
     }
 
     fn ask_mesh(&mut self) {
@@ -723,36 +763,132 @@ impl App {
                     return;
                 }
                 // The steps: the next one stands out; Refine once there is
-                // a solution to refine from.
+                // a fresh solution to refine from.
                 let meshed = self.state.as_ref().is_some_and(|s| s.cells.is_some());
+                let run_state = self.state.as_ref().map_or(RunState::Fresh, |s| s.run_state);
+                let saved_time = self.state.as_ref().and_then(|s| s.saved_time.clone());
+                let can_refine = meshed
+                    && !self.residuals.is_empty()
+                    && matches!(run_state, RunState::Done | RunState::Continue);
+                let refine_next = can_refine && run_state == RunState::Done;
+                let run_next = meshed && !refine_next;
                 let step = |label: &str, next: bool| {
                     let text = RichText::new(label).color(if next { Color32::BLACK } else { TEXT });
                     let b = egui::Button::new(text).min_size(egui::vec2(64.0, 26.0));
                     if next { b.fill(ACCENT) } else { b }
                 };
-                if ui.add_enabled(meshed, step("Run", meshed)).clicked() {
+                if !self.residuals.is_empty() && meshed {
+                    let turb = self.file.as_ref().map_or(Turbulence::Laminar, |f| f.case().physics.turbulence);
+                    let stale_tip = "Settings changed since the last run — click Rerun first before refining";
+                    if turb == Turbulence::Laminar {
+                        if ui
+                            .add_enabled(can_refine, step("Refine", refine_next))
+                            .on_hover_text("Remesh from size fields of the solution, map it, and run again")
+                            .on_disabled_hover_text(stale_tip)
+                            .clicked()
+                        {
+                            self.start(Job::Refine { factor: 2.0, yplus: None, map: true, then_run: true });
+                        }
+                    } else {
+                        let mut choice = None;
+                        ui.add_enabled_ui(can_refine, |ui| {
+                            let label = RichText::new("Refine  ⏷")
+                                .color(if refine_next { Color32::BLACK } else { TEXT });
+                            let mut refine_btn = egui::Button::new(label).min_size(egui::vec2(78.0, 26.0));
+                            if refine_next {
+                                refine_btn = refine_btn.fill(ACCENT);
+                            }
+                            let resp = egui::containers::menu::MenuButton::from_button(refine_btn).ui(ui, |ui| {
+                                let wf = ui
+                                    .button("Wall functions (y+ ≈ 50)")
+                                    .on_hover_text(
+                                        "Sizes first layer for y+ ≈ 50 from wall shear and 3–8 layers for the shear layer",
+                                    )
+                                    .clicked();
+                                let wr_label = if turb == Turbulence::KEpsilon {
+                                    "Wall resolved (y+ ≈ 1, k-ω SST)"
+                                } else {
+                                    "Wall resolved (y+ ≈ 1)"
+                                };
+                                let wr = ui
+                                    .button(wr_label)
+                                    .on_hover_text(
+                                        "Sizes first layer for y+ ≈ 1 from wall shear and 5–40 layers through the full boundary layer",
+                                    )
+                                    .clicked();
+                                if wf {
+                                    choice = Some(WallTreatment::WallFunctions);
+                                    ui.close();
+                                } else if wr {
+                                    choice = Some(WallTreatment::WallResolved);
+                                    ui.close();
+                                }
+                            });
+                            if !can_refine {
+                                resp.0.on_disabled_hover_text(stale_tip);
+                            }
+                        });
+                        if let Some(t) = choice {
+                            self.refine_with(t);
+                        }
+                    }
+                }
+                let (run_label, run_tip) = match run_state {
+                    RunState::Fresh => ("Run", "Set up and run from scratch".to_owned()),
+                    RunState::Stale => (
+                        "Rerun",
+                        "Settings changed since the last run — clears old results and starts fresh from 0".to_owned(),
+                    ),
+                    RunState::Continue => (
+                        "Continue",
+                        match &saved_time {
+                            Some(t) => format!("Resumes from saved step {t}"),
+                            None => "Resumes from the last saved step".to_owned(),
+                        },
+                    ),
+                    RunState::Done => (
+                        "Rerun",
+                        "Run already finished — starts fresh from 0 (raise iterations in Run → More to continue)"
+                            .to_owned(),
+                    ),
+                };
+                if ui.add_enabled(meshed, step(run_label, run_next)).on_hover_text(run_tip).clicked() {
                     self.start(Job::Run);
                 }
                 if ui.add(step("Mesh", !meshed)).clicked() {
                     self.start(Job::Mesh);
                 }
-                if !self.residuals.is_empty()
-                    && ui
-                        .add(step("Refine", false))
-                        .on_hover_text("A finer mesh where the solution needs it, started from it, run again")
-                        .clicked()
-                {
-                    self.start(Job::Refine { factor: 2.0, yplus: None, map: true, then_run: true });
-                }
                 ui.add_space(8.0);
                 if let Some(r) = &self.last {
-                    let (text, color) = match r {
-                        Ok(t) => (capitalised(t), DIM),
-                        Err(e) => (e.lines().next().unwrap_or_default().to_owned(), ERROR),
+                    let (is_ok, text, color, fill) = match r {
+                        Ok(t) => (true, capitalised(t), OK, Color32::from_rgba_unmultiplied(76, 199, 128, 28)),
+                        Err(e) => (
+                            false,
+                            e.lines().next().unwrap_or_default().to_owned(),
+                            ERROR,
+                            Color32::from_rgba_unmultiplied(255, 105, 97, 28),
+                        ),
                     };
-                    let label =
-                        egui::Label::new(RichText::new(text).color(color)).truncate().sense(egui::Sense::click());
-                    if ui.add(label).on_hover_text("Show the log").clicked() {
+                    let pill = egui::Frame::new()
+                        .fill(fill)
+                        .stroke(egui::Stroke::new(1.0_f32, color.gamma_multiply(0.55)))
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin::symmetric(8, 3));
+                    let resp = pill
+                        .show(ui, |ui| {
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                draw_status_icon(ui, is_ok, color);
+                                ui.add(
+                                    egui::Label::new(RichText::new(text).color(color).strong())
+                                        .truncate()
+                                        .sense(egui::Sense::click()),
+                                )
+                            })
+                            .inner
+                        })
+                        .inner;
+                    if resp.on_hover_text("Click to show the log").clicked() {
                         self.show_log = !self.show_log;
                         self.tab = Tab::Log;
                     }
@@ -778,12 +914,23 @@ impl App {
         if self.file.is_none() {
             return;
         }
+        let meshed = self.state.as_ref().is_some_and(|s| s.cells.is_some());
+        let has_mesh_note = self
+            .state
+            .as_ref()
+            .is_some_and(|s| s.sizes_warning.is_some() || s.sizes_problem.is_some());
+        let parts = self.parts();
+        let all_assigned = !parts.is_empty() && parts.iter().all(|p| self.boundary_of(p).is_some());
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             self.parts_section(ui);
             self.boundary_section(ui);
-            self.mesh_section(ui);
             self.physics_section(ui);
-            self.run_section(ui);
+            if meshed || all_assigned || has_mesh_note {
+                self.mesh_section(ui);
+            }
+            if meshed {
+                self.run_section(ui);
+            }
             self.forces_section(ui);
         });
     }
@@ -1030,12 +1177,16 @@ impl App {
         if let Some(s) = bc.source.as_ref().filter(|s| **s != part) {
             ui.label(RichText::new(format!("From \"{s}\"; a change gives {part} its own.")).small().color(DIM));
         }
+        let external = self.file.as_ref().is_some_and(|f| f.case().domain.around.is_some());
         egui::Grid::new("bc").num_columns(2).spacing([12.0, 8.0]).min_col_width(84.0).show(ui, |ui| {
             ui.label("Type");
             egui::ComboBox::from_id_salt("bc-kind").selected_text(kind_label(&bc.kind)).width(140.0).show_ui(
                 ui,
                 |ui| {
                     for (k, label) in BOUNDARY_KINDS {
+                        if k == "freestream" && !external && bc.kind != "freestream" {
+                            continue;
+                        }
                         ui.selectable_value(&mut bc.kind, k.to_owned(), label);
                     }
                 },
@@ -1202,17 +1353,30 @@ impl App {
     fn mesh_section(&mut self, ui: &mut egui::Ui) {
         Self::heading(ui, "Mesh");
         let (Some(state), Some(file)) = (self.state.clone(), self.file.as_ref()) else { return };
+        let mut mesher = file.case().mesh.mesher;
         let size = |name: &str| state.sizes.iter().find(|(k, _)| k == name).map(|(_, v)| *v);
-        let (layers, growth) = file.case().physics.wall_treatment.layer_defaults();
+        let (layers, growth) = WallTreatment::initial_layers();
         let hints = [
             ("Cell size", size("largest cell").map(length).unwrap_or_default()),
-            ("First layer", size("first layer").map(length).unwrap_or_default()),
             ("Layers", layers.to_string()),
-            ("Growth", growth.to_string()),
+            ("Expansion", growth.to_string()),
         ];
-        self.field_rows(ui, &[&CELL_SIZE], "mesh", &hints);
         if let Some(n) = state.cells {
-            ui.label(RichText::new(format!("{} cells", thousands(n))).small().color(DIM));
+            let mut line = format!("{} cells", thousands(n));
+            if mesher == Mesher::Hexcore {
+                line += " · Hexcore (experimental)";
+            }
+            ui.label(RichText::new(line).small().color(DIM));
+        } else if state.sizes_problem.is_none() {
+            let custom = MESH_MORE.iter().any(|f| !file.raw_value(f.keys).unwrap_or_default().is_empty());
+            let mut line = if custom { "Custom".to_owned() } else { "Automatic".to_owned() };
+            if let Some(w) = size("cell at the wall") {
+                line += &format!(" · {} at wall", length(w));
+            }
+            if mesher == Mesher::Hexcore {
+                line += " · Hexcore (experimental)";
+            }
+            ui.label(RichText::new(line).small().color(DIM));
         }
         if let Some(n) = state.bad_faces.filter(|&n| n > 0) {
             ui.horizontal(|ui| {
@@ -1238,22 +1402,38 @@ impl App {
         } else if let Some(e) = &state.sizes_problem {
             ui.label(RichText::new(capitalised(e)).small().color(ERROR));
         }
+        let mut mesher_changed = false;
         Self::more(ui, "mesh-more", |ui| {
+            let mesher_name = |m: Mesher| match m {
+                Mesher::Snappy => "snappyHexMesh",
+                Mesher::Hexcore => "Vortek Hexcore (experimental)",
+            };
+            egui::Grid::new("mesh-mesher").num_columns(2).spacing([12.0, 8.0]).min_col_width(84.0).show(ui, |ui| {
+                ui.label("Mesher").on_hover_text(
+                    "snappyHexMesh is the standard OpenFOAM mesher (multi-pass layers + relaxed quality). Vortek Hexcore is experimental.",
+                );
+                egui::ComboBox::from_id_salt("mesher")
+                    .selected_text(mesher_name(mesher))
+                    .width(150.0)
+                    .show_ui(ui, |ui| {
+                        for m in [Mesher::Snappy, Mesher::Hexcore] {
+                            if ui.selectable_value(&mut mesher, m, mesher_name(m)).changed() {
+                                mesher_changed = true;
+                            }
+                        }
+                    });
+                ui.end_row();
+            });
+            ui.add_space(4.0);
             let fields: Vec<&'static Field> = MESH_MORE.iter().collect();
             self.field_rows(ui, &fields, "mesh-more-fields", &hints);
-            ui.add_space(4.0);
-            egui::Grid::new("sizes").num_columns(2).spacing([12.0, 3.0]).min_col_width(84.0).show(ui, |ui| {
-                for (label, key) in
-                    [("Top layer", "top layer"), ("Layer stack", "layer stack"), ("At the wall", "cell at the wall")]
-                {
-                    if let Some(v) = size(key) {
-                        ui.label(RichText::new(label).small().color(DIM));
-                        ui.label(RichText::new(length(v)).small().color(DIM));
-                        ui.end_row();
-                    }
-                }
-            });
         });
+        if mesher_changed {
+            self.commit("mesher", |f| match mesher {
+                Mesher::Snappy => f.remove_value(&["mesh", "mesher"]).map(|_| ()),
+                Mesher::Hexcore => f.set_value(&["mesh", "mesher"], "hexcore"),
+            });
+        }
     }
 
     fn physics_section(&mut self, ui: &mut egui::Ui) {
@@ -1261,14 +1441,7 @@ impl App {
         let Some(p) = &self.file else { return };
         let case = p.case().clone();
         let mut time = case.physics.time;
-        // Laminar flow has no wall treatment to choose.
-        let wall = if case.physics.turbulence == Turbulence::Laminar {
-            WallTreatment::WallFunctions
-        } else {
-            case.physics.wall_treatment
-        };
-        let flow_model = (case.physics.turbulence, wall);
-        let mut model = flow_model;
+        let mut turb = case.physics.turbulence;
         let fluid = case.physics.fluid;
         let mut fluid_choice = if fluid == Fluid::AIR {
             "Air"
@@ -1304,11 +1477,11 @@ impl App {
             });
             ui.end_row();
             ui.label("Turbulence");
-            egui::ComboBox::from_id_salt("turbulence").selected_text(model_label(model)).width(140.0).show_ui(
+            egui::ComboBox::from_id_salt("turbulence").selected_text(model_label(turb)).width(140.0).show_ui(
                 ui,
                 |ui| {
                     for m in MODELS {
-                        ui.selectable_value(&mut model, m, model_label(m)).on_hover_text(model_tip(m));
+                        ui.selectable_value(&mut turb, m, model_label(m)).on_hover_text(model_tip(m));
                     }
                 },
             );
@@ -1319,14 +1492,8 @@ impl App {
         if time != case.physics.time {
             let v = if time == TimeMode::Steady { "steady" } else { "transient" };
             self.commit("physics", |f| f.set_value(&["physics", "time"], v));
-        } else if model != flow_model {
-            self.commit("physics", |f| {
-                f.set_value(&["physics", "turbulence"], turbulence_name(model.0))?;
-                match model.1 {
-                    WallTreatment::WallFunctions => f.remove_value(&["physics", "wall_treatment"]).map(|_| ()),
-                    WallTreatment::WallResolved => f.set_value(&["physics", "wall_treatment"], wall_name(model.1)),
-                }
-            });
+        } else if turb != case.physics.turbulence {
+            self.commit("physics", |f| f.set_value(&["physics", "turbulence"], turbulence_name(turb)));
         } else if fluid_choice != "Other" && (was_custom || (fluid_choice == "Air") != (fluid == Fluid::AIR)) {
             let v = if fluid_choice == "Air" { "air" } else { "water" };
             self.commit("physics", |f| f.set_value(&["physics", "fluid"], v));
@@ -1349,9 +1516,15 @@ impl App {
 
     fn run_section(&mut self, ui: &mut egui::Ui) {
         Self::heading(ui, "Run");
-        let transient = self.file.as_ref().is_some_and(|f| f.case().physics.time == TimeMode::Transient);
-        self.field_rows(ui, &[if transient { &END_TIME } else { &ITERATIONS }], "run", &[]);
-        Self::more(ui, "run-more", |ui| self.field_rows(ui, &[&PROCESSES], "run-more-fields", &[]));
+        let Some(case) = self.file.as_ref().map(|f| f.case().clone()) else { return };
+        if case.physics.time == TimeMode::Transient {
+            self.field_rows(ui, &[&END_TIME], "run", &[]);
+            Self::more(ui, "run-more", |ui| self.field_rows(ui, &[&PROCESSES], "run-more-fields", &[]));
+        } else {
+            let iters = case.run.iterations.unwrap_or(2000) as usize;
+            ui.label(RichText::new(format!("Up to {} iterations", thousands(iters))).small().color(DIM));
+            Self::more(ui, "run-more", |ui| self.field_rows(ui, &[&ITERATIONS, &PROCESSES], "run-more-fields", &[]));
+        }
     }
 
     /// Drag and lift, once a run has them.
@@ -1397,21 +1570,50 @@ impl App {
         if !tabs.iter().any(|(t, _)| *t == self.tab) {
             self.tab = tabs[0].0;
         }
-        if tabs.len() > 1 {
-            ui.horizontal(|ui| {
+        ui.horizontal(|ui| {
+            if tabs.len() > 1 {
                 for (t, label) in &tabs {
                     ui.selectable_value(&mut self.tab, *t, *label);
                 }
-            });
-            ui.add_space(2.0);
-        }
+            }
+            if self.tab == Tab::Residuals
+                && let Some(last) = self.residuals.last()
+            {
+                let transient = self.file.as_ref().is_some_and(|f| f.case().physics.time == TimeMode::Transient);
+                let mut summary = if transient {
+                    format!("t = {} s", last.time)
+                } else {
+                    format!("Iter {}", last.time)
+                };
+                for (field, val) in last.residuals.iter().take(4) {
+                    if *val > 0.0 && val.is_finite() {
+                        summary += &format!("  ·  {field} {val:.1e}");
+                    }
+                }
+                ui.add_space(10.0);
+                if running {
+                    ui.spinner();
+                } else {
+                    draw_status_icon(ui, true, OK);
+                    ui.label(RichText::new("Done").small().strong().color(OK));
+                }
+                ui.label(RichText::new(summary).small().color(DIM));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Fit").on_hover_text("Reset plot zoom to show all iterations").clicked() {
+                        self.reset_plot = true;
+                    }
+                });
+            }
+        });
+        ui.add_space(6.0);
         match self.tab {
             Tab::Residuals => {
+                let transient = self.file.as_ref().is_some_and(|f| f.case().physics.time == TimeMode::Transient);
                 let mut series: Vec<(String, Vec<[f64; 2]>)> = Vec::new();
                 for step in &self.residuals {
                     let Ok(t) = step.time.parse::<f64>() else { continue };
                     for (field, r) in &step.residuals {
-                        if *r <= 0.0 {
+                        if !(*r > 0.0 && r.is_finite()) {
                             continue;
                         }
                         let i = match series.iter().position(|(f, _)| f == field) {
@@ -1424,14 +1626,86 @@ impl App {
                         series[i].1.push([t, r.log10()]);
                     }
                 }
-                Plot::new("residuals")
-                    .legend(Legend::default())
-                    .y_axis_formatter(|mark, _| format!("1e{:.0}", mark.value))
-                    .show(ui, |plot| {
-                        for (field, points) in series {
-                            plot.line(Line::new(field, PlotPoints::from(points)));
+                let fmt_x = move |x: f64| {
+                    if transient {
+                        format!("t = {x:.4} s")
+                    } else {
+                        format!("iter {:.0}", x.round())
+                    }
+                };
+                let fmt_r = |log_y: f64| {
+                    if log_y.is_finite() {
+                        format!("{:.2e}", 10f64.powf(log_y.clamp(-300.0, 300.0)))
+                    } else {
+                        String::new()
+                    }
+                };
+                let legend_w = if series.is_empty() { 0.0 } else { 80.0 };
+                let plot_w = (ui.available_width() - legend_w).max(120.0);
+                let plot_h = ui.available_height().max(80.0);
+                ui.horizontal_top(|ui| {
+                    let mut plot = Plot::new("residuals")
+                        .width(plot_w)
+                        .height(plot_h)
+                        .y_axis_min_width(48.0)
+                        .y_grid_spacer(log_y_grid_spacer)
+                        .y_axis_formatter(|mark, range| format_log_tick_in(mark, range))
+                        .label_formatter(move |name, value| {
+                            let r = fmt_r(value.y);
+                            let x = fmt_x(value.x);
+                            if name.is_empty() { format!("{r}\n{x}") } else { format!("{name}: {r}\n{x}") }
+                        })
+                        .coordinates_formatter(
+                            Corner::LeftBottom,
+                            CoordinatesFormatter::new(move |point, _| {
+                                format!("{}  ·  {}", fmt_x(point.x), fmt_r(point.y))
+                            }),
+                        );
+                    if std::mem::take(&mut self.reset_plot) {
+                        plot = plot.reset();
+                    }
+                    plot.show(ui, |plot| {
+                        for (idx, (field, points)) in series.iter().enumerate() {
+                            if self.hidden_residuals.contains(field) {
+                                continue;
+                            }
+                            plot.line(
+                                Line::new(field.clone(), PlotPoints::from(points.clone()))
+                                    .color(residual_color(field, idx)),
+                            );
                         }
                     });
+                    if !series.is_empty() {
+                        ui.add_space(6.0);
+                        ui.vertical(|ui| {
+                            for (idx, (field, _)) in series.iter().enumerate() {
+                                let hidden = self.hidden_residuals.contains(field);
+                                let color = if hidden { DIM } else { residual_color(field, idx) };
+                                let (rect, resp) =
+                                    ui.allocate_exact_size(egui::vec2(legend_w - 10.0, 18.0), egui::Sense::click());
+                                let y = rect.center().y;
+                                ui.painter().line_segment(
+                                    [egui::pos2(rect.left() + 2.0, y), egui::pos2(rect.left() + 14.0, y)],
+                                    egui::Stroke::new(2.0_f32, color),
+                                );
+                                ui.painter().text(
+                                    egui::pos2(rect.left() + 20.0, y),
+                                    egui::Align2::LEFT_CENTER,
+                                    field,
+                                    egui::FontId::proportional(12.0),
+                                    if hidden { DIM } else { TEXT },
+                                );
+                                if resp.on_hover_text("Click to toggle series").clicked() {
+                                    if hidden {
+                                        self.hidden_residuals.remove(field);
+                                    } else {
+                                        self.hidden_residuals.insert(field.clone());
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
             }
             Tab::Forces => {
                 Plot::new("forces").legend(Legend::default()).show(ui, |plot| {
@@ -1757,30 +2031,23 @@ impl eframe::App for App {
     }
 }
 
-/// The ways of treating turbulence the window offers: the model, and for
-/// a turbulent one whether the walls are resolved.
-const MODELS: [(Turbulence, WallTreatment); 4] = [
-    (Turbulence::Laminar, WallTreatment::WallFunctions),
-    (Turbulence::KOmegaSst, WallTreatment::WallFunctions),
-    (Turbulence::KOmegaSst, WallTreatment::WallResolved),
-    (Turbulence::KEpsilon, WallTreatment::WallFunctions),
-];
+/// The turbulence models offered up front; wall functions vs wall-resolved
+/// is chosen at the refinement step once wall shear is known.
+const MODELS: [Turbulence; 3] = [Turbulence::Laminar, Turbulence::KOmegaSst, Turbulence::KEpsilon];
 
-fn model_label((t, w): (Turbulence, WallTreatment)) -> &'static str {
-    match (t, w) {
-        (Turbulence::Laminar, _) => "Laminar",
-        (Turbulence::KOmegaSst, WallTreatment::WallFunctions) => "k-ω SST",
-        (Turbulence::KOmegaSst, WallTreatment::WallResolved) => "k-ω SST, resolved",
-        (Turbulence::KEpsilon, WallTreatment::WallFunctions) => "k-ε",
-        (Turbulence::KEpsilon, WallTreatment::WallResolved) => "k-ε, resolved",
+fn model_label(t: Turbulence) -> &'static str {
+    match t {
+        Turbulence::Laminar => "Laminar",
+        Turbulence::KOmegaSst => "k-ω SST",
+        Turbulence::KEpsilon => "k-ε",
     }
 }
 
-fn model_tip((t, w): (Turbulence, WallTreatment)) -> &'static str {
-    match (t, w) {
-        (Turbulence::Laminar, _) => "No turbulence model.",
-        (_, WallTreatment::WallFunctions) => "Wall functions: the first layer in the log region, y+ about 60.",
-        (_, WallTreatment::WallResolved) => "The boundary layer resolved: y+ about 1 at the first layer, 40 layers.",
+fn model_tip(t: Turbulence) -> &'static str {
+    match t {
+        Turbulence::Laminar => "No turbulence model.",
+        Turbulence::KOmegaSst => "Default RANS model; works with wall functions and wall-resolved refinement.",
+        Turbulence::KEpsilon => "Standard RANS model with wall functions.",
     }
 }
 
@@ -1802,8 +2069,116 @@ fn cut_color(kind: u8) -> [f32; 3] {
     theme::linear(c)
 }
 
+/// Draws a crisp vector checkmark (`ok`) or cross (`!ok`) without relying on
+/// font glyphs that egui's bundled font lacks.
+fn draw_status_icon(ui: &mut egui::Ui, ok: bool, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(11.0, 11.0), egui::Sense::hover());
+    let stroke = egui::Stroke::new(1.7_f32, color);
+    let p = ui.painter();
+    if ok {
+        let a = egui::pos2(rect.left() + 1.5, rect.center().y + 0.5);
+        let b = egui::pos2(rect.left() + 4.3, rect.bottom() - 2.0);
+        let c = egui::pos2(rect.right() - 1.5, rect.top() + 2.0);
+        p.line_segment([a, b], stroke);
+        p.line_segment([b, c], stroke);
+    } else {
+        let r = rect.shrink(2.0);
+        p.line_segment([r.left_top(), r.right_bottom()], stroke);
+        p.line_segment([r.right_top(), r.left_bottom()], stroke);
+    }
+}
+
 /// `s` with its first letter a capital.
 fn capitalised(s: &str) -> String {
     let mut c = s.chars();
     c.next().map_or_else(String::new, |f| f.to_uppercase().chain(c).collect())
+}
+
+fn residual_color(field: &str, idx: usize) -> Color32 {
+    match field {
+        "Ux" => Color32::from_rgb(76, 166, 238),
+        "Uy" => Color32::from_rgb(86, 198, 152),
+        "Uz" => Color32::from_rgb(168, 132, 232),
+        "p" | "p_rgh" => Color32::from_rgb(242, 134, 86),
+        "k" => Color32::from_rgb(236, 196, 74),
+        "omega" | "epsilon" => Color32::from_rgb(228, 118, 168),
+        _ => {
+            const PALETTE: [Color32; 6] = [
+                Color32::from_rgb(76, 166, 238),
+                Color32::from_rgb(86, 198, 152),
+                Color32::from_rgb(242, 134, 86),
+                Color32::from_rgb(236, 196, 74),
+                Color32::from_rgb(168, 132, 232),
+                Color32::from_rgb(228, 118, 168),
+            ];
+            PALETTE[idx % PALETTE.len()]
+        }
+    }
+}
+
+/// Grid marks for a log10-plotted residual axis. Uses a non-colliding
+/// power-of-2 decade hierarchy (1, 2, 4, 8 decades) strictly inside the
+/// visible range so labels never bleed outside the plot border.
+fn log_y_grid_spacer(input: GridInput) -> Vec<GridMark> {
+    let (lo_f, hi_f) = input.bounds;
+    let span = (hi_f - lo_f).abs();
+    if !span.is_finite() || span <= 0.0 {
+        return Vec::new();
+    }
+    let lo = (lo_f.ceil() as i32).clamp(-30, 12);
+    let hi = (hi_f.floor() as i32).clamp(-30, 12);
+    let mut marks = Vec::new();
+    for k in lo..=hi {
+        let step_size = if k % 8 == 0 {
+            8.0
+        } else if k % 4 == 0 {
+            4.0
+        } else if k % 2 == 0 {
+            2.0
+        } else {
+            1.0
+        };
+        marks.push(GridMark { value: f64::from(k), step_size });
+        if span < 2.5 {
+            for m in [2.0f64, 5.0] {
+                let v = f64::from(k) + m.log10();
+                if v >= lo_f && v <= hi_f {
+                    marks.push(GridMark { value: v, step_size: 0.3 });
+                }
+            }
+        }
+    }
+    marks
+}
+
+fn format_log_tick(mark: GridMark) -> String {
+    if (mark.value - mark.value.round()).abs() < 1e-4 {
+        let exp = mark.value.round() as i32;
+        format!("1e{exp}")
+    } else {
+        format!("{:.0e}", 10f64.powf(mark.value))
+    }
+}
+
+/// Formats a y-axis tick label, hiding ticks right on the top/bottom border so
+/// text never overlaps the tab bar above or the x-axis below.
+fn format_log_tick_in(mark: GridMark, range: &std::ops::RangeInclusive<f64>) -> String {
+    let span = (*range.end() - *range.start()).abs();
+    if span > 0.0 && (mark.value > *range.end() - 0.07 * span || mark.value < *range.start() + 0.04 * span) {
+        return String::new();
+    }
+    format_log_tick(mark)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_axis_keeps_non_colliding_decade_marks() {
+        let marks = log_y_grid_spacer(GridInput { bounds: (-9.0, 0.2), base_step_size: 1.0 });
+        let even: Vec<String> =
+            marks.iter().filter(|m| m.step_size >= 2.0).map(|&m| format_log_tick(m)).collect();
+        assert_eq!(even, ["1e-8", "1e-6", "1e-4", "1e-2", "1e0"]);
+    }
 }

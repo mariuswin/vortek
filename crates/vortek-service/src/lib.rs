@@ -22,7 +22,7 @@ use vortek_engine::refine::{RefineOptions, refine};
 use vortek_engine::{Progress, Project, forces, mesh, run_with, setup};
 use vortek_protocol::{
     BadFace, Command, Connection, Cut, Edit, Event, ForceSummary, Forces, Geometry, Job, MeshSurface, Message, Request,
-    Results, State, Step,
+    Results, RunState, State, Step,
 };
 
 pub use vortek_engine::CASE_FILE;
@@ -87,6 +87,8 @@ struct Service {
     geometry: Option<(String, Result<vortek_engine::geometry::Geometry, String>)>,
     /// When `case.toml` was last seen changed, to notice changes on disk.
     seen: Option<SystemTime>,
+    /// Last seen `(mtime, len)` of `.vortek/mesh.view` or `constant/polyMesh/owner`.
+    mesh_seen: Option<(SystemTime, u64)>,
     running: Option<Running>,
     results_sent: Instant,
     /// The mesh, while a viewer looks at it (see `mesh_view`).
@@ -97,7 +99,7 @@ struct Service {
 /// asked for. Let go after `MESH_IDLE` without a question.
 struct HeldMesh {
     view: vortek_engine::meshview::MeshView,
-    file: Option<SystemTime>,
+    file: Option<(SystemTime, u64)>,
     used: Instant,
 }
 
@@ -117,9 +119,23 @@ fn modified(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
+fn file_sig(path: &Path) -> Option<(SystemTime, u64)> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
 impl Service {
     fn new(out: Sender<Message>) -> Service {
-        Service { out, dir: None, geometry: None, seen: None, running: None, results_sent: Instant::now(), mesh: None }
+        Service {
+            out,
+            dir: None,
+            geometry: None,
+            seen: None,
+            mesh_seen: None,
+            running: None,
+            results_sent: Instant::now(),
+            mesh: None,
+        }
     }
 
     fn send(&self, reply_to: Option<u64>, event: Event) {
@@ -251,17 +267,22 @@ impl Service {
         }
     }
 
+    fn mesh_sig(&self) -> Option<(SystemTime, u64)> {
+        let dir = self.dir.as_ref()?;
+        file_sig(&dir.join(".vortek/mesh.view")).or_else(|| file_sig(&dir.join("constant/polyMesh/owner")))
+    }
+
     /// The case's mesh for a viewer: held from the last question, read
     /// again when the mesh changed.
     fn mesh_view(&mut self) -> Result<&vortek_engine::meshview::MeshView, String> {
         let project = Project::open(self.dir.as_ref().expect("a case is open")).map_err(|e| e.to_string())?;
-        let file = modified(&project.path(".vortek/mesh.view"));
+        let file = file_sig(&project.path(".vortek/mesh.view"));
         let fresh = self.mesh.as_ref().is_some_and(|m| m.file.is_some() && m.file == file);
         if !fresh {
             self.mesh = None;
             let had_file = file.is_some();
             let view = vortek_engine::meshview::load(&project).map_err(|e| e.to_string())?;
-            let file = modified(&project.path(".vortek/mesh.view"));
+            let file = file_sig(&project.path(".vortek/mesh.view"));
             self.mesh = Some(HeldMesh { view, file, used: Instant::now() });
             if !had_file {
                 // Made from constant/polyMesh just now: the state can say
@@ -339,6 +360,7 @@ impl Service {
         let dir = self.dir.clone().expect("a case is open");
         let path = dir.join(CASE_FILE);
         self.seen = modified(&path);
+        self.mesh_seen = self.mesh_sig();
         let text = std::fs::read_to_string(&path).unwrap_or_default();
         let name = dir
             .canonicalize()
@@ -387,6 +409,14 @@ impl Service {
                     Some(Err(e)) => state.sizes_problem = Some(e.to_string()),
                     None => state.sizes_problem = Some("the geometry has no triangles".into()),
                 }
+                let (rs, saved) = match vortek_engine::run::run_status_with(&project, Some(g)) {
+                    vortek_engine::RunStatus::Fresh => (RunState::Fresh, None),
+                    vortek_engine::RunStatus::Stale => (RunState::Stale, None),
+                    vortek_engine::RunStatus::Continue(t) => (RunState::Continue, Some(t)),
+                    vortek_engine::RunStatus::Done(t) => (RunState::Done, Some(t)),
+                };
+                state.run_state = rs;
+                state.saved_time = saved;
             }
             Err(e) => {
                 state.problem = Some(e.clone());
@@ -483,15 +513,25 @@ impl Service {
             return;
         }
         if self.running.as_ref().is_some_and(|r| r.thread.is_finished()) {
-            self.running = None;
+            if let Some(r) = self.running.take() {
+                if matches!(r.job, Job::Mesh | Job::Refine { .. }) {
+                    self.mesh = None;
+                }
+                let _ = r.thread.join();
+            }
             self.send_state(None);
             self.send_results(None);
             return;
         }
         if modified(&self.case_path()) != self.seen {
             self.send_changed(None);
+        } else if self.mesh_sig() != self.mesh_seen {
+            self.mesh = None;
+            self.send_state(None);
         }
-        if self.running.is_some() && self.results_sent.elapsed() > Duration::from_secs(3) {
+        if self.running.as_ref().is_some_and(|r| !r.thread.is_finished())
+            && self.results_sent.elapsed() > Duration::from_secs(3)
+        {
             self.send_results(None);
         }
     }
@@ -589,8 +629,20 @@ fn work(job: Job, dir: &Path, out: &Sender<Message>, id: u64, cancel: &AtomicBoo
     let run = |forward: &Forward| {
         forward.send(Event::JobStage { stage: "solver".into() });
         let mut progress = |p: &Progress| forward.send(Event::JobProgress { step: step(p.clone()) });
-        run_with(&project, &mut progress, cancel)
-            .map(|r| format!("{} finished on {} process(es)", r.solver, r.processes))
+        run_with(&project, &mut progress, cancel).map(|r| {
+            let at = if r.last.time.is_empty() {
+                String::new()
+            } else if r.converged {
+                format!(" converged at {}", r.last.time)
+            } else {
+                format!(" finished at {}", r.last.time)
+            };
+            if at.is_empty() {
+                format!("{} finished on {} process(es)", r.solver, r.processes)
+            } else {
+                format!("{}{at} on {} process(es)", r.solver, r.processes)
+            }
+        })
     };
     let result = match job {
         Job::Mesh => mesh(&project, &mut forward).map(|m| {
@@ -607,9 +659,16 @@ fn work(job: Job, dir: &Path, out: &Sender<Message>, id: u64, cancel: &AtomicBoo
             s
         }),
         // Set up first, as `vortek all` does: files changed by hand stay.
+        // If settings changed since the saved run or the run already finished
+        // (Rerun), clear old results so the solver starts fresh from 0.
         Job::Run => {
             forward.send(Event::JobStage { stage: "setting up".into() });
-            setup(&project, false).and_then(|_| run(&forward))
+            let restart = matches!(
+                vortek_engine::run_status(&project),
+                vortek_engine::RunStatus::Stale | vortek_engine::RunStatus::Done(_)
+            );
+            let cleared = if restart { vortek_engine::clear_results(&project) } else { Ok(Vec::new()) };
+            cleared.and_then(|_| setup(&project, restart)).and_then(|_| run(&forward))
         }
         Job::Refine { factor, yplus, map, then_run } => {
             let options = RefineOptions { factor, yplus, map };

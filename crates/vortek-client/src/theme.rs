@@ -7,6 +7,7 @@ use vortek_case::Boundary;
 pub const ACCENT: Color32 = Color32::from_rgb(54, 197, 214);
 /// Secondary text: labels of values, captions.
 pub const DIM: Color32 = Color32::from_rgb(142, 142, 147);
+pub const OK: Color32 = Color32::from_rgb(76, 199, 128);
 pub const ERROR: Color32 = Color32::from_rgb(255, 105, 97);
 pub const WARN: Color32 = Color32::from_rgb(255, 179, 64);
 /// The primary text.

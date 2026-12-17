@@ -210,6 +210,24 @@ pub enum Event {
 }
 
 /// Everything about the open case except the bulky parts.
+/// What running the solver will do next on the current mesh and case.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunState {
+    /// No saved solution on disk: Run starts fresh from 0.
+    #[default]
+    Fresh,
+    /// Physics or boundary settings changed since the saved solution: Rerun
+    /// clears stale results and starts fresh from 0.
+    Stale,
+    /// A valid saved solution exists with iterations/time remaining: Continue
+    /// resumes from `saved_time`.
+    Continue,
+    /// The run already converged or reached its target end time: Rerun clears
+    /// results and starts fresh from 0 (raise iterations/end_time to continue).
+    Done,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct State {
     pub dir: String,
@@ -240,6 +258,12 @@ pub struct State {
     pub sizes_warning: Option<String>,
     /// Cells of the case's mesh, if it has one.
     pub cells: Option<usize>,
+    /// What Run will do next (fresh, continue, stale rerun, or done rerun).
+    #[serde(default)]
+    pub run_state: RunState,
+    /// Latest saved time folder on disk, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_time: Option<String>,
     /// The job running, if any.
     pub job: Option<Job>,
 }

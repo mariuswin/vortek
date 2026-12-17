@@ -1,0 +1,3 @@
+- investigating the extrusion first function from snappyHexMesh
+- writing blockmeshdict  with variables so that the base cell size can be seen directly
+- investgating current shm refine approach, intersting but doesnt work correctly yet

@@ -270,8 +270,8 @@ impl<'de> Deserialize<'de> for Around {
 #[serde(rename_all = "lowercase")]
 pub enum Mesher {
     #[default]
-    Hexcore,
     Snappy,
+    Hexcore,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -337,17 +337,24 @@ impl WallTreatment {
     /// The y+ the first layer is sized for by a refinement.
     pub fn yplus(self) -> f64 {
         match self {
-            WallTreatment::WallFunctions => 60.0,
+            WallTreatment::WallFunctions => 50.0,
             WallTreatment::WallResolved => 1.0,
         }
     }
 
-    /// The layer stack a refinement leaves the case with: how many layers,
-    /// at what growth. What the case says wins.
+    /// Lean prism stack for the first, unrefined mesh: enough to get a clean
+    /// initial solution quickly before refinement dials in the full stack.
+    pub fn initial_layers() -> (u32, f64) {
+        (3, 1.2)
+    }
+
+    /// The fallback layer stack (count, growth) for this wall treatment;
+    /// refinement calculates the exact layer count from the solution's wall
+    /// shear and boundary-layer thickness. What the case says wins.
     pub fn layer_defaults(self) -> (u32, f64) {
         match self {
-            WallTreatment::WallFunctions => (7, 1.2),
-            WallTreatment::WallResolved => (40, 1.15),
+            WallTreatment::WallFunctions => (3, 1.2),
+            WallTreatment::WallResolved => (25, 1.15),
         }
     }
 }

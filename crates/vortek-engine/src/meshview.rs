@@ -155,7 +155,7 @@ pub fn write(
     write_with(project, mesh, kinds, pyramids, non_ortho)
 }
 
-fn write_with(
+pub(crate) fn write_with(
     project: &Project,
     mesh: &PolyMesh,
     mut kinds: Vec<u8>,
@@ -299,7 +299,7 @@ fn severity(b: &BadFace) -> f32 {
 }
 
 /// The faces of every cell, as offsets and face indices.
-fn cell_faces(mesh: &PolyMesh) -> (Vec<u32>, Vec<u32>) {
+pub(crate) fn cell_faces(mesh: &PolyMesh) -> (Vec<u32>, Vec<u32>) {
     let mut count = vec![0u32; mesh.n_cells + 1];
     for (f, &o) in mesh.owner.iter().enumerate() {
         count[o as usize + 1] += 1;
@@ -590,7 +590,7 @@ impl MeshView {
 
 /// Reads `constant/polyMesh` (ascii or binary; faces as a list of lists
 /// or compact).
-fn read_poly_mesh(dir: &Path) -> Result<PolyMesh, EngineError> {
+pub(crate) fn read_poly_mesh(dir: &Path) -> Result<PolyMesh, EngineError> {
     let read = |name: &str| {
         let p = dir.join(name);
         std::fs::read(&p).map_err(io(&p))

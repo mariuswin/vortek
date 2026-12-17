@@ -18,13 +18,14 @@ pub mod meshview;
 pub mod physics;
 pub mod refine;
 pub mod run;
+pub mod snappy;
 pub mod tracking;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
 
 pub use mesh::{MeshSummary, mesh};
-pub use run::{Progress, RunReport, run, run_with};
+pub use run::{Progress, RunReport, RunStatus, run, run_status, run_with};
 pub use tracking::WriteReport;
 use vortek_case::{Case, CaseError, CaseFile};
 
@@ -108,6 +109,12 @@ pub fn mesh_cells(project: &Project) -> Option<usize> {
     text[at..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().ok()
 }
 
+/// Removes saved time and processor folders so the next run starts fresh
+/// from time 0.
+pub fn clear_results(project: &Project) -> Result<Vec<String>, EngineError> {
+    mesh::remove_results(project)
+}
+
 /// Fields, physics and numerics for the case's mesh, written to the case
 /// folder; files edited by hand are kept unless `force`.
 pub fn setup(project: &Project, force: bool) -> Result<WriteReport, EngineError> {
@@ -129,11 +136,15 @@ pub fn setup(project: &Project, force: bool) -> Result<WriteReport, EngineError>
             std::fs::set_permissions(&path, perm).map_err(io(&path))?;
         }
     }
-    // Results start from the initial fields: when those change, carrying on
-    // from the latest time would quietly keep the old ones.
-    if report.written.iter().any(|f| f.starts_with("0/")) {
+    // Results start from the initial fields, physical properties and time mode:
+    // when any of those change, carrying on from the latest time would quietly
+    // keep the old solution.
+    if report.written.iter().any(|f| f.starts_with("0/") || f.starts_with("constant/"))
+        || run::stamp_changed(project, &files)
+    {
         report.stale_results_removed = mesh::remove_results(project)?;
     }
+    run::record_stamp(project, &files);
     // ParaView opens a case through an empty marker file.
     let marker = project.path("case.foam");
     if !marker.exists() {
