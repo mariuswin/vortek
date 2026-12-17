@@ -47,11 +47,7 @@ fn kind_of(boundary: &Boundary) -> PatchKind {
 }
 
 pub(crate) fn stack_factor(layers: u32, growth: f64) -> f64 {
-    if (growth - 1.0).abs() < 1e-12 {
-        layers as f64
-    } else {
-        (growth.powi(layers as i32) - 1.0) / (growth - 1.0)
-    }
+    if (growth - 1.0).abs() < 1e-12 { layers as f64 } else { (growth.powi(layers as i32) - 1.0) / (growth - 1.0) }
 }
 
 /// Flow speed from the case's freestream or velocity inlets, if any.
@@ -141,11 +137,7 @@ pub(crate) fn initial_layer_plan(case: &Case, bounds: &hexcoremesher::Aabb) -> (
 
 /// Layer count, growth, base first-layer height and target boundary-layer
 /// thickness for a refined mesh from the previous run's wall shear.
-fn refined_layer_plan(
-    case: &Case,
-    bounds: &hexcoremesher::Aabb,
-    yplus: &YPlusSizing,
-) -> Option<(u32, f64, f64, f64)> {
+fn refined_layer_plan(case: &Case, bounds: &hexcoremesher::Aabb, yplus: &YPlusSizing) -> Option<(u32, f64, f64, f64)> {
     let u_tau_med = yplus.shear.u_tau_quantile(0.50)?;
     let u_tau_low = yplus.shear.u_tau_quantile(0.20).unwrap_or(u_tau_med);
     let resolved = yplus.yplus <= 5.0;

@@ -75,10 +75,7 @@ pub enum RunStatus {
 
 const RUN_STAMP: &str = ".vortek/run.stamp";
 
-fn physics_stamp(
-    case: &vortek_case::Case,
-    files: &std::collections::BTreeMap<String, String>,
-) -> String {
+fn physics_stamp(case: &vortek_case::Case, files: &std::collections::BTreeMap<String, String>) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let time_tag: u8 = match case.physics.time {
         vortek_case::TimeMode::Steady => 1,
@@ -126,11 +123,7 @@ pub fn run_status(project: &Project) -> RunStatus {
 /// [`run_status`], reusing an already-loaded geometry when available.
 pub fn run_status_with(project: &Project, geometry: Option<&crate::geometry::Geometry>) -> RunStatus {
     let dir = &project.dir;
-    let saved = if processor_dirs(dir).is_empty() {
-        latest_time(dir)
-    } else {
-        latest_time(&dir.join("processor0"))
-    };
+    let saved = if processor_dirs(dir).is_empty() { latest_time(dir) } else { latest_time(&dir.join("processor0")) };
     let Some(time) = saved else {
         return RunStatus::Fresh;
     };
@@ -161,11 +154,12 @@ pub fn run_status_with(project: &Project, geometry: Option<&crate::geometry::Geo
                 if !(name.starts_with("0/") || name.starts_with("constant/")) {
                     return false;
                 }
-                let text = crate::tracking::apply_overrides(name, generated, project.case().openfoam.overrides.get(name))
-                    .unwrap_or_else(|_| generated.clone());
-                let h = text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |acc, b| {
-                    (acc ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-                });
+                let text =
+                    crate::tracking::apply_overrides(name, generated, project.case().openfoam.overrides.get(name))
+                        .unwrap_or_else(|_| generated.clone());
+                let h = text
+                    .bytes()
+                    .fold(0xcbf2_9ce4_8422_2325u64, |acc, b| (acc ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
                 manifest.get(name).is_some_and(|&old| old != h)
             });
             if stale {
@@ -183,13 +177,8 @@ pub fn run_status_with(project: &Project, geometry: Option<&crate::geometry::Geo
     };
     let saved_val = time.parse::<f64>().unwrap_or(0.0);
     let converged = steady
-        && std::fs::read_to_string(dir.join(format!("log.{solver}")))
-            .is_ok_and(|t| t.contains("solution converged"));
-    if saved_val >= target_end - 1e-9 || converged {
-        RunStatus::Done(time)
-    } else {
-        RunStatus::Continue(time)
-    }
+        && std::fs::read_to_string(dir.join(format!("log.{solver}"))).is_ok_and(|t| t.contains("solution converged"));
+    if saved_val >= target_end - 1e-9 || converged { RunStatus::Done(time) } else { RunStatus::Continue(time) }
 }
 
 /// The latest time folder after 0 in `dir`, by name.
@@ -459,7 +448,11 @@ pub(crate) fn run_tool(
     }
     if !status.success() {
         let excerpt = tail.into_iter().collect::<Vec<_>>().join("\n");
-        let extra = if excerpt.is_empty() { String::new() } else { format!("; last lines of {}:\n{excerpt}", log_path.display()) };
+        let extra = if excerpt.is_empty() {
+            String::new()
+        } else {
+            format!("; last lines of {}:\n{excerpt}", log_path.display())
+        };
         return Err(message(format!("{program} failed ({status}){extra}")));
     }
     Ok(())
@@ -470,12 +463,20 @@ pub fn processor_dirs(dir: &Path) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = std::fs::read_dir(dir)
         .map(|r| {
             r.flatten()
-                .filter(|e| e.path().is_dir() && e.file_name().to_string_lossy().strip_prefix("processor").is_some_and(|n| n.parse::<u32>().is_ok()))
+                .filter(|e| {
+                    e.path().is_dir()
+                        && e.file_name()
+                            .to_string_lossy()
+                            .strip_prefix("processor")
+                            .is_some_and(|n| n.parse::<u32>().is_ok())
+                })
                 .map(|e| e.path())
                 .collect()
         })
         .unwrap_or_default();
-    out.sort_by_key(|p| p.file_name().and_then(|n| n.to_string_lossy().strip_prefix("processor").and_then(|n| n.parse::<u32>().ok())));
+    out.sort_by_key(|p| {
+        p.file_name().and_then(|n| n.to_string_lossy().strip_prefix("processor").and_then(|n| n.parse::<u32>().ok()))
+    });
     out
 }
 
@@ -590,7 +591,16 @@ pub fn run_with(
                 "runParallel -np {} -s reconstruct -o redistributePar -reconstruct -latestTime -overwrite",
                 pieces.len()
             );
-            run_script(&launcher, dir, "sh", &["-c", &with_run_functions(&cmd)], &dir.join("log.Allrun.reconstruct"), None, Some(cancel), |_| {})?;
+            run_script(
+                &launcher,
+                dir,
+                "sh",
+                &["-c", &with_run_functions(&cmd)],
+                &dir.join("log.Allrun.reconstruct"),
+                None,
+                Some(cancel),
+                |_| {},
+            )?;
         }
         for p in &pieces {
             std::fs::remove_dir_all(p).map_err(io(p))?;
@@ -629,15 +639,24 @@ pub fn run_with(
     let mut watch = Watch::default();
     let mut last = Progress::default();
     let mut converged = false;
-    run_script(&launcher, dir, "./Allrun", &[], &dir.join("log.Allrun"), Some((log.clone(), offset)), Some(cancel), |line| {
-        if line.contains("solution converged") {
-            converged = true;
-        }
-        if let Some(p) = watch.line(line) {
-            progress(&p);
-            last = p;
-        }
-    })?;
+    run_script(
+        &launcher,
+        dir,
+        "./Allrun",
+        &[],
+        &dir.join("log.Allrun"),
+        Some((log.clone(), offset)),
+        Some(cancel),
+        |line| {
+            if line.contains("solution converged") {
+                converged = true;
+            }
+            if let Some(p) = watch.line(line) {
+                progress(&p);
+                last = p;
+            }
+        },
+    )?;
     if !watch.current.time.is_empty() {
         let p = std::mem::take(&mut watch.current);
         progress(&p);

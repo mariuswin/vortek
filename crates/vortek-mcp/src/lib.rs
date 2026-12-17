@@ -163,10 +163,7 @@ impl Mcp {
                     around: Option<f64>,
                 }
                 let a: A = decode(&args)?;
-                self.ask(
-                    Command::Create { dir: a.dir, files: a.files, around: a.around },
-                    answered_with_results,
-                )
+                self.ask(Command::Create { dir: a.dir, files: a.files, around: a.around }, answered_with_results)
             }
             "get_state" => self.ask(Command::GetState, answered_with_state),
             "get_results" => self.ask(Command::GetResults, answered_with_results),
@@ -297,8 +294,7 @@ impl Mcp {
         // The job's end comes with the number of whoever started it, not
         // ours; a job that ended on its own just before says so. Either
         // way the answer comes.
-        let events =
-            self.wait_for(None, |e| matches!(e, Event::JobFinished { .. } | Event::Rejected { .. }), ANSWER);
+        let events = self.wait_for(None, |e| matches!(e, Event::JobFinished { .. } | Event::Rejected { .. }), ANSWER);
         if let Some(f) = events.iter().find_map(finished_of) {
             return json!({ "job_finished": f });
         }
@@ -427,11 +423,7 @@ fn finished_of(m: &Message) -> Option<Value> {
 }
 
 fn rejected_of(m: &Message) -> Option<String> {
-    if let Event::Rejected { reason } = &m.event {
-        Some(reason.clone())
-    } else {
-        None
-    }
+    if let Event::Rejected { reason } = &m.event { Some(reason.clone()) } else { None }
 }
 
 /// The events answering a command as one object: `state`, `geometry`,
@@ -442,20 +434,24 @@ fn answer_of(events: &[Message]) -> Value {
     for m in events {
         match &m.event {
             Event::State(s) => out["state"] = serde_json::to_value(s).expect("a state"),
-            Event::Geometry(g) => out["geometry"] = json!({
-                "parts": g.parts,
-                "domain_box": g.domain_box,
-                "points": g.points.len(),
-                "triangles": g.triangles.len(),
-            }),
-            Event::Results(r) => out["results"] = json!({
-                "steps": r.steps,
-                "forces": r.forces.iter().map(|f| json!({
-                    "name": f.name,
-                    "patches": f.patches,
-                    "summary": f.summary,
-                })).collect::<Vec<_>>(),
-            }),
+            Event::Geometry(g) => {
+                out["geometry"] = json!({
+                    "parts": g.parts,
+                    "domain_box": g.domain_box,
+                    "points": g.points.len(),
+                    "triangles": g.triangles.len(),
+                })
+            }
+            Event::Results(r) => {
+                out["results"] = json!({
+                    "steps": r.steps,
+                    "forces": r.forces.iter().map(|f| json!({
+                        "name": f.name,
+                        "patches": f.patches,
+                        "summary": f.summary,
+                    })).collect::<Vec<_>>(),
+                })
+            }
             Event::JobStarted { job } => out["job_started"] = json!({ "job": job }),
             Event::Rejected { reason } => rejected = Some(reason.clone()),
             _ => {}
@@ -468,8 +464,7 @@ fn answer_of(events: &[Message]) -> Value {
 }
 
 fn decode<T: serde::de::DeserializeOwned>(v: &Value) -> Result<T, (i64, String)> {
-    serde_json::from_value(v.clone())
-        .map_err(|e| (-32602, format!("the arguments do not fit the tool: {e}")))
+    serde_json::from_value(v.clone()).map_err(|e| (-32602, format!("the arguments do not fit the tool: {e}")))
 }
 
 /// An answer as a `tools/call` result: the JSON as text, marked when it
@@ -713,8 +708,7 @@ mod tests {
         if !arguments.is_null() {
             params["arguments"] = arguments;
         }
-        serde_json::to_string(&json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params }))
-            .unwrap()
+        serde_json::to_string(&json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params })).unwrap()
     }
 
     #[test]
@@ -722,7 +716,8 @@ mod tests {
         let lines = [
             json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
                 "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "test" }
-            }}).to_string(),
+            }})
+            .to_string(),
             json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }).to_string(),
             json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }).to_string(),
             json!({ "jsonrpc": "2.0", "id": 3, "method": "ping" }).to_string(),
@@ -733,13 +728,11 @@ mod tests {
         assert_eq!(got[0]["result"]["protocolVersion"], "2025-06-18");
         assert_eq!(got[0]["result"]["serverInfo"]["name"], "vortek");
         assert!(got[0]["result"]["instructions"].as_str().unwrap().contains("case.toml"));
-        let names: Vec<&str> = got[1]["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|t| t["name"].as_str().unwrap())
-            .collect();
-        for want in ["open_case", "create_case", "get_state", "get_results", "edit_case", "start_job", "wait_job", "stop_job"] {
+        let names: Vec<&str> =
+            got[1]["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+        for want in
+            ["open_case", "create_case", "get_state", "get_results", "edit_case", "start_job", "wait_job", "stop_job"]
+        {
             assert!(names.contains(&want), "{want} missing: {names:?}");
         }
         assert!(got[2]["result"].as_object().unwrap().is_empty());
@@ -750,15 +743,24 @@ mod tests {
         let d = dir("case");
         std::fs::write(d.0.join("case.toml"), "# my case\n[run]\niterations = 100\n").unwrap();
         let lines = [
-            json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18" }}).to_string(),
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18" }})
+                .to_string(),
             json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }).to_string(),
             call(2, "open_case", json!({ "dir": d.0.display().to_string() })),
-            call(3, "edit_case", json!({
-                "edits": [ { "op": "set", "keys": ["run", "iterations"], "value": "7" } ]
-            })),
-            call(4, "edit_case", json!({
-                "edits": [ { "op": "set", "keys": ["run", "iterations"], "value": "not toml" } ]
-            })),
+            call(
+                3,
+                "edit_case",
+                json!({
+                    "edits": [ { "op": "set", "keys": ["run", "iterations"], "value": "7" } ]
+                }),
+            ),
+            call(
+                4,
+                "edit_case",
+                json!({
+                    "edits": [ { "op": "set", "keys": ["run", "iterations"], "value": "not toml" } ]
+                }),
+            ),
             call(5, "start_job", json!({ "job": "mesh" })),
             call(6, "wait_job", json!({ "timeout_seconds": 30 })),
             call(7, "stop_job", json!({})),
@@ -808,12 +810,17 @@ mod tests {
         let stl_path = g.0.join("body.stl");
         stl(&stl_path);
         let lines = [
-            json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18" }}).to_string(),
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18" }})
+                .to_string(),
             json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }).to_string(),
-            call(2, "create_case", json!({
-                "dir": d.0.display().to_string(),
-                "files": [ { "name": "body.stl", "path": stl_path.display().to_string() } ]
-            })),
+            call(
+                2,
+                "create_case",
+                json!({
+                    "dir": d.0.display().to_string(),
+                    "files": [ { "name": "body.stl", "path": stl_path.display().to_string() } ]
+                }),
+            ),
         ]
         .join("\n");
         let got = talk(lines);

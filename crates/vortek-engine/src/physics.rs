@@ -120,7 +120,12 @@ fn turbulence_fields(t: Turbulence) -> &'static [&'static str] {
 }
 
 /// Every file of the set-up, by path in the case folder.
-pub fn files(case: &Case, patches: &[Patch], geometry: &Geometry, cells: Option<usize>) -> Result<BTreeMap<String, String>, EngineError> {
+pub fn files(
+    case: &Case,
+    patches: &[Patch],
+    geometry: &Geometry,
+    cells: Option<usize>,
+) -> Result<BTreeMap<String, String>, EngineError> {
     let bounds = &geometry.surface.bbox().ok_or_else(|| message("the geometry has no triangles"))?;
     let bcs = boundary_conditions(case, patches)?;
     let r = reference(case, bounds);
@@ -403,7 +408,9 @@ cd \"${0%/*}\" || exit                                # Run from this directory\
     let run = if parallel { "runParallel" } else { "runApplication" };
     let mut pre = String::from(head);
     let mut what = if parallel {
-        format!("Gets the case ready to run on {processes} processes: the mesh and its times decomposed, in parallel; the cells renumbered")
+        format!(
+            "Gets the case ready to run on {processes} processes: the mesh and its times decomposed, in parallel; the cells renumbered"
+        )
     } else {
         "Gets the case ready to run: the cells renumbered".to_owned()
     };
@@ -426,7 +433,9 @@ cd \"${0%/*}\" || exit                                # Run from this directory\
     pre += &format!("{run} -o renumberMesh -overwrite -latestTime || exit 1\n");
     if steady {
         pre += "\nif [ \"$1\" != \"-mapped\" ] && [ -z \"$saved\" ]\nthen\n    echo \"vortek: step potential\"\n";
-        pre += &format!("    {run} -o potentialFoam -writephi || \\\n        echo \"potentialFoam failed: starting from the set-up's fields\"\nfi\n");
+        pre += &format!(
+            "    {run} -o potentialFoam -writephi || \\\n        echo \"potentialFoam failed: starting from the set-up's fields\"\nfi\n"
+        );
     }
     pre += "\n#------------------------------------------------------------------------------\n";
 
@@ -446,8 +455,11 @@ cd \"${0%/*}\" || exit                                # Run from this directory\
     all += "\n";
     let ready = if parallel { "[ -d processor0 ] && [ -f log.renumberMesh ]" } else { "[ -f log.renumberMesh ]" };
     all += &format!("if ! {{ {ready}; }}\nthen\n    ./Allrun.pre || exit 1\nfi\n\n");
-    let times = if parallel { "foamListTimes -processor -noZero -latestTime" } else { "foamListTimes -noZero -latestTime" };
-    all += &format!("# Going on from a saved time: the solver's log goes on as well.\nif [ -n \"$({times} 2>/dev/null)\" ]\nthen\n    log=-append\nelse\n    log=-overwrite\nfi\n\n");
+    let times =
+        if parallel { "foamListTimes -processor -noZero -latestTime" } else { "foamListTimes -noZero -latestTime" };
+    all += &format!(
+        "# Going on from a saved time: the solver's log goes on as well.\nif [ -n \"$({times} 2>/dev/null)\" ]\nthen\n    log=-append\nelse\n    log=-overwrite\nfi\n\n"
+    );
     all += "echo \"vortek: step solve\"\n";
     all += "application=$(getApplication) || exit 1\n";
     all += &format!("{run} $log $application || exit 1\n");

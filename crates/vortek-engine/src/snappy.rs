@@ -53,11 +53,7 @@ pub(crate) fn outer_layer_iters(layers: u32) -> u32 {
 /// percentile wall shear at the base wall cell size lets quiet walls stay at
 /// the base level while high-shear walls automatically shrink `h1` in lockstep
 /// to hit the target `y+` across the whole wall.
-fn snappy_refined_layer_plan(
-    case: &Case,
-    h_wall_base: f64,
-    yplus: &YPlusSizing,
-) -> Option<(u32, f64, f64)> {
+fn snappy_refined_layer_plan(case: &Case, h_wall_base: f64, yplus: &YPlusSizing) -> Option<(u32, f64, f64)> {
     let u_tau_med = yplus.shear.u_tau_quantile(0.50)?;
     let u_tau_base = yplus.shear.u_tau_quantile(0.40).unwrap_or(u_tau_med).max(u_tau_med / 2.5);
     let resolved = yplus.yplus <= 5.0;
@@ -879,11 +875,8 @@ fn snappy_hex_mesh_dict(
 /// Updates any `Boundary::Symmetry` patch in `constant/polyMesh/boundary` from
 /// `patch` to `symmetry` (OpenFOAM forbids constraint types in `patchInfo`).
 fn fix_constraint_patches(poly_dir: &Path, case: &Case) -> Result<(), EngineError> {
-    let symmetry_names: HashSet<&str> = case
-        .boundaries
-        .iter()
-        .filter_map(|(k, b)| matches!(b, Boundary::Symmetry).then_some(k.as_str()))
-        .collect();
+    let symmetry_names: HashSet<&str> =
+        case.boundaries.iter().filter_map(|(k, b)| matches!(b, Boundary::Symmetry).then_some(k.as_str())).collect();
     if symmetry_names.is_empty() {
         return Ok(());
     }
@@ -899,11 +892,10 @@ fn fix_constraint_patches(poly_dir: &Path, case: &Case) -> Result<(), EngineErro
             break;
         };
         let close = open + close_rel;
-        if name != "FoamFile"
-            && matches!(case.boundary_for(name), Some((_, Boundary::Symmetry)))
-        {
+        if name != "FoamFile" && matches!(case.boundary_for(name), Some((_, Boundary::Symmetry))) {
             let body = &rest[open + 1..close];
-            let replaced = body.replace("type            patch;", "type            symmetry;")
+            let replaced = body
+                .replace("type            patch;", "type            symmetry;")
                 .replace("type patch;", "type symmetry;");
             let replaced = if replaced.contains("inGroups") {
                 replaced
@@ -1282,15 +1274,9 @@ pub fn mesh(
             return Err(e);
         }
         let cmd = format!("mpirun -np {n_procs} snappyHexMesh -parallel -overwrite -decomposeParDict {decomp_rel}");
-        if let Err(e) = run_tool(
-            &launcher,
-            dir,
-            "sh",
-            &["-c", &cmd],
-            &dir.join("log.snappyHexMesh"),
-            observer,
-            &mut forward_snappy,
-        ) {
+        if let Err(e) =
+            run_tool(&launcher, dir, "sh", &["-c", &cmd], &dir.join("log.snappyHexMesh"), observer, &mut forward_snappy)
+        {
             cleanup_parallel(dir, &decomp_path);
             return Err(e);
         }
@@ -1335,9 +1321,7 @@ pub fn mesh(
     observer.start(Stage::Quality);
     fix_constraint_patches(&poly, case)?;
     let poly_mesh = meshview::read_poly_mesh(&poly)?;
-    if case.domain.around.is_none()
-        && poly_mesh.patches.iter().all(|p| p.name == "background" || p.size == 0)
-    {
+    if case.domain.around.is_none() && poly_mesh.patches.iter().all(|p| p.name == "background" || p.size == 0) {
         return Err(message(
             "snappyHexMesh could not resolve the geometry inside the background mesh (check max_cell_size and fluid_point)",
         ));

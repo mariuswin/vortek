@@ -141,11 +141,8 @@ fn set_aside(project: &Project, time: &str) -> Result<(), EngineError> {
     // ones (C, V, grad(U), ...) would turn up as fields of the new case,
     // and so would a flux a potential flow left behind. What the set-up
     // makes is what the manifest says it wrote.
-    let keep: Vec<String> = crate::tracking::read_manifest(dir)
-        .keys()
-        .filter(|k| k.starts_with("0/"))
-        .map(|k| k[2..].to_owned())
-        .collect();
+    let keep: Vec<String> =
+        crate::tracking::read_manifest(dir).keys().filter(|k| k.starts_with("0/")).map(|k| k[2..].to_owned()).collect();
     let keep = if keep.is_empty() {
         std::fs::read_dir(dir.join("0"))
             .map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
@@ -237,7 +234,16 @@ pub fn refine(
     let launcher = launcher(&solver)?;
     // OpenFOAM's RunFunctions, in parallel on a decomposed case.
     let run_fn = |name: &str, cmd: String| {
-        run_script(&launcher, dir, "sh", &["-c", &with_run_functions(&cmd)], &dir.join(format!("log.Allrun.{name}")), None, None, |_| {})
+        run_script(
+            &launcher,
+            dir,
+            "sh",
+            &["-c", &with_run_functions(&cmd)],
+            &dir.join(format!("log.Allrun.{name}")),
+            None,
+            None,
+            |_| {},
+        )
     };
 
     // 1. What the mesher needs from the solution.
