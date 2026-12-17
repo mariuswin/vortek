@@ -90,9 +90,10 @@ pub fn latest_time_with_fields(run: &Path) -> Option<std::path::PathBuf> {
 pub struct SizeField {
     origin: [f64; 3],
     root_size: f64,
+    max_level: u32,
     /// Per level: smallest target among the samples in each cell.
     levels: Vec<HashMap<[u32; 3], f64>>,
-    /// The samples to be refined and their target sizes.
+    /// The samples whose target is finer than the coarse background size.
     pub sources: Vec<([f64; 3], f64)>,
     pub report: RefineReport,
 }
@@ -107,14 +108,16 @@ pub struct RefineReport {
     pub cells_estimate: f64,
     /// Samples whose target is below their current size.
     pub refined_samples: usize,
+    /// Samples whose target is above their current size (coarsened).
+    pub coarsened_samples: usize,
 }
 
 impl std::fmt::Display for RefineReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{} cells of the old mesh, {} of them to be refined; |grad U| h = {:.3e} everywhere, about {:.0} cells",
-            self.samples, self.refined_samples, self.eps, self.cells_estimate
+            "{} cells of the old mesh, {} refined, {} coarsened; |grad U| h = {:.3e}, about {:.0} cells",
+            self.samples, self.refined_samples, self.coarsened_samples, self.eps, self.cells_estimate
         )
     }
 }
@@ -159,25 +162,28 @@ impl SizeField {
         root_size: f64,
         max_level: u32,
         min_size: f64,
+        max_size: f64,
         factor: f64,
         refinable: impl Fn([f64; 3], f64) -> bool,
     ) -> Result<SizeField, FieldError> {
-        SizeField::from_samples(&CellSamples::from_run(run)?, origin, root_size, max_level, min_size, factor, refinable)
+        SizeField::from_samples(&CellSamples::from_run(run)?, origin, root_size, max_level, min_size, max_size, factor, refinable)
     }
 
     /// From the cells of a first run, for an octree with this root cube and
-    /// finest level. Cells grow in number by about `factor`; no target goes
-    /// below `min_size`.
+    /// finest level. Builds a full fresh size field: cells in high-gradient
+    /// core regions refine down to `min_size` (which may be finer than
+    /// `wall_cell`), while uniform/quiet regions coarsen up to `max_size`,
+    /// targeting `factor * old_cells` overall.
     ///
-    /// `refinable(point, size)` says whether the hex core can be refined at
-    /// a cell of the old mesh: not where it is carved away next to the walls
-    /// for layers and transition. Cells for which it is false take no part.
+    /// `refinable(point, size)` says whether a cell lies in the free core
+    /// (outside the wall-layer transition band).
     pub fn from_samples(
         cells: &CellSamples,
         origin: [f64; 3],
         root_size: f64,
         max_level: u32,
         min_size: f64,
+        max_size: f64,
         factor: f64,
         refinable: impl Fn([f64; 3], f64) -> bool,
     ) -> Result<SizeField, FieldError> {
@@ -185,24 +191,28 @@ impl SizeField {
         if cells.centres.len() != n || cells.grad_u.len() != n {
             return Err(FieldError::Format("cell centres, volumes and velocity gradients differ in number".into()));
         }
+        let max_size = max_size.max(min_size);
         let grad = &cells.grad_u;
         let h: Vec<f64> = cells.volumes.iter().map(|&x| x.max(0.0).cbrt()).collect();
-        let usable: Vec<bool> = (0..n).map(|i| h[i] > 2.0 * min_size && refinable(cells.centres[i], h[i])).collect();
-        // Cells for a given eps: each cell becomes (h / target)^3 cells,
-        // at least the one it is. Cells hardly bigger than the finest hex,
-        // and cells next to the walls, where the core is carved away for
-        // layers and transition, cannot get finer this way; they take no
-        // part. Counted, they used up the budget on paper (the Ahmed body,
-        // with the boundary layer of its floor: 2x asked for, 1.07x got).
+        let usable: Vec<bool> = (0..n).map(|i| refinable(cells.centres[i], h[i])).collect();
+        // Usable core cells get a fresh target in [min_size, max_size]: high
+        // |grad U| refines, low |grad U| coarsens (freeing budget for wakes
+        // and shear layers). Cells in the wall band keep their count.
         let target = |eps: f64, i: usize| {
-            if grad[i] > 0.0 && usable[i] {
-                (eps / grad[i]).max(min_size)
-            } else {
+            if !usable[i] {
                 f64::INFINITY
+            } else if grad[i] > 0.0 {
+                (eps / grad[i]).clamp(min_size, max_size)
+            } else {
+                max_size
             }
         };
-        let count = |eps: f64| (0..n).map(|i| (h[i] / target(eps, i)).powi(3).max(1.0)).sum::<f64>();
-        let want = factor.max(1.0) * n as f64;
+        let count = |eps: f64| {
+            (0..n)
+                .map(|i| if usable[i] { (h[i] / target(eps, i)).powi(3) } else { 1.0 })
+                .sum::<f64>()
+        };
+        let want = factor.max(0.25) * n as f64;
         // Bisection in log space: count falls as eps grows.
         let (mut lo, mut hi) = (1e-12f64, 1e12f64);
         for _ in 0..200 {
@@ -214,24 +224,41 @@ impl SizeField {
             }
         }
         let eps = hi;
-        let mut report = RefineReport { samples: n, eps, cells_before: n, cells_estimate: count(eps), refined_samples: 0 };
+        let mut report = RefineReport {
+            samples: n,
+            eps,
+            cells_before: n,
+            cells_estimate: count(eps),
+            refined_samples: 0,
+            coarsened_samples: 0,
+        };
         let mut levels: Vec<HashMap<[u32; 3], f64>> = vec![HashMap::default(); max_level as usize + 1];
         let mut sources = Vec::new();
         for i in 0..n {
-            let t = target(eps, i);
-            if t >= h[i] {
+            if !usable[i] {
                 continue;
             }
-            report.refined_samples += 1;
+            let t = target(eps, i);
+            if t < h[i] {
+                report.refined_samples += 1;
+            } else if t > h[i] {
+                report.coarsened_samples += 1;
+            }
             let p = cells.centres[i];
-            sources.push((p, t));
+            if t < max_size {
+                sources.push((p, t));
+            }
             for (l, map) in levels.iter_mut().enumerate() {
                 let Some(key) = key_at(origin, root_size, l as u32, p) else { break };
                 let e = map.entry(key).or_insert(f64::INFINITY);
                 *e = e.min(t);
             }
         }
-        Ok(SizeField { origin, root_size, levels, sources, report })
+        Ok(SizeField { origin, root_size, max_level, levels, sources, report })
+    }
+
+    pub fn max_level(&self) -> u32 {
+        self.max_level
     }
 
     /// Smallest target among the samples inside the octree cell at `level`
@@ -311,8 +338,8 @@ pub fn read_nu(run: &Path) -> Option<f64> {
 /// up by nearest face.
 #[derive(Clone, Debug)]
 pub struct WallShear {
-    points: Vec<[f64; 3]>,
-    u_tau: Vec<f64>,
+    pub points: Vec<[f64; 3]>,
+    pub u_tau: Vec<f64>,
     grid: HashMap<[i64; 3], Vec<u32>>,
     cell: f64,
     pub nu: f64,
@@ -412,6 +439,18 @@ impl WallShear {
         let ut = self.u_tau_at(p);
         if ut > 0.0 { 2.0 * yplus * self.nu / ut } else { f64::INFINITY }
     }
+
+    /// Friction velocity at quantile `q` (0..=1) of all positive wall-face
+    /// values (e.g. 0.5 for median, 0.2 for low-shear faces).
+    pub fn u_tau_quantile(&self, q: f64) -> Option<f64> {
+        let mut pos: Vec<f64> = self.u_tau.iter().copied().filter(|&u| u > 0.0 && u.is_finite()).collect();
+        if pos.is_empty() {
+            return None;
+        }
+        pos.sort_by(f64::total_cmp);
+        let idx = ((pos.len() - 1) as f64 * q.clamp(0.0, 1.0)).round() as usize;
+        Some(pos[idx])
+    }
 }
 
 #[cfg(test)]
@@ -438,5 +477,23 @@ mod tests {
         assert_eq!(read_patch_values(&q, "body", 3).unwrap(), Some(vec![0.0, 3.0, 4.0, 1.0, 0.0, 0.0]));
         assert_eq!(read_patch_values(&q, "inlet", 3).unwrap(), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn size_field_refines_high_grad_and_coarsens_quiet_cells() {
+        // Two core cells of size 0.1: one in a high-shear wake, one nearly uniform.
+        let cells = CellSamples {
+            centres: vec![[0.25, 0.5, 0.5], [0.75, 0.5, 0.5]],
+            volumes: vec![0.001, 0.001],
+            grad_u: vec![100.0, 0.01],
+        };
+        let field = SizeField::from_samples(&cells, [0.0; 3], 1.0, 6, 1.0 / 64.0, 0.25, 2.0, |_, _| true).unwrap();
+        assert_eq!(field.max_level(), 6);
+        assert_eq!(field.report.refined_samples, 1);
+        assert_eq!(field.report.coarsened_samples, 1);
+        let wake = field.min_target(3, [0.25, 0.5, 0.5]);
+        let quiet = field.min_target(3, [0.75, 0.5, 0.5]);
+        assert!(wake < 0.1, "wake target {wake} should refine");
+        assert!(quiet > 0.1, "quiet target {quiet} should coarsen");
     }
 }

@@ -711,6 +711,18 @@ pub fn remesh_parts(input: &TriSurface, parts: &[u32], settings: &RemeshSettings
             .count();
         (seen.values().filter(|&&n| n > 1).count(), edges.values().filter(|&&n| n > 2).count(), folds)
     };
+    let seg_bvh = {
+        let mut pts = Vec::with_capacity(segments.len() * 2);
+        let mut tris = Vec::with_capacity(segments.len());
+        for s in &segments {
+            let i = pts.len() as u32;
+            pts.push(s[0]);
+            pts.push(s[1]);
+            tris.push([i, i + 1, i + 1]);
+        }
+        TriangleBvh::build(&TriSurface { points: pts, tris })
+    };
+
     for it in 0..settings.iterations {
         let mut last = if check { defects(&w) } else { (0, 0, 0) };
         let timing = std::env::var_os("HCM_RTIME").is_some();
@@ -738,7 +750,7 @@ pub fn remesh_parts(input: &TriSurface, parts: &[u32], settings: &RemeshSettings
         report(&w, "collapse");
         w.flip_for_valence();
         report(&w, "flip");
-        w.smooth_and_project(&bvh, &segments);
+        w.smooth_and_project(&bvh, &seg_bvh);
         report(&w, "smooth");
         w.refresh_sizes(&bvh);
     }
@@ -1277,7 +1289,7 @@ impl Work {
         }
     }
 
-    fn smooth_and_project(&mut self, bvh: &TriangleBvh, segments: &[[[f64; 3]; 2]]) {
+    fn smooth_and_project(&mut self, bvh: &TriangleBvh, seg_bvh: &TriangleBvh) {
         let adj = Adj::build(self.pos.len(), &self.tris);
         let mut feat_nb: HashMap<u32, Vec<u32>> = HashMap::default();
         for &(a, b) in &self.feat {
@@ -1297,7 +1309,7 @@ impl Work {
                         continue;
                     };
                     let mid = scale(add(self.pos[nb[0] as usize], self.pos[nb[1] as usize]), 0.5);
-                    closest_on_segments(segments, mid)
+                    seg_bvh.closest_point(mid).map_or(mid, |h| h.point)
                 }
                 Kind::Smooth => {
                     let ring = adj.ring(&self.tris, v);
@@ -1708,25 +1720,6 @@ fn curvature_sizes(s: &TriSurface, adj: &Adj, feat: &HashSet<(u32, u32)>, target
         }
     }
     size
-}
-
-/// Closest point to `p` on any of the feature segments. Linear scan: the
-/// segment count is small next to the triangle count.
-fn closest_on_segments(segments: &[[[f64; 3]; 2]], p: [f64; 3]) -> [f64; 3] {
-    let mut best = p;
-    let mut best_d = f64::INFINITY;
-    for s in segments {
-        let d = sub(s[1], s[0]);
-        let len2 = dot(d, d);
-        let t = if len2 > 0.0 { (dot(sub(p, s[0]), d) / len2).clamp(0.0, 1.0) } else { 0.0 };
-        let q = add(s[0], scale(d, t));
-        let dist = dot(sub(p, q), sub(p, q));
-        if dist < best_d {
-            best_d = dist;
-            best = q;
-        }
-    }
-    best
 }
 
 #[cfg(test)]

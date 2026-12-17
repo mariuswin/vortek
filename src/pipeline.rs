@@ -307,13 +307,21 @@ fn plan_in(
     options: &Options,
     clearance: f64,
 ) -> Result<Plan, MeshError> {
-    // The default layer stack grows about seven times the first layer
-    // height, from every wall at once. In fluid thinner than the body
-    // that would fill it, so clamp the default accordingly.
+    // Keep the automatic layer stack at most 20% of the fluid clearance
+    // (at most 10% of channel width per wall), whatever the layer count.
+    let stack_factor = if (options.growth - 1.0).abs() < 1e-12 {
+        options.layers as f64
+    } else {
+        (options.growth.powi(options.layers as i32) - 1.0) / (options.growth - 1.0)
+    };
     let default = body.size() / 250.0;
     let mut first = options.first_layer_height.unwrap_or(default);
     let mut first_clamped_from = None;
-    let fits = clearance / 20.0;
+    let fits = if clearance.is_finite() && stack_factor > 0.0 {
+        (0.20 * clearance) / stack_factor
+    } else {
+        f64::INFINITY
+    };
     if options.first_layer_height.is_none() && first > fits {
         first = fits;
         first_clamped_from = Some(default);
@@ -461,10 +469,21 @@ pub fn mesh(input: MeshInput, workdir: &Path, obs: &mut dyn Observer) -> Result<
             // touching them, whose gradient is the wall's own shear.
             let refinable = |p: [f64; 3], h: f64| {
                 let near = |bvh: &TriangleBvh, d: f64| bvh.closest_point_within(p, d).is_some();
-                !near(&layered_in, sizing.keep_out + 2.0 * sizing.wall_cell + h) && !near(&bare_in, 0.75 * h)
+                !near(&layered_in, sizing.keep_out + 0.5 * sizing.wall_cell) && !near(&bare_in, 0.75 * h)
             };
-            let f = SizeField::from_samples(&r.cells, domain.min, domain.size(), sizing.wall_level, sizing.wall_cell, r.factor, refinable)
-                .map_err(MeshError::Refinement)?;
+            let core_max_level = (sizing.wall_level + 2).min(crate::octree::MORTON_BITS);
+            let core_min_size = domain.size() / (1u64 << core_max_level) as f64;
+            let f = SizeField::from_samples(
+                &r.cells,
+                domain.min,
+                domain.size(),
+                core_max_level,
+                core_min_size,
+                sizing.coarse_cell,
+                r.factor,
+                refinable,
+            )
+            .map_err(MeshError::Refinement)?;
             obs.log(&format!("refinement from {}: {}", r.source, f.report));
             Some(f)
         }
@@ -513,32 +532,24 @@ pub fn mesh(input: MeshInput, workdir: &Path, obs: &mut dyn Observer) -> Result<
         obs.log(&format!("            {room} unlayered edges split behind fans that end on them"));
     }
     let layered: Vec<bool> = parts.iter().map(|&p| layered_parts[p as usize]).collect();
-    // First layer from a target y+ and a first solution's wall shear: the
-    // stack gets thinner where the wall shear is high.
-    let yplus_scale = |p: [f64; 3]| -> f64 {
-        match &yplus {
-            Some(y) => (y.shear.first_height(p, y.yplus) / first).min(1.0),
-            None => 1.0,
+    let spec = layers::LayerSpec::from_settings(&settings);
+    let (lay, lrep) = match &yplus {
+        Some(y) => {
+            let target_h1 = |p: [f64; 3]| y.shear.first_height(p, y.yplus);
+            let hs: Vec<f64> = wall.points.iter().map(|&p| target_h1(p)).filter(|h| h.is_finite()).collect();
+            let refined = hs.iter().filter(|&&h| h < 0.999 * first).count();
+            let min_h1 = hs.iter().copied().fold(first, f64::min);
+            obs.log(&format!(
+                "y+ {} from the wall shear of {} (nu {:e}): {refined} of {} wall points refine h1 locally down to {min_h1:.3e} m (smooth stack)",
+                y.yplus,
+                y.source,
+                y.shear.nu,
+                wall.points.len()
+            ));
+            layers::grow_on_first_height(&wall, &spec, &layered, &target_h1)
         }
+        None => layers::grow_on(&wall, &spec, &layered),
     };
-    if let Some(y) = &yplus {
-        let f: Vec<f64> = wall.points.iter().map(|&p| yplus_scale(p)).collect();
-        let thinned = f.iter().filter(|&&x| x < 0.999).count();
-        let min = f.iter().copied().fold(1.0, f64::min);
-        obs.log(&format!(
-            "y+ {} from the wall shear of {} (nu {:e}): {thinned} of {} wall points get a thinner stack, down to {min:.2}",
-            y.yplus,
-            y.source,
-            y.shear.nu,
-            f.len()
-        ));
-    }
-    let (lay, lrep) = layers::grow_on_scaled(
-        &wall,
-        &layers::LayerSpec::from_settings(&settings),
-        &layered,
-        if yplus.is_some() { Some(&yplus_scale) } else { None },
-    );
     let layer_mesh = layers::layer_mesh(&lay);
     obs.step(
         Stage::Layers,

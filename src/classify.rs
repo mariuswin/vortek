@@ -97,13 +97,16 @@ pub fn refine_near_surfaces(
     sizing: &crate::settings::Sizing,
 ) -> Octree {
     let b = sizing.buffer_layers as f64;
-    let mut tree = crate::octree::build(root, sizing.wall_level, |t, c| {
+    let max_level = field.map_or(sizing.wall_level, |f| f.max_level().max(sizing.wall_level));
+    let mut tree = crate::octree::build(root, max_level, |t, c| {
         if c.level() < sizing.coarse_level {
             return true;
         }
         let s = t.cell_size(c);
         let bb = t.cell_bbox(c);
-        if box_closer_than(layered, &bb, sizing.keep_out + b * (s - sizing.wall_cell)) {
+        if c.level() < sizing.wall_level
+            && box_closer_than(layered, &bb, sizing.keep_out + b * (s - sizing.wall_cell))
+        {
             return true;
         }
         if let Some(field) = field {

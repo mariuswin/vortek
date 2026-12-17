@@ -1129,6 +1129,49 @@ pub fn grow_on(input: &TriSurface, spec: &LayerSpec, input_layered: &[bool]) -> 
     grow_on_scaled(input, spec, input_layered, None)
 }
 
+/// Maximum local growth ratio when decoupling first-layer height from total
+/// stack thickness; above this, the stack top tapers gently instead of
+/// stretching adjacent layers too abruptly.
+const MAX_LOCAL_GROWTH: f64 = 1.45;
+/// Maximum ratio between neighbouring wall vertices' target first-layer
+/// heights, so layer thickness transitions stay smooth across triangles.
+const MAX_H1_RATIO: f64 = 1.35;
+
+fn geom_sum(n: usize, r: f64) -> f64 {
+    if n == 0 {
+        0.0
+    } else if (r - 1.0).abs() < 1e-12 {
+        n as f64
+    } else {
+        (r.powi(n as i32) - 1.0) / (r - 1.0)
+    }
+}
+
+/// Solves for the growth ratio `r` in `[1.0, max_growth]` such that `n` layers
+/// starting from `h1` sum to `total`, returning `(r, achieved_total)`.
+fn solve_local_growth(h1: f64, total: f64, n: usize, max_growth: f64) -> (f64, f64) {
+    if n <= 1 || !(h1 > 0.0) {
+        return (1.0, total);
+    }
+    if h1 * n as f64 >= total {
+        return (1.0, total);
+    }
+    let max_total = h1 * geom_sum(n, max_growth);
+    if max_total <= total {
+        return (max_growth, max_total);
+    }
+    let (mut lo, mut hi) = (1.0f64, max_growth);
+    for _ in 0..36 {
+        let mid = 0.5 * (lo + hi);
+        if h1 * geom_sum(n, mid) < total {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    (0.5 * (lo + hi), total)
+}
+
 /// `grow_on`, with the stack scaled down locally: `scale(p)` in (0, 1] at
 /// a wall point (from a target y+ and a first solution's wall shear, say).
 /// Never thicker than `spec`: the hex core keeps its distance for the full
@@ -1138,6 +1181,30 @@ pub fn grow_on_scaled(
     spec: &LayerSpec,
     input_layered: &[bool],
     stack_scale: Option<&dyn Fn([f64; 3]) -> f64>,
+) -> (Layers, LayerReport) {
+    grow_on_impl(input, spec, input_layered, stack_scale, None)
+}
+
+/// `grow_on` with a per-point target first-layer height `first_height(p)`
+/// (from a target y+ and wall shear). Decouples local `h1` from the total
+/// stack thickness: each wall vertex solves for its own growth ratio up to
+/// `MAX_LOCAL_GROWTH` so the first cell hits the local y+ while the outer
+/// stack surface stays smooth and continuous into the core.
+pub fn grow_on_first_height(
+    input: &TriSurface,
+    spec: &LayerSpec,
+    input_layered: &[bool],
+    first_height: &dyn Fn([f64; 3]) -> f64,
+) -> (Layers, LayerReport) {
+    grow_on_impl(input, spec, input_layered, None, Some(first_height))
+}
+
+fn grow_on_impl(
+    input: &TriSurface,
+    spec: &LayerSpec,
+    input_layered: &[bool],
+    stack_scale: Option<&dyn Fn([f64; 3]) -> f64>,
+    first_height: Option<&dyn Fn([f64; 3]) -> f64>,
 ) -> (Layers, LayerReport) {
     let mut report = LayerReport::default();
     let split = crate::fan::split(input, input_layered, spec.heights()[spec.layers as usize]);
@@ -1400,11 +1467,61 @@ pub fn grow_on_scaled(
         }
     }
 
-    // 4. Local compression. Thickness factor per vertex, limited by
-    //    proximity to the wall ahead, kept gradual, and lowered until every
-    //    prism is valid.
+    // 4. Local compression and per-vertex growth. Thickness factor per vertex,
+    //    limited by proximity to the wall ahead, kept gradual, and lowered
+    //    until every prism is valid. When a per-point `first_height` field is
+    //    given, each vertex solves for its own local growth ratio so layer 1
+    //    hits the local y+ while keeping the outer stack surface smooth.
     let bvh = crate::bvh::TriangleBvh::build(wall);
     let mut sigma = vec![1.0f64; nv];
+    let mut local_growth = vec![spec.growth; nv];
+    if let Some(fh) = first_height {
+        let mut h1_target = vec![spec.first_height; nv];
+        let min_h1 = MIN_SIGMA * spec.first_height;
+        let max_h1 = (full / n_layers.max(1) as f64).max(spec.first_height);
+        for v in 0..nv {
+            if !column[v] {
+                continue;
+            }
+            let h = fh(wall.points[v]);
+            if h.is_finite() && h > 0.0 {
+                // Never thicker than `spec.first_height` unless uniform spacing
+                // fits inside `full`; high-shear spots refine smoothly down.
+                h1_target[v] = h.clamp(min_h1, spec.first_height.min(max_h1));
+            }
+        }
+        // Smooth local first-layer height across neighbours (only lowering
+        // tall neighbours so high-shear y+ targets are never coarsened).
+        for _ in 0..60 {
+            let mut changed = false;
+            for v in 0..nv {
+                if !column[v] {
+                    continue;
+                }
+                for &w in &vnb_all[v] {
+                    let cap = h1_target[w as usize] * MAX_H1_RATIO;
+                    if h1_target[v] > cap {
+                        h1_target[v] = cap;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let max_g = MAX_LOCAL_GROWTH.max(spec.growth);
+        for v in 0..nv {
+            if !column[v] {
+                continue;
+            }
+            let (r, achieved) = solve_local_growth(h1_target[v], full, n_layers, max_g);
+            local_growth[v] = r;
+            if achieved < full {
+                sigma[v] = sigma[v].min((achieved / full).clamp(MIN_SIGMA, 1.0));
+            }
+        }
+    }
     for v in 0..nv {
         if !column[v] {
             continue;
@@ -1416,7 +1533,7 @@ pub fn grow_on_scaled(
             if s < 1.0 {
                 report.n_proximity_limited += 1;
             }
-            sigma[v] = s;
+            sigma[v] = sigma[v].min(s);
         }
         if let Some(f) = stack_scale {
             sigma[v] = sigma[v].min(f(wall.points[v]).clamp(MIN_SIGMA, 1.0));
@@ -1442,9 +1559,19 @@ pub fn grow_on_scaled(
     limit_gradient(&mut sigma);
     let build = |sigma: &[f64], stretch: &[f64]| -> Vec<[f64; 3]> {
         let mut points = Vec::with_capacity((n_layers + 1) * nv);
-        for h in &heights {
-            for v in 0..nv {
-                points.push(add(wall.points[v], scale(normals[v], stretch[v] * sigma[v] * h)));
+        if first_height.is_some() {
+            let inv_sum: Vec<f64> = local_growth.iter().map(|&r| 1.0 / geom_sum(n_layers, r)).collect();
+            for k in 0..=n_layers {
+                for v in 0..nv {
+                    let frac = geom_sum(k, local_growth[v]) * inv_sum[v];
+                    points.push(add(wall.points[v], scale(normals[v], stretch[v] * sigma[v] * full * frac)));
+                }
+            }
+        } else {
+            for h in &heights {
+                for v in 0..nv {
+                    points.push(add(wall.points[v], scale(normals[v], stretch[v] * sigma[v] * h)));
+                }
             }
         }
         points
@@ -2078,6 +2205,46 @@ mod tests {
             assert_eq!(rep.n_top_crossings, 0, "{offset:?}: {rep}");
             assert!(crate::check::check(&layer_mesh(&layers)).is_ok(), "{offset:?}");
         }
+    }
+
+    #[test]
+    fn first_height_field_decouples_h1_from_smooth_stack_top() {
+        let p = format!("{}/tests/reference/geometries/sphere.stl.gz", env!("CARGO_MANIFEST_DIR"));
+        let (s, _) = crate::stl::read_stl_gz_file(p).unwrap();
+        let (wall, _) = remesh(&s, &RemeshSettings::new(0.08));
+        let spec = LayerSpec { first_height: 0.004, layers: 10, growth: 1.15, offset: LayerOffset::Node };
+        let full = spec.heights()[spec.layers as usize];
+        let bb = wall.bbox().unwrap();
+        let cx = bb.center()[0];
+        let band = 0.2 * bb.size();
+        // Higher shear on the +x hemisphere (half the first-layer height).
+        let fh = |p: [f64; 3]| if p[0] > cx { 0.002 } else { 0.004 };
+        let (layers, rep) = grow_on_first_height(&wall, &spec, &vec![true; wall.num_tris()], &fh);
+        assert_eq!(rep.n_bad_prisms, 0, "{rep}");
+        assert_eq!(rep.n_top_crossings, 0, "{rep}");
+        assert!(crate::check::check(&layer_mesh(&layers)).is_ok());
+
+        let nv = layers.wall.points.len();
+        let mut high_shear_h1 = Vec::new();
+        let mut low_shear_h1 = Vec::new();
+        for v in 0..nv {
+            let p0 = layers.points[v];
+            let p1 = layers.points[nv + v];
+            let pt = layers.points[layers.n_layers * nv + v];
+            let h1 = norm(sub(p1, p0));
+            let stack = norm(sub(pt, p0));
+            // Outer stack height stays at full thickness on both hemispheres!
+            assert!((stack - full).abs() < 1e-4, "stack {stack} != full {full}");
+            if p0[0] > cx + band {
+                high_shear_h1.push(h1);
+            } else if p0[0] < cx - band {
+                low_shear_h1.push(h1);
+            }
+        }
+        assert!(!high_shear_h1.is_empty() && !low_shear_h1.is_empty());
+        let mean = |xs: &[f64]| xs.iter().sum::<f64>() / xs.len() as f64;
+        assert!((mean(&high_shear_h1) - 0.002).abs() < 2e-4, "high shear h1 {:?}", mean(&high_shear_h1));
+        assert!((mean(&low_shear_h1) - 0.004).abs() < 2e-4, "low shear h1 {:?}", mean(&low_shear_h1));
     }
 
 }
