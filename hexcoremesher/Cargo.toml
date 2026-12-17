@@ -1,0 +1,21 @@
+[package]
+name = "hexcoremesher"
+version = "0.1.0"
+edition = "2021"
+authors = ["Marius Winkler"]
+description = "Poly-hexcore volume mesher for CFD: octree hex core, poly-prism boundary layers and a polyhedral transition, written as an OpenFOAM polyMesh"
+license = "GPL-3.0-or-later"
+readme = "README.md"
+keywords = ["mesh", "cfd", "openfoam", "hexahedral", "polyhedral"]
+categories = ["science", "mathematics"]
+exclude = ["tests/output/*"]
+
+[dependencies]
+# STL files are often gzipped, and the PNG writer needs deflate.
+flate2 = "1"
+robust = "1.2.0"
+
+[profile.release]
+# Keep line information in release builds: a panic deep inside a
+# refinement pass is much easier to read with it.
+debug = 1

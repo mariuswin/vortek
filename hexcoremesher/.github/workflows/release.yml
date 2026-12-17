@@ -1,0 +1,34 @@
+# Push a tag like v0.2.0 to build the command for Linux, macOS and Windows
+# and attach the binaries to a GitHub release. TetGen is not included; it
+# has to be installed separately (see the README).
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            name: hexcoremesher-linux-x86_64
+            file: hexcoremesher
+          - os: macos-latest
+            name: hexcoremesher-macos-arm64
+            file: hexcoremesher
+          - os: windows-latest
+            name: hexcoremesher-windows-x86_64.exe
+            file: hexcoremesher.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release --bin hexcoremesher
+      - name: Rename
+        shell: bash
+        run: cp target/release/${{ matrix.file }} ${{ matrix.name }}
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ matrix.name }}
