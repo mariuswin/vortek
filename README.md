@@ -48,11 +48,12 @@ through every set-up, put it in `case.toml`:
 "relaxationFactors/equations/U" = "0.7"
 ```
 
-## The client
+## Vortek Studio
 
-```
-cargo run --release -p vortek-client --bin vortek-studio -- mycase
-```
+Vortek Studio, the graphical client, is not part of this repository: it is
+a separate, closed-source product that builds against the crates here and
+talks to the engine through the protocol described below. Everything Studio
+does, the command line, the protocol and the MCP server do too.
 
 Vortek Studio shows the geometry in 3D, coloured by boundary condition.
 Click a part to set its condition; the few values most cases need are on
@@ -109,7 +110,7 @@ while it works.
 | `crates/vortek-server` | `vortek serve`: the service behind a WebSocket, for a browser |
 | `crates/vortek-mcp` | `vortek mcp`: the protocol as tools of the Model Context Protocol, for AI agents |
 | `crates/vortek-cli` | the `vortek` command |
-| `crates/vortek-client` | Vortek Studio, the graphical client (egui and wgpu) |
+| `hexcoremesher` | the poly-hexcore mesher (octree hex core, prism layers, polyhedral transition), a library and a command of its own; see its [README](hexcoremesher/README.md) |
 | `docs/CASE.md` | the case file: a first case, every setting |
 | `docs/ARCHITECTURE.md` | the design |
 | `docs/PROTOCOL.md` | the protocol |
@@ -130,4 +131,19 @@ when `VORTEK_FOAM_CORPUS` names one or more folders (separated by `:`).
 
 ## Licence
 
-Proprietary, all rights reserved; see [LICENSE](LICENSE).
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
+
+at your option. This covers every crate here, the mesher included.
+
+Unless you explicitly state otherwise, any contribution intentionally
+submitted for inclusion in the work by you, as defined in the Apache-2.0
+license, shall be dual licensed as above, without any additional terms or
+conditions.
+
+OpenFOAM is GPL licensed and only ever runs as a separate program; it is
+never linked into Vortek. The test geometries under
+`hexcoremesher/tests/reference/geometries` keep the terms of their sources
+(see the README there).

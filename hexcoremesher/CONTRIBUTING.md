@@ -25,11 +25,9 @@ change:
   pass `checkMesh`, and their quality numbers do not get worse,
 - the docs say what changed, in plain words.
 
-## Contributor licence agreement
+## Licence of contributions
 
-The mesher is GPL licensed, and is also offered under commercial licences
-(see the README). For that to stay possible, every contribution needs a
-signed contributor licence agreement: you keep the copyright of your work,
-and grant the project's owner the right to use and license it under any
-terms, including the GPL and commercial ones. You will be asked to sign it
-on your first pull request.
+Unless you explicitly state otherwise, any contribution intentionally
+submitted for inclusion in the work by you, as defined in the Apache-2.0
+license, shall be dual licensed under MIT OR Apache-2.0, like the rest of
+Vortek, without any additional terms or conditions.

@@ -1,0 +1,2 @@
+# This crate is kept as it was written, not run through rustfmt.
+disable_all_formatting = true

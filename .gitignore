@@ -1,7 +1,6 @@
 /target
-# Sibling projects with their own repositories.
-/hexcoremesher/
-/foamerGo/
+# Vortek Studio, the graphical client: a separate, private repository.
+/studio/
 # Agent session transcripts.
 .agent-shell/
 /autofoam-rs/

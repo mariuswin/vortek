@@ -1,4 +1,4 @@
-# Push a tag like v0.2.0 to build the command for Linux, macOS and Windows
+# Push a tag like v0.2.0 to build the mesher command for Linux, macOS and Windows
 # and attach the binaries to a GitHub release. TetGen is not included; it
 # has to be installed separately (see the README).
 name: release

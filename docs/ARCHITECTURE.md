@@ -29,7 +29,7 @@ OpenFOAM fork.
 | Decision | Why |
 |---|---|
 | **One language: Rust** | The mesher is Rust. One Cargo workspace lets the client, server and CLI share the case model and the mesher. The client also compiles to WebAssembly. |
-| **foamer's Go code is ported, not wrapped** | It is about 4,000 lines, mostly string templates and a filename parser that is being replaced. What carries over is the OpenFOAM knowledge, not the code. An earlier Rust version of foamer exists, but the Go code is a later port of it with fixes added (AMI through `createPatch`, MRF repairs, gap and curvature refinement), so Go is the reference. |
+| **foamer's Go code is ported, not wrapped** | foamer was Vortek's predecessor, written in Go and not part of this repository. It is about 4,000 lines, mostly string templates and a filename parser that is being replaced. What carries over is the OpenFOAM knowledge, not the code. An earlier Rust version of foamer exists, but the Go code is a later port of it with fixes added (AMI through `createPatch`, MRF repairs, gap and curvature refinement), so Go is the reference. |
 | **A case file replaces filename conventions** | Patch types and boundary values encoded in STL names were ambiguous (substring matching, accidental multi-region cases). Names stay names; settings live in `case.toml`. |
 | **Client: egui + wgpu** | Immediate-mode UI with one code base for native and browser (WebGPU, with WebGL2 fallback). The 3D viewport is a plain wgpu render pass, and the licence is permissive. It is not a web app wrapped in a desktop shell: in the browser it draws into a single canvas. |
 | **OpenFOAM ESI (openfoam.com) only** | Both predecessor tools and all validation runs use ESI (v2606). The Foundation release renamed files and replaced solvers with modules. |
@@ -66,12 +66,15 @@ The crates of this workspace:
 | `vortek-server` | `vortek serve` (built): the service behind a WebSocket, the cases the folders under the root, the address with a token as with Jupyter. |
 | `vortek-mcp` | `vortek mcp` (built): the protocol as tools of the Model Context Protocol, for AI agents; jobs are waited for with a tool, and their stream is kept in a journal between the calls. |
 | `vortek-cli` | The `vortek` command (built): `init`, `check`, `mesh`, `setup`, `run`, `all`, `refine`, `report`, `protocol` (on standard input and output, or over a WebSocket with `--connect`), `serve`, and `mcp`. |
-| `vortek-client` | Vortek Studio, the egui application (built, native): the geometry in 3D coloured by boundary condition, picking parts to set their conditions, the case's values edited in place, mesh, set-up, run and refinement with live residuals and forces. It talks to the engine only through the protocol, so the WebAssembly build only needs another connection. |
+| `hexcoremesher` | The poly-hexcore mesher (built): a library and a command of its own, a member of this workspace (see [Mesher integration](#mesher-integration)). |
 
-Separate repositories:
+Separate, closed-source repositories:
 
-- **`hexcoremesher`**: the mesher, also published on its own. Vortek uses it as a library (see
-  [Mesher integration](#mesher-integration)).
+- **Vortek Studio**, the egui application (built, native; `studio/`, checked out inside this
+  folder but ignored by it): the geometry in 3D coloured by boundary condition, picking parts to
+  set their conditions, the case's values edited in place, mesh, set-up, run and refinement with
+  live residuals and forces. It talks to the engine only through the protocol, so the WebAssembly
+  build only needs another connection.
 - **A private repository for the hosted service**: accounts, multi-tenancy, billing, usage
   metering, sandboxed workers and deployment. It builds on the crates here.
 
@@ -244,8 +247,8 @@ with resource limits. OpenFOAM's system operations are disabled by default.
 
 ## Mesher integration
 
-The mesher is a library with one entry point, `hexcoremesher::pipeline` (in the mesher's own
-repository); its command line is a thin layer over it.
+The mesher is a library with one entry point, `hexcoremesher::pipeline` (in
+[hexcoremesher](../hexcoremesher)); its command line is a thin layer over it.
 
 - **`pipeline::mesh(input, workdir, observer)`:** the surface with its parts, the domain (inside
   the surface, or a box around it) and the options go in. The mesh, the derived sizes, the report
@@ -276,15 +279,17 @@ longer needs TetGen: its own tet mesher fills the gap by default (TetGen only wi
 
 ## Licensing and repository rules
 
-- **Vortek is proprietary for now.** All code has one copyright owner. Anyone contributing assigns
-  their rights in writing, so the project can be relicensed later (an open-source release is
-  intended).
+- **The core is open source under MIT OR Apache-2.0**: every crate in this repository, the mesher
+  included. The same code also runs as a hosted, commercial service; the permissive licences allow
+  that without any obligation to publish the service's own code.
+- **Vortek Studio and the hosted service's private parts are closed source**, in their own
+  repositories, built on the crates here.
 - **Dependencies must be permissive** (MIT, Apache-2.0, BSD, ISC, Zlib, MPL-2.0). `deny.toml`
-  enforces this.
-- **The mesher is GPL** and owned by the same author, who uses it here under the owner's rights.
+  enforces this: no GPL, LGPL or AGPL code is linked.
 - **OpenFOAM is GPL and only ever runs as a separate program.** It is never linked into Vortek.
   If a self-hosting bundle ships OpenFOAM, its source goes with it.
-- **TetGen is AGPL.** It is no longer needed (see above); the hosted service must not install it.
+- **TetGen is AGPL.** It is never linked; the mesher can start it as an external program for
+  comparison only (see above). The hosted service must not install it.
 - **"OpenFOAM" is a trademark of OpenCFD Ltd.** The product may say "uses OpenFOAM®" with the
   usual non-endorsement notice, but never carry the name.
 - **Nothing secret goes into git history:** no keys, customer data or internal figures. Secrets

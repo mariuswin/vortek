@@ -73,9 +73,9 @@ over (`manual`) or switched off (`removed`). The full design
 - A principled default for inlet turbulence (today 1 % and 1 % of the
   geometry outside, 5 % and 7 % of the smallest extent inside).
 - MRF, AMI and conjugate heat transfer through a snappyHexMesh backend,
-  starting from foamer's meshing sequence.
+  starting from the meshing sequence of foamer, the Go predecessor.
 
-## Mesher (in its own repository)
+## Mesher (`hexcoremesher/`)
 
 - Refinement from a solution on the Ahmed body now meshes at every
   factor tried (1.8 to 2.5) without failed pyramids. Left: degenerate

@@ -455,22 +455,15 @@ while someone types the first layer height.
 
 Copyright (C) 2026 Marius Winkler.
 
-This program is free software: you can redistribute it and/or modify it
-under the terms of the GNU General Public License as published by the Free
-Software Foundation, either version 3 of the License, or (at your option)
-any later version ([LICENSE](LICENSE)). It is distributed in the hope that
-it will be useful, but without any warranty; see the licence for details.
+The mesher is part of Vortek and licensed like the rest of it, under either
+of the Apache License, Version 2.0 ([LICENSE-APACHE](../LICENSE-APACHE)) or
+the MIT license ([LICENSE-MIT](../LICENSE-MIT)), at your option.
 
-The mesher stays under the GPL. It fills the gap with its own tet mesher;
-TetGen (AGPL) is only an optional external program for comparison. A
-commercial edition with further features is planned; it will be offered
-alongside, not instead. Commercial
-licences of this code, for uses the GPL does not allow, are available on
-request.
+It fills the gap with its own tet mesher; TetGen (AGPL) is only an optional
+external program for comparison, started as a separate process and never
+linked.
 
-Contributions are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md). They
-need a contributor licence agreement, so that the code can stay under one
-owner and be offered under both licences.
+Contributions are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 The reference geometries mostly come from the OpenFOAM tutorials; see
 [tests/reference/geometries/README.md](tests/reference/geometries/README.md).

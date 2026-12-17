@@ -30,3 +30,11 @@ imperfections, which is exactly what makes them useful.
 The mesher refuses open surfaces on purpose: the flood fill that decides
 what is fluid would leak through the holes, and it says so instead of
 producing a mesh that is silently wrong.
+
+## Licences of these files
+
+The geometries are test data, not part of the mesher's code, and are not
+covered by its MIT OR Apache-2.0 licence; each keeps the terms of its
+source. The files taken from the OpenFOAM tutorials come under OpenFOAM's
+GPL-3.0; the ONERA M6 surfaces come from baramcfd.org; the Ahmed body
+boxes are drawn here from the published dimensions of the Ahmed body.

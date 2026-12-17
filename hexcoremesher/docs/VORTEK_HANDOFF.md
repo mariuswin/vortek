@@ -80,18 +80,15 @@ iterations; the numbers are in DESIGN.md):
 
 ## 3. Decisions and pitfalls from the conversation
 
-- **Licence:** GPL-3.0-or-later, with a contributor licence agreement, so
-  the owner can sell commercial licences; a commercial edition with an own
-  tet mesher is planned alongside. AGPL was discussed (it covers hosted
-  use, which GPL does not, e.g. a SimScale-like service) and deferred; the
-  owner can switch future versions while holding all copyright. Never
-  accept outside code without the CLA. The repo has not been published.
+- **Licence:** at the time GPL-3.0-or-later. Since the mesher moved into
+  the Vortek repository it is MIT OR Apache-2.0 like the rest of Vortek
+  (possible because all of it had one copyright owner, and TetGen is never
+  linked).
 - **The user's priorities:** quality judged by `checkMesh`
   non-orthogonality and skewness (solver stability first); simple settings
   (one number, the first layer height); work autonomously and commit as you
   go; bring the user in for visual checks; repo text is plain prose for
-  outsiders, no mention of nix (it is only how this machine provides
-  `cargo` and `tetgen`: `nix-shell -p cargo rustc tetgen`).
+  outsiders.
 - **No more CFD runs for validation** (user's decision): judge mesher
   changes by `checkMesh` on the reference cases and the stress set.
 - **Defaults chosen deliberately:**
@@ -159,7 +156,7 @@ iterations; the numbers are in DESIGN.md):
 
 ## 5. The OpenFOAM side
 
-I did not work on foamer (`../foamerGo`) in this session, so I cannot say
+I did not work on foamer (Vortek's Go predecessor) in this session, so I cannot say
 which of its boundary conditions, numerics or snappyHexMesh settings are
 validated; nothing here used snappyHexMesh, MRF, AMI or CHT, and I have no
 lessons on those to pass on. Ask the user or read foamer's own history for

@@ -1,16 +1,22 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
-# Sibling projects that live in this folder but have their own repositories.
-exclude = ["hexcoremesher", "foamerGo"]
+members = ["crates/*", "hexcoremesher"]
+# Vortek Studio, the graphical client, is a separate repository checked out
+# here; it builds against these crates but is not part of this workspace.
+exclude = ["studio"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 authors = ["Marius Winkler"]
-license = "LicenseRef-Proprietary"
+license = "MIT OR Apache-2.0"
 publish = false
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+[profile.release]
+# Keep line information in release builds: a panic deep inside a refinement
+# pass of the mesher is much easier to read with it.
+debug = 1

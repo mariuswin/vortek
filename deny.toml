@@ -1,6 +1,6 @@
-# Licence policy, checked with cargo-deny. Vortek's own code is proprietary for
-# now and meant to be released as open source later, so every dependency must
-# allow both: permissive licences only.
+# Licence policy, checked with cargo-deny. Vortek is MIT OR Apache-2.0 and is
+# also run as a hosted service, so every dependency must be permissive: no GPL,
+# LGPL or AGPL anywhere in the build.
 
 [licenses]
 allow = [
@@ -26,9 +26,3 @@ multiple-versions = "warn"
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-
-# The mesher is GPL in its own repository, and owned by Vortek's author,
-# who uses it here under the owner's rights.
-[[licenses.exceptions]]
-name = "hexcoremesher"
-allow = ["GPL-3.0-or-later"]

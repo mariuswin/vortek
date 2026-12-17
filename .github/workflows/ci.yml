@@ -1,0 +1,27 @@
+# Format, lints, licences and tests on every push and pull request.
+# Tests that need OpenFOAM or TetGen skip themselves when those are missing.
+name: ci
+on:
+  push:
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Lints
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --workspace --release
+      - name: Mesh the car
+        run: ./target/release/hexcoremesher hexcoremesher/tests/reference/geometries/simpleCar.stl.gz --outside 4 -o car
+  licences:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
