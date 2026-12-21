@@ -448,42 +448,124 @@ struct Work {
     noisy: bool,
 }
 
-/// Size sources on a uniform grid of cells as large as the farthest any
-/// source reaches: a query looks at its own cell and the 26 round it.
+/// Exact branch-and-bound BVH over size sources `(q, s)` answering
+/// `min_i (s_i + SIZE_GRADING * |p - q_i|)` in O(log N) instead of scanning
+/// hundreds of thousands of volume cells in a single coarse grid bucket.
+struct SizeSourceNode {
+    bb: crate::Aabb,
+    min_s: f64,
+    left: u32,
+    right: u32,
+    start: u32,
+    len: u32,
+}
+
 struct SizeSources {
     points: Vec<([f64; 3], f64)>,
-    grid: crate::HashMap<[i64; 3], Vec<u32>>,
-    cell: f64,
+    nodes: Vec<SizeSourceNode>,
 }
 
 impl SizeSources {
+    const LEAF: usize = 16;
+
     /// Sources finer than `coarsest` (the largest target anywhere; a
     /// source reaches until it has grown to that).
     fn new(points: &[([f64; 3], f64)], coarsest: f64) -> Self {
-        let points: Vec<([f64; 3], f64)> = points.iter().copied().filter(|&(_, s)| s > 0.0 && s < coarsest).collect();
-        let smallest = points.iter().map(|&(_, s)| s).fold(f64::INFINITY, f64::min);
-        let cell = ((coarsest - smallest) / SIZE_GRADING).max(1e-12);
-        let mut grid: crate::HashMap<[i64; 3], Vec<u32>> = crate::HashMap::default();
-        for (i, (p, _)) in points.iter().enumerate() {
-            grid.entry(p.map(|x| (x / cell).floor() as i64)).or_default().push(i as u32);
+        let mut pts: Vec<([f64; 3], f64)> = points.iter().copied().filter(|&(_, s)| s > 0.0 && s < coarsest).collect();
+        let mut nodes = Vec::new();
+        if !pts.is_empty() {
+            let len = pts.len();
+            Self::build(&mut pts, &mut nodes, 0, len);
         }
-        SizeSources { points, grid, cell }
+        SizeSources { points: pts, nodes }
+    }
+
+    fn build(pts: &mut [([f64; 3], f64)], nodes: &mut Vec<SizeSourceNode>, start: usize, end: usize) -> u32 {
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        let mut min_s = f64::INFINITY;
+        for &(p, s) in &pts[start..end] {
+            for a in 0..3 {
+                lo[a] = lo[a].min(p[a]);
+                hi[a] = hi[a].max(p[a]);
+            }
+            min_s = min_s.min(s);
+        }
+        let bb = crate::Aabb { min: lo, max: hi };
+        let idx = nodes.len() as u32;
+        let count = end - start;
+        nodes.push(SizeSourceNode { bb, min_s, left: NONE, right: NONE, start: start as u32, len: count as u32 });
+        if count <= Self::LEAF {
+            return idx;
+        }
+        let ext = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+        let axis = if ext[0] >= ext[1] && ext[0] >= ext[2] {
+            0
+        } else if ext[1] >= ext[2] {
+            1
+        } else {
+            2
+        };
+        let mid = start + count / 2;
+        pts[start..end].select_nth_unstable_by(mid - start, |a, b| a.0[axis].total_cmp(&b.0[axis]));
+        let left = Self::build(pts, nodes, start, mid);
+        let right = Self::build(pts, nodes, mid, end);
+        nodes[idx as usize].left = left;
+        nodes[idx as usize].right = right;
+        nodes[idx as usize].len = 0;
+        idx
     }
 
     fn size_at(&self, p: [f64; 3]) -> f64 {
-        if self.points.is_empty() {
+        if self.nodes.is_empty() {
             return f64::INFINITY;
         }
-        let c = p.map(|x| (x / self.cell).floor() as i64);
         let mut best = f64::INFINITY;
-        for dx in -1..=1 {
-            for dy in -1..=1 {
-                for dz in -1..=1 {
-                    if let Some(list) = self.grid.get(&[c[0] + dx, c[1] + dy, c[2] + dz]) {
-                        for &i in list {
-                            let (q, s) = self.points[i as usize];
-                            best = best.min(s + SIZE_GRADING * norm(sub(p, q)));
+        let mut stack = [0u32; 64];
+        let mut sp = 1usize;
+        stack[0] = 0;
+        while sp > 0 {
+            sp -= 1;
+            let n = &self.nodes[stack[sp] as usize];
+            let lb = n.min_s + SIZE_GRADING * n.bb.dist2_to_point(p).sqrt();
+            if lb >= best {
+                continue;
+            }
+            if n.len > 0 {
+                let s = n.start as usize;
+                for &(q, sq) in &self.points[s..s + n.len as usize] {
+                    if sq < best {
+                        let cand = sq + SIZE_GRADING * norm(sub(p, q));
+                        if cand < best {
+                            best = cand;
                         }
+                    }
+                }
+            } else {
+                let l = n.left;
+                let r = n.right;
+                let nl = &self.nodes[l as usize];
+                let nr = &self.nodes[r as usize];
+                let lbl = nl.min_s + SIZE_GRADING * nl.bb.dist2_to_point(p).sqrt();
+                let lbr = nr.min_s + SIZE_GRADING * nr.bb.dist2_to_point(p).sqrt();
+                // Visit tighter lower bound first so `best` shrinks fast.
+                if lbl < lbr {
+                    if lbr < best {
+                        stack[sp] = r;
+                        sp += 1;
+                    }
+                    if lbl < best {
+                        stack[sp] = l;
+                        sp += 1;
+                    }
+                } else {
+                    if lbl < best {
+                        stack[sp] = l;
+                        sp += 1;
+                    }
+                    if lbr < best {
+                        stack[sp] = r;
+                        sp += 1;
                     }
                 }
             }
@@ -723,6 +805,7 @@ pub fn remesh_parts(input: &TriSurface, parts: &[u32], settings: &RemeshSettings
         TriangleBvh::build(&TriSurface { points: pts, tris })
     };
 
+    w.refresh_sizes(&bvh);
     for it in 0..settings.iterations {
         let mut last = if check { defects(&w) } else { (0, 0, 0) };
         let timing = std::env::var_os("HCM_RTIME").is_some();
@@ -987,26 +1070,47 @@ impl Work {
     }
 
     fn split_long(&mut self, bvh: &TriangleBvh) {
-        for _pass in 0..64 {
+        for pass in 0..64 {
             let adj = Adj::build(self.pos.len(), &self.tris);
-            let mut long: Vec<((u32, u32), f64)> = adj
+            let mut long: Vec<((u32, u32), f64, f64)> = adj
                 .edges
                 .iter()
                 .filter(|(_, e)| e.n <= 2)
-                .map(|(&k, _)| (k, self.rel(k.0, k.1)))
-                .filter(|&(_, d)| d > 4.0 / 3.0)
+                .map(|(&k, _)| (k, self.len(k.0, k.1), self.rel(k.0, k.1)))
+                .filter(|&(_, _, d)| d > 4.0 / 3.0)
                 .collect();
             if long.is_empty() {
                 return;
             }
-            long.sort_by(|x, y| y.1.partial_cmp(&x.1).unwrap().then(x.0.cmp(&y.0)));
+            // Split longest physical edges first (Rivara longest-edge order):
+            // under steep adaptive size fields, sorting by `rel = len / size`
+            // alone splits short edges in fine regions 10+ times before long
+            // edges to coarse corners, creating needle fans whose floating-point
+            // normals flip and fold.
+            long.sort_by(|x, y| y.1.partial_cmp(&x.1).unwrap().then(y.2.partial_cmp(&x.2).unwrap()).then(x.0.cmp(&y.0)));
             // A split only rewrites the edge's own triangles, so it is safe
             // as long as neither was rewritten earlier in this pass.
             let mut changed = vec![false; self.tris.len()];
-            for ((a, b), _) in long {
+            let mut split_any = false;
+            for ((a, b), ab_len, _) in long {
                 let e = adj.edges[&(a, b)];
                 let ts: Vec<u32> = e.t.iter().copied().filter(|&t| t != NONE).collect();
                 if ts.iter().any(|&t| changed[t as usize]) {
+                    continue;
+                }
+                // Defer splitting an edge if an incident triangle has a much
+                // longer edge that also exceeds the split threshold (so the
+                // longer edge bisects first).
+                let has_much_longer = ts.iter().any(|&t| {
+                    let tri = self.tris[t as usize];
+                    (0..3).any(|k| {
+                        let (u, v) = (tri[k], tri[(k + 1) % 3]);
+                        ek(u, v) != ek(a, b)
+                            && self.len(u, v) > 1.2 * ab_len
+                            && self.rel(u, v) > 4.0 / 3.0
+                    })
+                });
+                if has_much_longer {
                     continue;
                 }
                 for &t in &ts {
@@ -1029,6 +1133,16 @@ impl Work {
                     self.tris.push([m, q, r]);
                     changed.push(true);
                 }
+                split_any = true;
+            }
+            if !split_any {
+                return;
+            }
+            // Keep flat faces (tunnel floors, box walls) Delaunay as refinement
+            // cascades down across large size ratios instead of accumulating
+            // sliver strips across 64 unchecked passes.
+            if pass % 2 == 1 {
+                self.flip_flat_to_delaunay();
             }
         }
     }
@@ -1904,6 +2018,27 @@ mod tests {
         let (same, _, none) = merge_coincident(&tet, &[0; 4], 1e-9);
         assert_eq!(none, 0);
         assert_eq!(same.tris, tet.tris);
+    }
+
+    #[test]
+    fn steep_size_source_on_coarse_flat_wall_produces_no_folds() {
+        // Two giant triangles representing a 20m x 8m tunnel floor with a 32x
+        // finer adaptive refinement source in the middle: previously created
+        // needle-triangle fans with thousands of folds.
+        let plate = TriSurface {
+            points: vec![
+                [-5.0, -4.0, 0.0],
+                [15.0, -4.0, 0.0],
+                [15.0, 4.0, 0.0],
+                [-5.0, 4.0, 0.0],
+            ],
+            tris: vec![[0, 1, 2], [0, 2, 3]],
+        };
+        let mut settings = RemeshSettings::new(1.0);
+        settings.size_sources = vec![([2.0, 0.0, 0.0], 0.03), ([3.0, 0.2, 0.0], 0.03)];
+        let (_, stats) = remesh(&plate, &settings);
+        assert_eq!(stats.folds, 0, "expected 0 folds under steep size source, got {}", stats.folds);
+        assert!(stats.min_angle_deg > 10.0, "min angle too sharp: {:.2} deg", stats.min_angle_deg);
     }
 
 }

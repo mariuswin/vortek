@@ -26,7 +26,7 @@ use hexcoremesher::polymesh::PolyMesh;
 use vortek_case::model::glob;
 use vortek_case::{Around, Boundary, Case};
 
-use crate::mesh::{BOX_SIDES, MeshSummary, remove_results, scales, stack_factor};
+use crate::mesh::{BOX_SIDES, MeshSummary, layer_regime, remove_results, scales, stack_factor};
 use crate::run::{launcher, processor_dirs, run_tool};
 use crate::{EngineError, Project, geometry, io, meshview, message, tracking};
 
@@ -48,27 +48,59 @@ pub(crate) fn outer_layer_iters(layers: u32) -> u32 {
 /// Computes the refined layer count `N` and expansion ratio `r` for
 /// `snappyHexMesh` with `relativeSizes true` and `finalLayerThickness 0.5`.
 ///
-/// Because `pre_refine_background` locally refines high-shear wall zones to
-/// level 1–2 (halving/quartering `h_wall` there), sizing `N` from the 25th-
-/// percentile wall shear at the base wall cell size lets quiet walls stay at
-/// the base level while high-shear walls automatically shrink `h1` in lockstep
-/// to hit the target `y+` across the whole wall.
+/// Tunes `(N, r)` within the active wall regime's valid growth-ratio band
+/// (`1.15–1.25` wall functions, `1.15–1.20` wall-resolved) so `h1 = h_final /
+/// r^(N-1)` hits the target `y+` cleanly at the base wall cell size while
+/// `pre_refine_background` handles higher-shear regions locally.
 fn snappy_refined_layer_plan(case: &Case, h_wall_base: f64, yplus: &YPlusSizing) -> Option<(u32, f64, f64)> {
     let u_tau_med = yplus.shear.u_tau_quantile(0.50)?;
     let u_tau_base = yplus.shear.u_tau_quantile(0.40).unwrap_or(u_tau_med).max(u_tau_med / 2.5);
-    let resolved = yplus.yplus <= 5.0;
-    let growth = case.mesh.layer_growth.unwrap_or(1.2);
+    let (resolved, (g_lo, g_nom, g_hi), (lo_n, hi_n_mesh)) = layer_regime(yplus.yplus);
+    // snappyHexMesh extrusion works best up to ~30 layers for wall-resolved.
+    let hi_n = if resolved { hi_n_mesh.min(30) } else { hi_n_mesh };
     let nu = yplus.shear.nu;
     let h1_target = 2.0 * yplus.yplus * nu / u_tau_base;
     let h_final = 0.5 * h_wall_base;
 
-    let computed_layers = if h_final <= h1_target || (growth - 1.0).abs() < 1e-12 {
-        3
-    } else {
-        1 + ((h_final / h1_target).ln() / growth.ln()).ceil().max(0.0) as u32
+    let solve_g = |n: u32| -> f64 {
+        if n <= 1 || h_final <= h1_target {
+            return g_lo;
+        }
+        let g_raw = (h_final / h1_target).powf(1.0 / (n - 1) as f64);
+        let g = (g_raw * 1000.0).round() / 1000.0;
+        g.clamp(g_lo, g_hi)
     };
-    let (lo_n, hi_n) = if resolved { (5, 22) } else { (3, 8) };
-    let layers = case.mesh.layers.unwrap_or_else(|| computed_layers.clamp(lo_n, hi_n));
+    let score = |n: u32, g: f64| -> f64 {
+        let h1 = h_final / g.powi(n.saturating_sub(1) as i32);
+        let g_span = (g_hi - g_lo).max(1e-6);
+        (h1 / h1_target).ln().abs() + 0.15 * ((g - g_nom) / g_span).abs()
+    };
+
+    let (layers, growth) = match (case.mesh.layers, case.mesh.layer_growth) {
+        (Some(n), Some(g)) => (n, g),
+        (Some(n), None) => (n, solve_g(n)),
+        (None, Some(g)) => {
+            let mut best = (lo_n, f64::INFINITY);
+            for n in lo_n..=hi_n {
+                let c = score(n, g);
+                if c < best.1 {
+                    best = (n, c);
+                }
+            }
+            (best.0, g)
+        }
+        (None, None) => {
+            let mut best = (lo_n, g_nom, f64::INFINITY);
+            for n in lo_n..=hi_n {
+                let g = solve_g(n);
+                let c = score(n, g);
+                if c < best.2 {
+                    best = (n, g, c);
+                }
+            }
+            (best.0, best.1)
+        }
+    };
     let h1_actual = h_final / growth.powi(layers.saturating_sub(1) as i32);
     Some((layers, growth, h1_actual))
 }
@@ -252,7 +284,7 @@ impl RefineField {
         layers: u32,
         growth: f64,
     ) -> Option<Self> {
-        const MAX_LEVEL: u8 = 6;
+        const MAX_LEVEL: u8 = 7;
         let max_pass = MAX_LEVEL;
         let h_min = h0 / f64::from(1u32 << max_pass);
 
@@ -281,10 +313,10 @@ impl RefineField {
             if !valid.is_empty() && e_max > 0.0 {
                 // Binary search `eps` so refining cells where `eps / g < h_old`
                 // grows the volume cell count by approximately `r.factor` while
-                // allowing intense shear cores to refine freely up to level 6.
-                let factor = r.factor.clamp(1.3, 8.0);
+                // allowing intense shear cores to refine freely up to MAX_LEVEL.
+                let factor = r.factor.clamp(1.3, 32.0);
                 let target_cells = (valid.len() as f64) * factor;
-                max_bg_cells = ((target_cells * 2.5) as usize).clamp(300_000, 2_500_000);
+                max_bg_cells = ((target_cells * 2.5) as usize).clamp(300_000, 8_000_000);
                 let predicted = |eps: f64| -> f64 {
                     valid
                         .iter()
@@ -1077,8 +1109,14 @@ pub fn mesh(
     // 0.5× the adjacent wall cell (`relativeSizes true; finalLayerThickness 0.5;`).
     let mut h_wall_actual = h0 / 2.0_f64.powi(l_min as i32);
     let (layers, growth, est_h1) = if let Some(ref y) = yplus
-        && let Some((mut n, r, mut h1_est)) = snappy_refined_layer_plan(case, h_wall_actual, y)
+        && let Some((mut n, mut r, mut h1_est)) = snappy_refined_layer_plan(case, h_wall_actual, y)
     {
+        if y.yplus > 1.5 && y.yplus < 30.0 {
+            observer.log(&format!(
+                "warning: target y+ {:.1} lies in the buffer layer (use y+ <= 1 for wall-resolved or 30..300 for wall functions)",
+                y.yplus
+            ));
+        }
         // For wall-resolved refinement, if hitting y+ ≈ 1 needs > 18 layers at
         // the current wall cell size, refine wall cells one level so layers stay
         // compact and smooth.
@@ -1086,15 +1124,16 @@ pub fn mesh(
         if y.yplus <= 5.0 && n > 18 && l_min < max_l {
             l_min += 1;
             h_wall_actual = h0 / 2.0_f64.powi(l_min as i32);
-            if let Some((n2, _, h1_2)) = snappy_refined_layer_plan(case, h_wall_actual, y) {
+            if let Some((n2, r2, h1_2)) = snappy_refined_layer_plan(case, h_wall_actual, y) {
                 n = n2;
+                r = r2;
                 h1_est = h1_2;
             }
         }
         let stack = h1_est * stack_factor(n, r);
         let mode = if y.yplus <= 5.0 { "wall-resolved" } else { "wall-functions" };
         observer.log(&format!(
-            "snappyHexMesh boundary layer ({mode}, y+ {:.0}): {n} layers at {r} (finalLayerThickness 0.5, est. h1 {:.3e} m, nOuterIter {}, stack {:.3e} m)",
+            "snappyHexMesh boundary layer ({mode}, y+ {:.0}): {n} layers at {r:.3} (finalLayerThickness 0.5, est. h1 {:.3e} m, nOuterIter {}, stack {:.3e} m)",
             y.yplus,
             h1_est,
             outer_layer_iters(n),
@@ -1420,5 +1459,42 @@ mod tests {
         assert!(mq.contains("relaxed\n{"), "{mq}");
         assert!(mq.contains("maxNonOrtho      75;"), "{mq}");
         assert!(mq.contains("minTetQuality    -1e30;"), "{mq}");
+    }
+
+    #[test]
+    fn snappy_refined_plan_tunes_layers_and_growth_in_band() {
+        use hexcoremesher::refine::WallShear;
+        let case = CaseFile::parse(
+            "[domain]\naround = { factor = 6 }\n\
+             [physics]\nturbulence = \"kOmegaSST\"\nfluid = \"air\"\n\
+             [boundary.box_xmin]\ntype = \"velocity-inlet\"\nvelocity = \"20 m/s\"\n\
+             [boundary.box_xmax]\ntype = \"pressure-outlet\"\n\
+             [boundary.body]\ntype = \"wall\"\n",
+        )
+        .unwrap()
+        .case()
+        .clone();
+        let nu = case.physics.fluid.kinematic_viscosity();
+        let pts = vec![[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [1.0, 0.0, 0.0], [1.5, 0.0, 0.0]];
+        let tau = vec![[0.25, 0.0, 0.0], [0.64, 0.0, 0.0], [0.81, 0.0, 0.0], [1.21, 0.0, 0.0]];
+        let shear = WallShear::from_faces(pts, &tau, nu);
+
+        // Wall-functions (y+ = 50) on a 40 mm wall cell (h_final = 20 mm, h1_target ~ 1.88 mm).
+        let wf = YPlusSizing { yplus: 50.0, shear: shear.clone(), source: "test".into() };
+        let (n_wf, g_wf, h1_wf) = snappy_refined_layer_plan(&case, 0.040, &wf).unwrap();
+        assert!((3..=14).contains(&n_wf), "snappy wf layers {n_wf}");
+        assert!((1.15..=1.25).contains(&g_wf), "snappy wf growth {g_wf}");
+        let h1_target_wf = 2.0 * 50.0 * nu / shear.u_tau_quantile(0.40).unwrap();
+        assert!(
+            (0.85 * h1_target_wf..=1.15 * h1_target_wf).contains(&h1_wf),
+            "snappy wf h1 {h1_wf:.4e} vs target {h1_target_wf:.4e}"
+        );
+
+        // Wall-resolved (y+ = 1) on a 10 mm wall cell (h_final = 5 mm, h1_target ~ 0.0375 mm).
+        let wr = YPlusSizing { yplus: 1.0, shear, source: "test".into() };
+        let (n_wr, g_wr, h1_wr) = snappy_refined_layer_plan(&case, 0.010, &wr).unwrap();
+        assert!((15..=30).contains(&n_wr), "snappy wr layers {n_wr}");
+        assert!((1.15..=1.20).contains(&g_wr), "snappy wr growth {g_wr}");
+        assert!(h1_wr < 1e-4, "snappy wr h1 {h1_wr:.4e} should be sub-0.1mm");
     }
 }

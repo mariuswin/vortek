@@ -109,29 +109,30 @@ closed.
 | key | default | meaning |
 |---|---|---|
 | `first_layer_height` | from the cells: the top layer half the cell at the wall | Height of the first prism layer at the wall. Give it for the y+ you want. |
-| `layers` | from `wall_treatment`: 7, or 40 | Number of prism layers. |
-| `layer_growth` | from `wall_treatment`: 1.2, or 1.15 | Height ratio between neighbouring layers. |
+| `layers` | initial: `3`; refined: auto-tuned for δ99 | Number of prism layers. |
+| `layer_growth` | initial: `1.2`; refined: `1.15–1.25` (WF) or `1.15–1.20` (WR) | Height ratio between neighbouring layers. |
 | `layers_on` | the parts with a wall condition | Parts or patterns that get layers (`["body", "wing*"]`). Without any condition yet: every part. |
 | `max_cell_size` | 1/16 of the domain | The largest cell. |
 | `bare_coarsening` | inside: 0; round: as coarse as the box allows | Octree levels by which walls without layers (tunnel walls, inlets, outlets) are coarser than walls with layers: 3 makes their cells eight times larger. |
-| `mesher` | `"hexcore"` | `"snappy"` (snappyHexMesh) is planned, not there yet. |
+| `mesher` | `"snappy"` | `"snappy"` (`snappyHexMesh`) or `"hexcore"` (`hexcoremesher`). |
 
 ### How the sizes follow from each other
 
 The top layer is `first_layer_height × layer_growth^(layers − 1)` and the
-stack the sum of all layers: with the wall-function defaults (7 layers at
-growth 1.2) 2.99 and 11.4 times the first layer, with the resolved ones
-(40 at 1.15) 267 and 1880 times. The cells next to the layers are hexes of an octree, so their
+stack the sum of all layers. The cells next to the layers are hexes of an octree, so their
 size can only be the domain halved some number of times. The two are
 matched so the polyhedra between the top layer and the hexes grade from
 one to the other: the top layer is about half the cell next to it.
 
-How many layers, at what growth, comes from `wall_treatment` in
-`[physics]` unless the case says otherwise: 7 layers growing 1.2 for wall
-functions, 40 growing 1.15 to resolve the boundary layer. A refinement
-sizes the first layer for the treatment's y+ (60, or 1) from the first
-solution's wall shear, wherever that is thinner than what the sizes give
-(`vortek refine --yplus Y` picks another).
+The first (unrefined) mesh starts with **3 lean layers at growth 1.2** and
+an analytical $y^+ \approx 50$ estimate so the first solve runs fast. On
+`vortek refine`, Vortek reads the wall shear from that solution and tunes
+`layers`, `layer_growth` and `first_layer_height` together within the
+regime's valid band (`y+ = 50` with `r ∈ [1.15, 1.25]` for wall functions,
+or `y+ = 1` with `r ∈ [1.15, 1.20]` for wall-resolved) so the stack covers
+the boundary-layer thickness $\delta_{99}$ without overshooting it
+(`vortek refine --yplus Y` overrides the target; see
+[BOUNDARY_LAYERS.md](BOUNDARY_LAYERS.md) for the full derivation).
 
 **Without `first_layer_height`** the cells come first. The cell at the wall
 is about a sixtieth of the geometry, but not larger than `max_cell_size`,
@@ -164,7 +165,7 @@ largest cell.
 |---|---|---|
 | `time` | `"steady"` | Or `"transient"` (then `end_time` in `[run]`). Steady runs simpleFoam, transient pimpleFoam. |
 | `turbulence` | `"kOmegaSST"` | Or `"kEpsilon"`, or `"laminar"`. Wall functions are chosen to suit. |
-| `wall_treatment` | `"wall-functions"` | Or `"wall-resolved"`. How a wall is treated: wall functions reaching into the log region, or resolving the boundary layer (low-Re wall conditions on `nut` and `k`). Decides the layer defaults (see [mesh](#mesh)) and the y+ a refinement sizes the first layer for: 60 for wall functions, 1 resolved. |
+| `wall_treatment` | `"wall-functions"` | Or `"wall-resolved"`. How a wall is treated: wall functions reaching into the log region (`y+ = 50`), or resolving the boundary layer (`y+ = 1`, low-Re wall conditions on `nut` and `k`). Decides the refined layer stack and growth band (see [BOUNDARY_LAYERS.md](BOUNDARY_LAYERS.md)). |
 | `fluid` | `"air"` | `"air"` (20 °C), `"water"` (20 °C), or `{ density = "1.2 kg/m3", viscosity = "1.8e-5 Pa s" }` (dynamic viscosity). Incompressible. |
 
 ## [boundary.\<name\>]

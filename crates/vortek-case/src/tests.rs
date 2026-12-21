@@ -147,7 +147,7 @@ fn wall_treatment_decides_the_layer_defaults() {
     assert_eq!(c.physics.wall_treatment, WallTreatment::WallFunctions);
     assert_eq!(WallTreatment::initial_layers(), (3, 1.2));
     assert_eq!(c.physics.wall_treatment.layer_defaults(), (3, 1.2));
-    assert_eq!(c.physics.wall_treatment.yplus(), 50.0);
+    assert_eq!(c.physics.wall_treatment.yplus(), 100.0);
     let c = case("[physics]\nwall_treatment = \"wall-resolved\"\n");
     assert_eq!(c.physics.wall_treatment, WallTreatment::WallResolved);
     assert_eq!(c.physics.wall_treatment.layer_defaults(), (25, 1.15));

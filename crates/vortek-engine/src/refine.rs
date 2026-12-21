@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 
 use hexcoremesher::pipeline::{Observer, Refinement, YPlusSizing};
 use hexcoremesher::refine::{CellSamples, WallShear};
-use vortek_case::Turbulence;
+use vortek_case::{Turbulence, WallTreatment};
 use vortek_foam::field::{Field, read_field};
 
 use crate::mesh::{MeshSummary, mesh_with};
@@ -91,6 +91,149 @@ pub fn cell_samples(dir: &Path, time: &str) -> Result<CellSamples, EngineError> 
         all.centres.extend(centres.as_chunks::<3>().0.iter().copied());
         all.volumes.extend(volumes);
         all.grad_u.extend(grad.as_chunks::<9>().0.iter().map(|t| t.iter().map(|x| x * x).sum::<f64>().sqrt()));
+    }
+    Ok(all)
+}
+
+/// Experimental indicator selector controlled by `VORTEK_INDICATOR` (`v`, `p`,
+/// `vp`, `vp_near`, `cp0`, `h`, `l`, `g`). Defaults to `"v"` (`|grad U|`).
+fn cell_samples_for(dir: &Path, time: &str, project: &Project, indicator: &str) -> Result<CellSamples, EngineError> {
+    let mut all = cell_samples(dir, time)?;
+    if indicator == "v" {
+        return Ok(all);
+    }
+    let n = all.centres.len();
+    let need_gp = matches!(indicator, "p" | "vp" | "vp_near" | "cp0");
+    let need_up = indicator == "cp0";
+    let need_ko = indicator == "l";
+    let mut grad_p_all = Vec::new();
+    let mut u_mag2_all = Vec::new();
+    let mut p_all = Vec::new();
+    let mut k_all = Vec::new();
+    let mut omega_all = Vec::new();
+    if need_gp || need_up || need_ko {
+        for root in solution_roots(dir) {
+            let t = root.join(time);
+            let count = read(&t.join("V"))?.internal.expand(1).len();
+            if need_gp {
+                let gp = read(&t.join("grad(p)"))?.internal.expand(count);
+                grad_p_all.extend(gp.as_chunks::<3>().0.iter().map(|p| (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt()));
+            }
+            if need_up {
+                let u = read(&t.join("U"))?.internal.expand(count);
+                u_mag2_all.extend(u.as_chunks::<3>().0.iter().map(|v| v[0] * v[0] + v[1] * v[1] + v[2] * v[2]));
+                p_all.extend(read(&t.join("p"))?.internal.expand(count));
+            }
+            if need_ko {
+                k_all.extend(read(&t.join("k"))?.internal.expand(count));
+                omega_all.extend(read(&t.join("omega"))?.internal.expand(count));
+            }
+        }
+    }
+    let u_ref = crate::mesh::reference_speed(project.case()).unwrap_or(1.0).max(1e-6);
+    let q_ref = 0.5 * u_ref * u_ref;
+    let body_bb = crate::geometry::load(project).ok().and_then(|g| g.surface.bbox());
+    let dist_to_body = |p: [f64; 3]| -> (f64, f64) {
+        match body_bb {
+            Some(bb) => (bb.dist2_to_point(p).sqrt(), bb.size().max(1e-6)),
+            None => (0.0, 1.0),
+        }
+    };
+    match indicator {
+        "p" => {
+            for i in 0..n {
+                all.grad_u[i] = grad_p_all[i] / q_ref;
+            }
+        }
+        "vp" => {
+            for i in 0..n {
+                let gv = all.grad_u[i] / u_ref;
+                let gp = 2.0 * grad_p_all[i] / q_ref;
+                all.grad_u[i] = gv.max(gp);
+            }
+        }
+        "vp_near" => {
+            for i in 0..n {
+                let gv = all.grad_u[i] / u_ref;
+                let gp = 2.0 * grad_p_all[i] / q_ref;
+                let (d, l_body) = dist_to_body(all.centres[i]);
+                let w = 1.0 / (1.0 + (d / (1.5 * l_body)).powi(2));
+                all.grad_u[i] = gv.max(gp) * w;
+            }
+        }
+        "cp0" => {
+            // Combined shear + pressure gradient + total-pressure-loss wake indicator:
+            // ΔCp0 = max(0, 1 - (p + 0.5|U|^2) / q_ref) tracks drag-producing wakes
+            // and recirculation cores where |grad U| alone drops off.
+            for i in 0..n {
+                let gv = all.grad_u[i] / u_ref;
+                let gp = 2.0 * grad_p_all[i] / q_ref;
+                let p0 = p_all[i] + 0.5 * u_mag2_all[i];
+                let dcp0 = ((q_ref - p0) / q_ref).clamp(0.0, 2.0);
+                let (d, l_body) = dist_to_body(all.centres[i]);
+                let wake = 4.0 * dcp0 / l_body;
+                let w = 1.0 / (1.0 + (d / (2.0 * l_body)).powi(2));
+                all.grad_u[i] = gv.max(gp).max(wake) * w;
+            }
+        }
+        "l" => {
+            let bstar_q = 0.09f64.powf(0.25);
+            for i in 0..n {
+                let k = k_all[i].max(0.0);
+                let om = omega_all[i].max(0.0);
+                let lt = if om > 1e-12 && k > 1e-12 { k.sqrt() / (bstar_q * om) } else { f64::INFINITY };
+                all.grad_u[i] = if lt.is_finite() && lt > 1e-9 { 1.0 / lt } else { 0.0 };
+            }
+        }
+        "g" => {
+            for i in 0..n {
+                let (d, l_body) = dist_to_body(all.centres[i]);
+                all.grad_u[i] = 1.0 / (d + 0.05 * l_body);
+            }
+        }
+        "h" => {
+            let hs: Vec<f64> = all.volumes.iter().map(|&v| v.max(1e-18).cbrt()).collect();
+            let mut h_med = hs.clone();
+            h_med.sort_by(f64::total_cmp);
+            let cell = (2.0 * h_med[h_med.len() / 2]).max(1e-4);
+            let mut grid: std::collections::HashMap<(i32, i32, i32), Vec<usize>> = std::collections::HashMap::new();
+            let key = |p: [f64; 3]| ((p[0] / cell).floor() as i32, (p[1] / cell).floor() as i32, (p[2] / cell).floor() as i32);
+            for (i, &p) in all.centres.iter().enumerate() {
+                grid.entry(key(p)).or_default().push(i);
+            }
+            let raw = all.grad_u.clone();
+            for i in 0..n {
+                let pi = all.centres[i];
+                let gi = raw[i];
+                let hi = hs[i];
+                let (kx, ky, kz) = key(pi);
+                let mut h2_max = 0.0f64;
+                let r_lim2 = (3.0 * hi).max(cell).powi(2);
+                for dx in -1..=1 {
+                    for dy in -1..=1 {
+                        for dz in -1..=1 {
+                            if let Some(list) = grid.get(&(kx + dx, ky + dy, kz + dz)) {
+                                for &j in list {
+                                    if j == i {
+                                        continue;
+                                    }
+                                    let pj = all.centres[j];
+                                    let d2 = (pi[0] - pj[0]).powi(2) + (pi[1] - pj[1]).powi(2) + (pi[2] - pj[2]).powi(2);
+                                    if d2 > 1e-16 && d2 <= r_lim2 {
+                                        let curv = (raw[j] - gi).abs() / d2.sqrt();
+                                        if curv > h2_max {
+                                            h2_max = curv;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                all.grad_u[i] = (h2_max / u_ref).sqrt();
+            }
+        }
+        other => return Err(message(format!("unknown VORTEK_INDICATOR `{other}` (expected v, p, vp, vp_near, cp0, h, l, g)"))),
     }
     Ok(all)
 }
@@ -251,26 +394,43 @@ pub fn refine(
     // A y+ from the wall treatment sizes the first layer, unless the case
     // asks for one itself or the flags say no.
     let case = project.case();
-    let yplus = options.yplus.or_else(|| {
-        (case.mesh.first_layer_height.is_none() && case.physics.turbulence != Turbulence::Laminar)
-            .then(|| case.physics.wall_treatment.yplus())
-    });
-    let funcs = if yplus.is_some() {
-        "(writeCellCentres writeCellVolumes grad(U) wallShearStress)"
-    } else {
-        "(writeCellCentres writeCellVolumes grad(U))"
-    };
+    let auto_yplus = options.yplus.is_none()
+        && case.mesh.first_layer_height.is_none()
+        && case.physics.turbulence != Turbulence::Laminar;
+    let need_shear = options.yplus.is_some() || auto_yplus;
+    let indicator = std::env::var("VORTEK_INDICATOR").unwrap_or_else(|_| "v".to_owned());
+    let need_gp = matches!(indicator.as_str(), "p" | "vp" | "vp_near" | "cp0");
+    let mut func_list = vec!["writeCellCentres", "writeCellVolumes", "grad(U)"];
+    if need_gp {
+        func_list.push("grad(p)");
+    }
+    if need_shear {
+        func_list.push("wallShearStress");
+    }
+    let funcs = format!("({})", func_list.join(" "));
     // As many processes as there are pieces, whatever the set-up says now.
     let run = if decomposed { format!("runParallel -np {pieces}") } else { "runApplication".to_owned() };
     run_fn("export", format!("{run} -s export -o {solver} -postProcess -latestTime -funcs '{funcs}'"))?;
 
     // 2. Read it.
-    let cells = cell_samples(dir, &time)?;
+    let cells = cell_samples_for(dir, &time, project, &indicator)?;
     let cells_before = cells.volumes.len();
     let source = format!("the solution at {time}");
-    let yplus = match yplus {
-        Some(y) => Some(YPlusSizing { yplus: y, shear: wall_shear(project, &time)?, source: source.clone() }),
-        None => None,
+    let yplus = if need_shear {
+        let shear = wall_shear(project, &time)?;
+        let y = if let Some(explicit) = options.yplus {
+            explicit
+        } else if case.physics.wall_treatment == WallTreatment::WallFunctions {
+            crate::geometry::load(project)
+                .ok()
+                .and_then(|g| g.surface.bbox())
+                .map_or_else(|| case.physics.wall_treatment.yplus(), |b| crate::mesh::auto_wall_function_yplus(case, &b, &shear))
+        } else {
+            case.physics.wall_treatment.yplus()
+        };
+        Some(YPlusSizing { yplus: y, shear, source: source.clone() })
+    } else {
+        None
     };
 
     // 3. Keep the old result, 4. mesh and set up again.

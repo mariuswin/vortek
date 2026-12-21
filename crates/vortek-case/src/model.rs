@@ -325,7 +325,8 @@ pub enum Turbulence {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum WallTreatment {
-    /// Wall functions; layers reach into the log region, y+ ~ 60.
+    /// Wall functions; keeps the wall inside the valid log-law band (y+ ~ 30–300),
+    /// biased toward the upper end for lean cell counts.
     #[default]
     WallFunctions,
     /// Resolve the boundary layer; y+ ~ 1 at the first layer.
@@ -334,10 +335,12 @@ pub enum WallTreatment {
 }
 
 impl WallTreatment {
-    /// The y+ the first layer is sized for by a refinement.
+    /// Fallback/initial target y+ for this wall treatment. During refinement,
+    /// wall functions automatically target the upper valid `[30, 300]` band
+    /// from the previous run's wall shear and δ99.
     pub fn yplus(self) -> f64 {
         match self {
-            WallTreatment::WallFunctions => 50.0,
+            WallTreatment::WallFunctions => 100.0,
             WallTreatment::WallResolved => 1.0,
         }
     }

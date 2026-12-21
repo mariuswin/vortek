@@ -135,13 +135,86 @@ pub(crate) fn initial_layer_plan(case: &Case, bounds: &hexcoremesher::Aabb) -> (
     (layers, growth, Some(h1))
 }
 
+/// Chooses an automatic target `y+` for wall functions biased toward the
+/// **upper valid end of the log-law band (`[30, 300]`)** to minimize cell count
+/// while keeping high-shear regions below `y+ ≈ 300` and the first cell inside
+/// the log-law fraction of δ99 (`y1 <= 0.12 * delta`).
+pub(crate) fn auto_wall_function_yplus(
+    case: &Case,
+    bounds: &hexcoremesher::Aabb,
+    shear: &hexcoremesher::refine::WallShear,
+) -> f64 {
+    let Some(u_tau_med) = shear.u_tau_quantile(0.50) else {
+        return WallTreatment::WallFunctions.yplus();
+    };
+    let u_tau_hi = shear.u_tau_quantile(0.95).unwrap_or(u_tau_med);
+    let nu = shear.nu;
+    let (_, stream, min_ext, _) = scales(case, bounds);
+    let u = reference_speed(case).unwrap_or(20.0 * u_tau_med);
+    let re_l = (u * stream / nu).max(1000.0);
+    let delta_99 = 0.37 * stream * re_l.powf(-0.2);
+    let delta_cap = if case.domain.around.is_some() { 0.10 * stream } else { 0.10 * min_ext };
+    let target_delta = delta_99.min(delta_cap);
+
+    // Keep 95th-percentile high-shear zones safely under y+ ~ 300, and keep
+    // the first cell centre inside the log-law sublayer (<= 12% of δ99).
+    let shear_spread = (u_tau_hi / u_tau_med).max(1.25);
+    let y_peak_cap = 260.0 / shear_spread;
+    let y_bl_cap = 0.12 * target_delta * u_tau_med / nu;
+    y_peak_cap.min(y_bl_cap).clamp(50.0, 200.0).round()
+}
+
+/// Acceptable growth-ratio band `(lo, nominal, hi)` and layer-count bounds
+/// `(lo_n, hi_n)` for a refined boundary layer.
+///
+/// Wall-resolved (`y+ <= 5`, targeting `y+ <= 1`) uses a gentler growth band
+/// (`1.15–1.20`) and up to 40 layers to span the viscous sublayer through
+/// δ99. Wall-functions (`y+` in `30–300`) uses `1.15–1.25` and up to 14 layers
+/// so high-Re external bodies still cover δ99 without over-thick stacks.
+pub(crate) fn layer_regime(yplus: f64) -> (bool, (f64, f64, f64), (u32, u32)) {
+    if yplus <= 5.0 {
+        (true, (1.15, 1.15, 1.20), (5, 40))
+    } else {
+        (false, (1.15, 1.20, 1.25), (3, 14))
+    }
+}
+
+/// Solves `stack_factor(layers, g) == target_ratio` for `g` in `[g_lo, g_hi]`,
+/// rounded to 3 decimal places.
+pub(crate) fn solve_growth_for_ratio(layers: u32, target_ratio: f64, g_lo: f64, g_hi: f64) -> f64 {
+    if layers <= 1 || stack_factor(layers, g_lo) >= target_ratio {
+        return g_lo;
+    }
+    if stack_factor(layers, g_hi) <= target_ratio {
+        return g_hi;
+    }
+    let (mut lo, mut hi) = (g_lo, g_hi);
+    for _ in 0..40 {
+        let mid = 0.5 * (lo + hi);
+        if stack_factor(layers, mid) < target_ratio {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let g = (0.5 * (lo + hi) * 1000.0).round() / 1000.0;
+    g.clamp(g_lo, g_hi)
+}
+
 /// Layer count, growth, base first-layer height and target boundary-layer
 /// thickness for a refined mesh from the previous run's wall shear.
+///
+/// Solves `(layers, growth)` directly against `h1_base` (the actual uniform
+/// outer-stack base height used by `hexcoremesher`) within the CFD-valid growth
+/// band for the active wall regime so the full stack matches δ99 without
+/// overshooting it, median-shear faces can still reach δ99 within local growth
+/// limits, and the top layer transitions smoothly to the adjacent core cell.
 fn refined_layer_plan(case: &Case, bounds: &hexcoremesher::Aabb, yplus: &YPlusSizing) -> Option<(u32, f64, f64, f64)> {
+    const MAX_LOCAL_GROWTH: f64 = 1.45;
+
     let u_tau_med = yplus.shear.u_tau_quantile(0.50)?;
     let u_tau_low = yplus.shear.u_tau_quantile(0.20).unwrap_or(u_tau_med);
-    let resolved = yplus.yplus <= 5.0;
-    let growth = case.mesh.layer_growth.unwrap_or(if resolved { 1.15 } else { 1.2 });
+    let (resolved, (g_lo, g_nom, g_hi), (lo_n, hi_n)) = layer_regime(yplus.yplus);
     let nu = yplus.shear.nu;
 
     // `hexcoremesher` scales locally by `(first_height(p) / h1_base).min(1.0)`.
@@ -149,7 +222,7 @@ fn refined_layer_plan(case: &Case, bounds: &hexcoremesher::Aabb, yplus: &YPlusSi
     // exact local y+ while preventing stagnation regions from blowing up.
     let u_tau_base = u_tau_low.max(u_tau_med / 3.0);
     let h1_med = 2.0 * yplus.yplus * nu / u_tau_med;
-    let mut h1_base = 2.0 * yplus.yplus * nu / u_tau_base;
+    let mut h1_base = case.mesh.first_layer_height.map_or(2.0 * yplus.yplus * nu / u_tau_base, |l| l.0);
 
     let (_, stream, min_ext, domain_size) = scales(case, bounds);
     let u = reference_speed(case).unwrap_or(20.0 * u_tau_med);
@@ -167,26 +240,64 @@ fn refined_layer_plan(case: &Case, bounds: &hexcoremesher::Aabb, yplus: &YPlusSi
         0.10 * min_ext
     };
     let target_delta = delta_99.min(delta_cap);
+    let max_cell = case.mesh.max_cell_size.map_or(domain_size / 16.0, |l| l.0);
+    let coarse_level = (domain_size / max_cell).log2().ceil().max(0.0);
+    let target_ratio = target_delta / h1_base;
 
-    // Solve h1_med * (r^N - 1) / (r - 1) >= target_delta for N.
-    let computed_layers = if (growth - 1.0).abs() < 1e-12 {
-        (target_delta / h1_med).ceil() as u32
-    } else {
-        let arg = 1.0 + target_delta * (growth - 1.0) / h1_med;
-        (arg.ln() / growth.ln()).ceil().max(1.0) as u32
+    let score_candidate = |n: u32, g: f64| -> f64 {
+        let stack = h1_base * stack_factor(n, g);
+        let top = h1_base * g.powi(n.saturating_sub(1) as i32);
+        let mut cost = (stack / target_delta).ln().abs();
+        if stack > delta_cap {
+            cost += 2.0 * (stack / delta_cap).ln();
+        }
+        if top > 0.5 * max_cell {
+            cost += 2.0 * (top / (0.5 * max_cell)).ln();
+        }
+        // Check that median-shear faces (h1_med <= h1_base) can still reach
+        // target_delta within hexcoremesher's local growth cap.
+        let med_cov = (h1_med * stack_factor(n, MAX_LOCAL_GROWTH.max(g)) / target_delta).min(1.0);
+        cost += 0.5 * (1.0 - med_cov);
+        // Prefer smooth growth near the regime's nominal value when multiple
+        // (n, g) pairs hit target_delta equally well.
+        let g_span = (g_hi - g_lo).max(1e-6);
+        cost += 0.15 * ((g - g_nom) / g_span).abs();
+        // Tie-break towards clean 1:2 transition into the nearest octree wall cell.
+        let wall_level = (domain_size / (2.0 * top).max(1e-12)).log2().round().max(coarse_level);
+        let wall_cell = domain_size / 2.0_f64.powf(wall_level);
+        cost += 0.05 * (top / (0.5 * wall_cell)).ln().abs();
+        cost
     };
-    // Never force 15+ layers on a low-Re flow where y+ = 1 already spans the
-    // boundary layer in fewer layers (forcing too many layers squashes h1
-    // below the peak-shear target and bloats the stack).
-    let (lo_n, hi_n) = if resolved { (5, 40) } else { (3, 8) };
-    let layers = case.mesh.layers.unwrap_or_else(|| computed_layers.clamp(lo_n, hi_n));
 
-    if let Some(h1) = case.mesh.first_layer_height {
-        h1_base = h1.0;
-    } else {
+    let (layers, growth) = match (case.mesh.layers, case.mesh.layer_growth) {
+        (Some(n), Some(g)) => (n, g),
+        (Some(n), None) => (n, solve_growth_for_ratio(n, target_ratio, g_lo, g_hi)),
+        (None, Some(g)) => {
+            let mut best = (lo_n, f64::INFINITY);
+            for n in lo_n..=hi_n {
+                let c = score_candidate(n, g);
+                if c < best.1 {
+                    best = (n, c);
+                }
+            }
+            (best.0, g)
+        }
+        (None, None) => {
+            let mut best = (lo_n, g_nom, f64::INFINITY);
+            for n in lo_n..=hi_n {
+                let g = solve_growth_for_ratio(n, target_ratio, g_lo, g_hi);
+                let c = score_candidate(n, g);
+                if c < best.2 {
+                    best = (n, g, c);
+                }
+            }
+            (best.0, best.1)
+        }
+    };
+
+    if case.mesh.first_layer_height.is_none() {
         let sf = stack_factor(layers, growth);
         let top_factor = growth.powi(layers.saturating_sub(1) as i32);
-        let max_cell = case.mesh.max_cell_size.map_or(domain_size / 16.0, |l| l.0);
         let h1_max = (delta_cap / sf).min(0.5 * max_cell / top_factor);
         if h1_base > h1_max && h1_max > 0.0 {
             h1_base = h1_max;
@@ -245,13 +356,19 @@ pub fn mesh_with(
     if let (Some(y), Some(b)) = (&yplus, &bounds)
         && let Some((layers, growth, h1, target_delta)) = refined_layer_plan(case, b, y)
     {
+        if y.yplus > 1.5 && y.yplus < 30.0 {
+            observer.log(&format!(
+                "warning: target y+ {:.1} lies in the buffer layer (use y+ <= 1 for wall-resolved or 30..300 for wall functions)",
+                y.yplus
+            ));
+        }
         options.layers = layers;
         options.growth = growth;
         options.first_layer_height = Some(h1);
         let stack = h1 * stack_factor(layers, growth);
         let mode = if y.yplus <= 5.0 { "wall-resolved" } else { "wall-functions" };
         observer.log(&format!(
-            "boundary layer ({mode}, y+ {:.0}): h1 {:.3e} m, {layers} layers at {growth}, stack {:.3e} m (target δ {:.3e} m)",
+            "boundary layer ({mode}, y+ {:.0}): h1 {:.3e} m, {layers} layers at {growth:.3}, stack {:.3e} m (target δ {:.3e} m)",
             y.yplus, h1, stack, target_delta
         ));
     } else if let Some(b) = &bounds {
@@ -396,17 +513,83 @@ mod tests {
 
         let wf = YPlusSizing { yplus: 50.0, shear: shear.clone(), source: "test".into() };
         let (n_wf, g_wf, h1_wf, _) = refined_layer_plan(&case, &bounds, &wf).unwrap();
-        assert!((3..=8).contains(&n_wf), "wf layers {n_wf}");
-        assert_eq!(g_wf, 1.2);
-        assert!(h1_wf * stack_factor(n_wf, g_wf) <= 0.15 * 0.05 + 1e-12);
+        assert!((3..=14).contains(&n_wf), "wf layers {n_wf}");
+        assert!((1.15..=1.25).contains(&g_wf), "wf growth {g_wf} outside [1.15, 1.25]");
+        assert!(h1_wf * stack_factor(n_wf, g_wf) <= 0.10 * 0.05 + 1e-12);
 
         let wr = YPlusSizing { yplus: 1.0, shear, source: "test".into() };
         let (n_wr, g_wr, h1_wr, target_delta) = refined_layer_plan(&case, &bounds, &wr).unwrap();
         assert!((15..=40).contains(&n_wr), "wr layers {n_wr}");
-        assert_eq!(g_wr, 1.15);
+        assert!((1.15..=1.20).contains(&g_wr), "wr growth {g_wr} outside [1.15, 1.20]");
         assert!(h1_wr < 0.0001, "wr h1 {h1_wr} should be sub-0.1mm for y+~1");
         let stack_wr = h1_wr * stack_factor(n_wr, g_wr);
-        assert!(stack_wr >= 0.8 * target_delta, "wr stack {stack_wr} should capture target delta {target_delta}");
-        assert!(stack_wr <= 0.22 * 0.05 + 1e-12, "wr stack {stack_wr} must not swallow duct");
+        assert!(
+            (0.90 * target_delta..=1.10 * target_delta).contains(&stack_wr),
+            "wr stack {stack_wr} should closely match target delta {target_delta}"
+        );
+        assert!(stack_wr <= 0.12 * 0.05 + 1e-12, "wr stack {stack_wr} must not exceed internal duct cap");
+    }
+
+    #[test]
+    fn refined_stack_matches_delta99_for_external_aero() {
+        // MotorBike scale (~2 m at 20 m/s) and DrivAer scale (~4.6 m at 38.9 m/s)
+        // with realistic ~2x shear spread between 20th percentile and median.
+        for (name, len, speed, u_tau_low, u_tau_med) in [
+            ("motorBike", 2.0, 20.0, 0.48, 0.90),
+            ("DrivAer", 4.6, 38.9, 0.85, 1.55),
+        ] {
+            let toml = format!(
+                "[domain]\naround = {{ factor = 6 }}\n\
+                 [physics]\nturbulence = \"kOmegaSST\"\nfluid = \"air\"\n\
+                 [boundary.box_xmin]\ntype = \"velocity-inlet\"\nvelocity = \"{speed} m/s\"\n\
+                 [boundary.box_xmax]\ntype = \"pressure-outlet\"\n\
+                 [boundary.body]\ntype = \"wall\"\n"
+            );
+            let case = parse(&toml);
+            let bounds = Aabb::new([0.0, -0.4 * len, 0.0], [len, 0.4 * len, 0.35 * len]);
+            let nu = case.physics.fluid.kinematic_viscosity();
+            let pts = (0..5).map(|i| [0.2 * len * i as f64, 0.0, 0.0]).collect();
+            let tau: Vec<[f64; 3]> = [u_tau_low, u_tau_low, u_tau_med, u_tau_med, 1.3 * u_tau_med]
+                .into_iter()
+                .map(|ut| [ut * ut, 0.0, 0.0])
+                .collect();
+            let shear = WallShear::from_faces(pts, &tau, nu);
+
+            // Wall functions (y+ = 50): stack hits delta_99 without 2x overshoot or under-coverage.
+            let wf = YPlusSizing { yplus: 50.0, shear: shear.clone(), source: "test".into() };
+            let (n_wf, g_wf, h1_wf, delta_wf) = refined_layer_plan(&case, &bounds, &wf).unwrap();
+            let stack_wf = h1_wf * stack_factor(n_wf, g_wf);
+            assert!((5..=14).contains(&n_wf), "{name} wf layers {n_wf}");
+            assert!((1.15..=1.25).contains(&g_wf), "{name} wf growth {g_wf}");
+            assert!(
+                (0.85 * delta_wf..=1.15 * delta_wf).contains(&stack_wf),
+                "{name} wf stack {stack_wf:.4e} vs target delta {delta_wf:.4e} (N={n_wf}, g={g_wf}, h1={h1_wf:.4e})"
+            );
+
+            // Wall resolved (y+ = 1): full delta_99 captured with smooth growth in [1.15, 1.20].
+            let wr = YPlusSizing { yplus: 1.0, shear: shear.clone(), source: "test".into() };
+            let (n_wr, g_wr, h1_wr, delta_wr) = refined_layer_plan(&case, &bounds, &wr).unwrap();
+            let stack_wr = h1_wr * stack_factor(n_wr, g_wr);
+            assert!((15..=40).contains(&n_wr), "{name} wr layers {n_wr}");
+            assert!((1.15..=1.20).contains(&g_wr), "{name} wr growth {g_wr}");
+            assert!(h1_wr < 1e-4, "{name} wr h1 {h1_wr:.4e} should be sub-0.1mm");
+            assert!(
+                (0.90 * delta_wr..=1.15 * delta_wr).contains(&stack_wr),
+                "{name} wr stack {stack_wr:.4e} vs target delta {delta_wr:.4e} (N={n_wr}, g={g_wr}, h1={h1_wr:.4e})"
+            );
+
+            // Auto wall-function band targeting picks the upper valid [30, 300] range
+            // to use fewer layers while keeping high-shear faces under ~300.
+            let y_auto = auto_wall_function_yplus(&case, &bounds, &shear);
+            assert!((100.0..=200.0).contains(&y_auto), "{name} auto WF y+ {y_auto} should sit in upper valid band");
+            let wf_auto = YPlusSizing { yplus: y_auto, shear, source: "test".into() };
+            let (n_auto, g_auto, h1_auto, delta_auto) = refined_layer_plan(&case, &bounds, &wf_auto).unwrap();
+            assert!(n_auto <= n_wf, "{name} upper-band WF ({n_auto}) should use no more layers than y+=50 ({n_wf})");
+            let stack_auto = h1_auto * stack_factor(n_auto, g_auto);
+            assert!(
+                (0.85 * delta_auto..=1.35 * delta_auto).contains(&stack_auto),
+                "{name} auto WF stack {stack_auto:.4e} vs target delta {delta_auto:.4e}"
+            );
+        }
     }
 }
