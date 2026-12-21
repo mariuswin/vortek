@@ -249,6 +249,53 @@ pub fn carve_gap_local(tree: &Octree, surfaces: &[(&TriangleBvh, f64, f64)], cla
     n
 }
 
+/// Like `carve_gap` for a layered wall (or its top surface) whose extruded
+/// stack height varies per triangle (`tri_stack[t]`): carves fluid cells
+/// closer than `tri_stack[t] + clamp(peel_layers * local_cell_size, tri_edge[t], top_clearance)`.
+/// Never pinching the transition gap below `1.0 * tri_edge[t]` avoids forcing
+/// dense tiny Steiner tets into a narrow slot above wide prism-top triangles.
+#[allow(clippy::too_many_arguments)]
+pub fn carve_gap_local_wall(
+    tree: &Octree,
+    surface_bvh: &TriangleBvh,
+    tri_stack: &[f64],
+    tri_edge: &[f64],
+    max_stack: f64,
+    top_clearance: f64,
+    peel_layers: f64,
+    class: &mut [CellClass],
+) -> usize {
+    let mut n = 0;
+    let search_cap = max_stack + top_clearance;
+    for (i, c) in tree.cells().iter().enumerate() {
+        if class[i] != CellClass::Core {
+            continue;
+        }
+        let bb = tree.cell_bbox(c);
+        let center = bb.center();
+        let half_diag = 0.5
+            * ((bb.max[0] - bb.min[0]).powi(2)
+                + (bb.max[1] - bb.min[1]).powi(2)
+                + (bb.max[2] - bb.min[2]).powi(2))
+            .sqrt();
+        let local_size = tree.cell_size(c) * if crate::orthotree::has_coarser_neighbour(tree, i) { 2.0 } else { 1.0 };
+        if let Some(hit) = surface_bvh.closest_point_within(center, search_cap + half_diag) {
+            let local_h = tri_stack.get(hit.tri).copied().unwrap_or(max_stack);
+            let min_clear = tri_edge.get(hit.tri).copied().unwrap_or(0.0);
+            let clearance = if peel_layers > 0.0 {
+                top_clearance.min(peel_layers * local_size).max(min_clear)
+            } else {
+                top_clearance.max(min_clear)
+            };
+            if hit.dist2.sqrt() <= local_h + clearance + half_diag {
+                class[i] = CellClass::Gap;
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
 /// Merge sibling groups of solid leaves back into their parents, as far as
 /// the 2:1 rule (`kind`) allows. Refinement uses unsigned distance, so it
 /// refines the inside of the body just as finely as the outside; this

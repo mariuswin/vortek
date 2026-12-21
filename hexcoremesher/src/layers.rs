@@ -1172,6 +1172,81 @@ fn solve_local_growth(h1: f64, total: f64, n: usize, max_growth: f64) -> (f64, f
     (0.5 * (lo + hi), total)
 }
 
+/// Valid physics bands for staged per-vertex `(r, y+)` relaxation at fixed
+/// uniform layer count `N`.
+#[derive(Clone, Copy, Debug)]
+pub struct LayerBand {
+    pub y_nom: f64,
+    pub y_min: f64,
+    pub y_max: f64,
+    pub r_min: f64,
+    pub r_max: f64,
+}
+
+impl LayerBand {
+    pub fn for_yplus(y_nom: f64) -> Self {
+        if y_nom <= 5.0 {
+            LayerBand { y_nom: y_nom.max(0.1), y_min: 0.3, y_max: 1.0, r_min: 1.05, r_max: 1.20 }
+        } else {
+            // Keep wall-function first layers strictly inside the log-law region
+            // (y_min = 40 > 30) so thin local δ99 never pushes h1 into the buffer layer.
+            LayerBand { y_nom, y_min: 40.0, y_max: 250.0, r_min: 1.05, r_max: 1.25 }
+        }
+    }
+}
+
+/// Solves `(r, achieved_stack)` at fixed uniform layer count `n` using staged
+/// relaxation:
+/// 1. Adjust `r` within `[band.r_min, band.r_max]` at nominal `h1_nom`.
+/// 2. Relax `y+` within `[band.y_min, band.y_max]` while holding `r` at the
+///    band boundary.
+/// 3. For wall functions (`y_nom > 5`), enforce `h1_min` (`y_min = 35`) as a
+///    hard floor so thin local `δ99` never pushes layer 1 into the buffer layer
+///    (`1 < y+ < 30`).
+fn solve_staged_layer(
+    h1_nom: f64,
+    target_stack: f64,
+    n: usize,
+    band: LayerBand,
+    max_growth: f64,
+    full: f64,
+) -> (f64, f64) {
+    if n <= 1 || !(h1_nom > 0.0) || !(target_stack > 0.0) {
+        return (1.0, target_stack);
+    }
+    let sum_lo = geom_sum(n, band.r_min);
+    let sum_hi = geom_sum(n, band.r_max);
+    let s_nom_lo = h1_nom * sum_lo;
+    let s_nom_hi = h1_nom * sum_hi;
+    if target_stack >= s_nom_lo && target_stack <= s_nom_hi {
+        return solve_local_growth(h1_nom, target_stack, n, band.r_max);
+    }
+    let h1_min = h1_nom * (band.y_min / band.y_nom).min(1.0);
+    let h1_max = h1_nom * (band.y_max / band.y_nom).max(1.0);
+    if target_stack < s_nom_lo {
+        // Thin BL (e.g. stagnation nose): relax y+ downward inside [y_min, y_nom].
+        let h1_want = target_stack / sum_lo;
+        if h1_want >= h1_min {
+            return (band.r_min, target_stack);
+        }
+        // Still thinner than y_min at r_min: drop r toward 1.0 while keeping h1 >= h1_min.
+        if target_stack >= h1_min * n as f64 {
+            return solve_local_growth(h1_min, target_stack, n, band.r_min);
+        }
+        // Hard log-law floor for wall functions: never crush h1 into the buffer layer!
+        if band.y_nom > 5.0 {
+            return (1.0, (h1_min * n as f64).min(full));
+        }
+        return (1.0, target_stack);
+    }
+    // Thick BL (e.g. rear backlight): relax y+ upward inside [y_nom, y_max].
+    let h1_want = target_stack / sum_hi;
+    if h1_want <= h1_max {
+        return (band.r_max, target_stack);
+    }
+    solve_local_growth(h1_max, target_stack, n, max_growth.max(band.r_max))
+}
+
 /// `grow_on`, with the stack scaled down locally: `scale(p)` in (0, 1] at
 /// a wall point (from a target y+ and a first solution's wall shear, say).
 /// Never thicker than `spec`: the hex core keeps its distance for the full
@@ -1182,7 +1257,7 @@ pub fn grow_on_scaled(
     input_layered: &[bool],
     stack_scale: Option<&dyn Fn([f64; 3]) -> f64>,
 ) -> (Layers, LayerReport) {
-    grow_on_impl(input, spec, input_layered, stack_scale, None)
+    grow_on_impl(input, spec, input_layered, stack_scale, None, None, None)
 }
 
 /// `grow_on` with a per-point target first-layer height `first_height(p)`
@@ -1196,7 +1271,23 @@ pub fn grow_on_first_height(
     input_layered: &[bool],
     first_height: &dyn Fn([f64; 3]) -> f64,
 ) -> (Layers, LayerReport) {
-    grow_on_impl(input, spec, input_layered, None, Some(first_height))
+    grow_on_impl(input, spec, input_layered, None, Some(first_height), None, None)
+}
+
+/// `grow_on` with both per-point first-layer height `first_height(p)` and
+/// per-point local boundary-layer thickness `target_stack(p, n)` (bounded by
+/// the volume refinement field). Smooths `target_stack` across the wall with
+/// a bounded physical slope (`<= 0.25`, ~14 deg) and uses staged `(r, y+)`
+/// relaxation inside `band` at fixed uniform layer count `N`.
+pub fn grow_on_local(
+    input: &TriSurface,
+    spec: &LayerSpec,
+    input_layered: &[bool],
+    first_height: &dyn Fn([f64; 3]) -> f64,
+    target_stack: &dyn Fn([f64; 3], [f64; 3]) -> f64,
+    band: LayerBand,
+) -> (Layers, LayerReport) {
+    grow_on_impl(input, spec, input_layered, None, Some(first_height), Some(target_stack), Some(band))
 }
 
 fn grow_on_impl(
@@ -1205,6 +1296,8 @@ fn grow_on_impl(
     input_layered: &[bool],
     stack_scale: Option<&dyn Fn([f64; 3]) -> f64>,
     first_height: Option<&dyn Fn([f64; 3]) -> f64>,
+    target_stack: Option<&dyn Fn([f64; 3], [f64; 3]) -> f64>,
+    band: Option<LayerBand>,
 ) -> (Layers, LayerReport) {
     let mut report = LayerReport::default();
     let split = crate::fan::split(input, input_layered, spec.heights()[spec.layers as usize]);
@@ -1475,19 +1568,19 @@ fn grow_on_impl(
     let bvh = crate::bvh::TriangleBvh::build(wall);
     let mut sigma = vec![1.0f64; nv];
     let mut local_growth = vec![spec.growth; nv];
+    let mut local_stack = vec![full; nv];
+    // Compute nominal per-vertex first-layer height first so wall-function
+    // log-law floors can protect `local_stack` BEFORE surface slope smoothing.
+    let mut h1_target = vec![spec.first_height; nv];
     if let Some(fh) = first_height {
-        let mut h1_target = vec![spec.first_height; nv];
         let min_h1 = MIN_SIGMA * spec.first_height;
-        let max_h1 = (full / n_layers.max(1) as f64).max(spec.first_height);
         for v in 0..nv {
             if !column[v] {
                 continue;
             }
             let h = fh(wall.points[v]);
             if h.is_finite() && h > 0.0 {
-                // Never thicker than `spec.first_height` unless uniform spacing
-                // fits inside `full`; high-shear spots refine smoothly down.
-                h1_target[v] = h.clamp(min_h1, spec.first_height.min(max_h1));
+                h1_target[v] = h.clamp(min_h1, spec.first_height);
             }
         }
         // Smooth local first-layer height across neighbours (only lowering
@@ -1510,16 +1603,95 @@ fn grow_on_impl(
                 break;
             }
         }
+    }
+    if let Some(ts) = target_stack {
+        let min_stack = MIN_SIGMA * full;
+        for v in 0..nv {
+            if !column[v] {
+                continue;
+            }
+            let d = ts(wall.points[v], normals[v]);
+            if d.is_finite() && d > 0.0 {
+                local_stack[v] = d.clamp(min_stack, full);
+            }
+            // Wall-function log-law floor: never let a thin local δ99 push h1
+            // below `y_min` (into the buffer layer 1 < y+ < 30).
+            if let Some(b) = band {
+                if b.y_nom > 5.0 && first_height.is_some() {
+                    let h1_min_v = h1_target[v] * (b.y_min / b.y_nom).min(1.0);
+                    let wf_stack_floor = (h1_min_v * n_layers.max(1) as f64).min(full);
+                    if local_stack[v] < wf_stack_floor {
+                        local_stack[v] = wf_stack_floor;
+                    }
+                }
+            }
+        }
+        // Smooth local δ99 across the surface so the prism top stays silky-smooth
+        // and never ramps steeper than ~14 deg (`|d(delta)/ds| <= 0.25`).
+        for _ in 0..10 {
+            let old = local_stack.clone();
+            for v in 0..nv {
+                if !column[v] || vnb_all[v].is_empty() {
+                    continue;
+                }
+                let mut sum = old[v];
+                let mut cnt = 1.0;
+                for &w in &vnb_all[v] {
+                    if column[w as usize] {
+                        sum += old[w as usize];
+                        cnt += 1.0;
+                    }
+                }
+                local_stack[v] = (sum / cnt).clamp(min_stack, full);
+            }
+        }
+        const MAX_STACK_SLOPE: f64 = 0.25;
+        for _ in 0..40 {
+            let mut changed = false;
+            for v in 0..nv {
+                if !column[v] {
+                    continue;
+                }
+                for &w in &vnb_all[v] {
+                    let wi = w as usize;
+                    if !column[wi] {
+                        continue;
+                    }
+                    let edge = norm(sub(wall.points[v], wall.points[wi]));
+                    let cap = (MAX_STACK_SLOPE * edge).max(1e-9);
+                    let diff = local_stack[v] - local_stack[wi];
+                    if diff > cap {
+                        let mid = 0.5 * (local_stack[v] + local_stack[wi]);
+                        local_stack[v] = (mid + 0.5 * cap).min(full);
+                        local_stack[wi] = (mid - 0.5 * cap).max(min_stack);
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for v in 0..nv {
+            if column[v] {
+                sigma[v] = (local_stack[v] / full).clamp(MIN_SIGMA, 1.0);
+            }
+        }
+    }
+    if first_height.is_some() {
         let max_g = MAX_LOCAL_GROWTH.max(spec.growth);
         for v in 0..nv {
             if !column[v] {
                 continue;
             }
-            let (r, achieved) = solve_local_growth(h1_target[v], full, n_layers, max_g);
+            let (r, achieved) = if let Some(b) = band {
+                solve_staged_layer(h1_target[v], local_stack[v], n_layers, b, max_g, full)
+            } else {
+                let h1_capped = h1_target[v].min((local_stack[v] / n_layers.max(1) as f64).max(MIN_SIGMA * spec.first_height));
+                solve_local_growth(h1_capped, local_stack[v], n_layers, max_g)
+            };
             local_growth[v] = r;
-            if achieved < full {
-                sigma[v] = sigma[v].min((achieved / full).clamp(MIN_SIGMA, 1.0));
-            }
+            sigma[v] = (achieved / full).clamp(MIN_SIGMA, 1.0);
         }
     }
     for v in 0..nv {
@@ -1741,6 +1913,79 @@ impl Layers {
             points: self.points[self.n_layers * nv..].to_vec(),
             tris: self.wall.tris.iter().zip(&self.layered).filter(|(_, &l)| l).map(|(t, _)| *t).collect(),
         }
+    }
+
+    /// Layered wall triangles together with each triangle's maximum extruded
+    /// column length (wall vertex to layer-top vertex) and maximum triangle
+    /// edge length, for local hex-core keep-out carving without pinching the
+    /// tet transition band thinner than the surface triangles beneath it.
+    pub fn layered_wall_and_heights(&self) -> (TriSurface, Vec<f64>, Vec<f64>) {
+        let nv = self.wall.points.len();
+        let top = &self.points[self.n_layers * nv..];
+        let mut tris = Vec::new();
+        let mut heights = Vec::new();
+        let mut edges = Vec::new();
+        for (tri, &is_lay) in self.wall.tris.iter().zip(&self.layered) {
+            if !is_lay {
+                continue;
+            }
+            let h_max = tri
+                .iter()
+                .map(|&v| norm(sub(top[v as usize], self.wall.points[v as usize])))
+                .fold(0.0f64, f64::max);
+            let pts = tri.map(|v| top[v as usize]);
+            let e_max = [
+                norm(sub(pts[1], pts[0])),
+                norm(sub(pts[2], pts[1])),
+                norm(sub(pts[0], pts[2])),
+            ]
+            .into_iter()
+            .fold(0.0f64, f64::max);
+            tris.push(*tri);
+            heights.push(h_max);
+            edges.push(e_max);
+        }
+        (TriSurface { points: self.wall.points.clone(), tris }, heights, edges)
+    }
+
+    /// Top-surface triangle centres together with each triangle's outermost
+    /// (thickest) prism layer thickness and max edge length, for bidirectional
+    /// layer-to-core volume-transition refinement.
+    pub fn top_surface_and_last_layer_heights(&self) -> Vec<([f64; 3], f64, f64)> {
+        if self.n_layers == 0 {
+            return Vec::new();
+        }
+        let nv = self.wall.points.len();
+        let top = &self.points[self.n_layers * nv..];
+        let prev = &self.points[(self.n_layers - 1) * nv..];
+        let mut out = Vec::new();
+        for (tri, &is_lay) in self.wall.tris.iter().zip(&self.layered) {
+            if !is_lay {
+                continue;
+            }
+            let pts = tri.map(|v| top[v as usize]);
+            let c = [
+                (pts[0][0] + pts[1][0] + pts[2][0]) / 3.0,
+                (pts[0][1] + pts[1][1] + pts[2][1]) / 3.0,
+                (pts[0][2] + pts[1][2] + pts[2][2]) / 3.0,
+            ];
+            let h_top = tri
+                .iter()
+                .map(|&v| norm(sub(top[v as usize], prev[v as usize])))
+                .sum::<f64>()
+                / 3.0;
+            let e_max = [
+                norm(sub(pts[1], pts[0])),
+                norm(sub(pts[2], pts[1])),
+                norm(sub(pts[0], pts[2])),
+            ]
+            .into_iter()
+            .fold(0.0f64, f64::max);
+            if h_top > 0.0 && h_top.is_finite() {
+                out.push((c, h_top, e_max));
+            }
+        }
+        out
     }
 }
 
@@ -2245,6 +2490,20 @@ mod tests {
         let mean = |xs: &[f64]| xs.iter().sum::<f64>() / xs.len() as f64;
         assert!((mean(&high_shear_h1) - 0.002).abs() < 2e-4, "high shear h1 {:?}", mean(&high_shear_h1));
         assert!((mean(&low_shear_h1) - 0.004).abs() < 2e-4, "low shear h1 {:?}", mean(&low_shear_h1));
+    }
+
+    #[test]
+    fn staged_layer_enforces_wall_function_log_law_floor() {
+        let band = LayerBand::for_yplus(160.0);
+        // Nominal h1 = 4 mm (at y+ = 160) -> hard floor h1_min = 1 mm (at y+ = 40).
+        // Even if local nose δ99 asks for a tiny 2 mm total stack across 4 layers,
+        // wall functions MUST keep h1 >= 1 mm (achieved >= 4 mm, r = 1.0) rather
+        // than crushing layer 1 into the buffer layer (y+ < 30).
+        let (r, achieved) = solve_staged_layer(0.004, 0.002, 4, band, MAX_LOCAL_GROWTH, 0.030);
+        let h1_actual = achieved / geom_sum(4, r);
+        assert!((r - 1.0).abs() < 1e-9, "expected r=1.0, got {r}");
+        assert!(h1_actual >= 0.001 - 1e-9, "h1 {h1_actual} violated y_min=40 floor (0.001 m)");
+        assert!((achieved - 0.004).abs() < 1e-9, "expected achieved >= N*h1_min (0.004 m), got {achieved}");
     }
 
 }

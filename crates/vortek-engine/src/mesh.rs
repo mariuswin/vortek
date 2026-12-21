@@ -239,7 +239,10 @@ fn refined_layer_plan(case: &Case, bounds: &hexcoremesher::Aabb, yplus: &YPlusSi
     } else {
         0.10 * min_ext
     };
-    let target_delta = delta_99.min(delta_cap);
+    let target_delta = match &yplus.local_delta {
+        Some(ld) => (1.25 * delta_99).min(ld.delta_cap).min(delta_cap),
+        None => delta_99.min(delta_cap),
+    };
     let max_cell = case.mesh.max_cell_size.map_or(domain_size / 16.0, |l| l.0);
     let coarse_level = (domain_size / max_cell).log2().ceil().max(0.0);
     let target_ratio = target_delta / h1_base;
@@ -511,13 +514,13 @@ mod tests {
         let tau = vec![[0.64, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.21, 0.0, 0.0]];
         let shear = WallShear::from_faces(pts, &tau, nu);
 
-        let wf = YPlusSizing { yplus: 50.0, shear: shear.clone(), source: "test".into() };
+        let wf = YPlusSizing { yplus: 50.0, shear: shear.clone(), local_delta: None, source: "test".into() };
         let (n_wf, g_wf, h1_wf, _) = refined_layer_plan(&case, &bounds, &wf).unwrap();
         assert!((3..=14).contains(&n_wf), "wf layers {n_wf}");
         assert!((1.15..=1.25).contains(&g_wf), "wf growth {g_wf} outside [1.15, 1.25]");
         assert!(h1_wf * stack_factor(n_wf, g_wf) <= 0.10 * 0.05 + 1e-12);
 
-        let wr = YPlusSizing { yplus: 1.0, shear, source: "test".into() };
+        let wr = YPlusSizing { yplus: 1.0, shear, local_delta: None, source: "test".into() };
         let (n_wr, g_wr, h1_wr, target_delta) = refined_layer_plan(&case, &bounds, &wr).unwrap();
         assert!((15..=40).contains(&n_wr), "wr layers {n_wr}");
         assert!((1.15..=1.20).contains(&g_wr), "wr growth {g_wr} outside [1.15, 1.20]");
@@ -556,7 +559,7 @@ mod tests {
             let shear = WallShear::from_faces(pts, &tau, nu);
 
             // Wall functions (y+ = 50): stack hits delta_99 without 2x overshoot or under-coverage.
-            let wf = YPlusSizing { yplus: 50.0, shear: shear.clone(), source: "test".into() };
+            let wf = YPlusSizing { yplus: 50.0, shear: shear.clone(), local_delta: None, source: "test".into() };
             let (n_wf, g_wf, h1_wf, delta_wf) = refined_layer_plan(&case, &bounds, &wf).unwrap();
             let stack_wf = h1_wf * stack_factor(n_wf, g_wf);
             assert!((5..=14).contains(&n_wf), "{name} wf layers {n_wf}");
@@ -567,7 +570,7 @@ mod tests {
             );
 
             // Wall resolved (y+ = 1): full delta_99 captured with smooth growth in [1.15, 1.20].
-            let wr = YPlusSizing { yplus: 1.0, shear: shear.clone(), source: "test".into() };
+            let wr = YPlusSizing { yplus: 1.0, shear: shear.clone(), local_delta: None, source: "test".into() };
             let (n_wr, g_wr, h1_wr, delta_wr) = refined_layer_plan(&case, &bounds, &wr).unwrap();
             let stack_wr = h1_wr * stack_factor(n_wr, g_wr);
             assert!((15..=40).contains(&n_wr), "{name} wr layers {n_wr}");
@@ -582,7 +585,7 @@ mod tests {
             // to use fewer layers while keeping high-shear faces under ~300.
             let y_auto = auto_wall_function_yplus(&case, &bounds, &shear);
             assert!((100.0..=200.0).contains(&y_auto), "{name} auto WF y+ {y_auto} should sit in upper valid band");
-            let wf_auto = YPlusSizing { yplus: y_auto, shear, source: "test".into() };
+            let wf_auto = YPlusSizing { yplus: y_auto, shear, local_delta: None, source: "test".into() };
             let (n_auto, g_auto, h1_auto, delta_auto) = refined_layer_plan(&case, &bounds, &wf_auto).unwrap();
             assert!(n_auto <= n_wf, "{name} upper-band WF ({n_auto}) should use no more layers than y+=50 ({n_wf})");
             let stack_auto = h1_auto * stack_factor(n_auto, g_auto);

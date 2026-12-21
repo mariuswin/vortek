@@ -311,37 +311,42 @@ impl RefineField {
                 }
             }
             if !valid.is_empty() && e_max > 0.0 {
-                // Binary search `eps` so refining cells where `eps / g < h_old`
-                // grows the volume cell count by approximately `r.factor` while
-                // allowing intense shear cores to refine freely up to MAX_LEVEL.
-                let factor = r.factor.clamp(1.3, 32.0);
-                let target_cells = (valid.len() as f64) * factor;
-                max_bg_cells = ((target_cells * 2.5) as usize).clamp(300_000, 8_000_000);
-                let predicted = |eps: f64| -> f64 {
-                    valid
-                        .iter()
-                        .map(|&(_, h_old, g)| {
-                            let h_want = (eps / g).clamp(h_min, h0);
-                            if h_want < h_old {
-                                // Discrete octree levels: ceil(log2(h_old / h_want)) splits.
-                                let lvls = (h_old / h_want).log2().ceil().clamp(0.0, f64::from(MAX_LEVEL)) as u32;
-                                f64::from(1u32 << lvls).powi(3)
-                            } else {
-                                1.0
-                            }
-                        })
-                        .sum()
-                };
-                let (mut lo, mut hi) = (e_max * 1e-4, e_max * 2.0);
-                for _ in 0..36 {
-                    let mid = 0.5 * (lo + hi);
-                    if predicted(mid) > target_cells {
-                        lo = mid;
-                    } else {
-                        hi = mid;
+                let eps = if let Some(e) = r.fixed_eps.filter(|e| e.is_finite() && *e > 0.0) {
+                    max_bg_cells = 8_000_000;
+                    e
+                } else {
+                    // Binary search `eps` so refining cells where `eps / g < h_old`
+                    // grows the volume cell count by approximately `r.factor` while
+                    // allowing intense shear cores to refine freely up to MAX_LEVEL.
+                    let factor = r.factor.clamp(1.3, 32.0);
+                    let target_cells = (valid.len() as f64) * factor;
+                    max_bg_cells = ((target_cells * 2.5) as usize).clamp(300_000, 8_000_000);
+                    let predicted = |eps: f64| -> f64 {
+                        valid
+                            .iter()
+                            .map(|&(_, h_old, g)| {
+                                let h_want = (eps / g).clamp(h_min, h0);
+                                if h_want < h_old {
+                                    // Discrete octree levels: ceil(log2(h_old / h_want)) splits.
+                                    let lvls = (h_old / h_want).log2().ceil().clamp(0.0, f64::from(MAX_LEVEL)) as u32;
+                                    f64::from(1u32 << lvls).powi(3)
+                                } else {
+                                    1.0
+                                }
+                            })
+                            .sum()
+                    };
+                    let (mut lo, mut hi) = (e_max * 1e-4, e_max * 2.0);
+                    for _ in 0..36 {
+                        let mid = 0.5 * (lo + hi);
+                        if predicted(mid) > target_cells {
+                            lo = mid;
+                        } else {
+                            hi = mid;
+                        }
                     }
-                }
-                let eps = 0.5 * (lo + hi);
+                    0.5 * (lo + hi)
+                };
                 flow_pts.reserve(valid.len());
                 flow_h_old.reserve(valid.len());
                 flow_h.reserve(valid.len());
@@ -1480,7 +1485,7 @@ mod tests {
         let shear = WallShear::from_faces(pts, &tau, nu);
 
         // Wall-functions (y+ = 50) on a 40 mm wall cell (h_final = 20 mm, h1_target ~ 1.88 mm).
-        let wf = YPlusSizing { yplus: 50.0, shear: shear.clone(), source: "test".into() };
+        let wf = YPlusSizing { yplus: 50.0, shear: shear.clone(), local_delta: None, source: "test".into() };
         let (n_wf, g_wf, h1_wf) = snappy_refined_layer_plan(&case, 0.040, &wf).unwrap();
         assert!((3..=14).contains(&n_wf), "snappy wf layers {n_wf}");
         assert!((1.15..=1.25).contains(&g_wf), "snappy wf growth {g_wf}");
@@ -1491,7 +1496,7 @@ mod tests {
         );
 
         // Wall-resolved (y+ = 1) on a 10 mm wall cell (h_final = 5 mm, h1_target ~ 0.0375 mm).
-        let wr = YPlusSizing { yplus: 1.0, shear, source: "test".into() };
+        let wr = YPlusSizing { yplus: 1.0, shear, local_delta: None, source: "test".into() };
         let (n_wr, g_wr, h1_wr) = snappy_refined_layer_plan(&case, 0.010, &wr).unwrap();
         assert!((15..=30).contains(&n_wr), "snappy wr layers {n_wr}");
         assert!((1.15..=1.20).contains(&g_wr), "snappy wr growth {g_wr}");

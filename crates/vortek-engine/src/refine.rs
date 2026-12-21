@@ -22,7 +22,7 @@
 use std::path::{Path, PathBuf};
 
 use hexcoremesher::pipeline::{Observer, Refinement, YPlusSizing};
-use hexcoremesher::refine::{CellSamples, WallShear};
+use hexcoremesher::refine::{CellSamples, LocalDelta, WallShear};
 use vortek_case::{Turbulence, WallTreatment};
 use vortek_foam::field::{Field, read_field};
 
@@ -238,6 +238,83 @@ fn cell_samples_for(dir: &Path, time: &str, project: &Project, indicator: &str) 
     Ok(all)
 }
 
+/// Estimates per-point local boundary-layer thickness δ99(p, n) from the
+/// coarse solution's total-pressure loss ΔCp0 = (p0_ref - (p + 0.5|U|^2)) / q_ref,
+/// carrying the volume refinement indicator per cell so the stack height is
+/// bounded by the volume refinement rule at the top layer instead of a brute
+/// flat-plate ceiling.
+fn build_local_delta(
+    dir: &Path,
+    time: &str,
+    project: &Project,
+    cells: &CellSamples,
+) -> Result<Option<LocalDelta>, EngineError> {
+    let case = project.case();
+    let Some(bounds) = crate::geometry::load(project).ok().and_then(|g| g.surface.bbox()) else {
+        return Ok(None);
+    };
+    let u_ref = crate::mesh::reference_speed(case).unwrap_or(1.0).max(1e-6);
+    let q_ref = 0.5 * u_ref * u_ref;
+    let (_, stream, min_ext, _) = crate::mesh::scales(case, &bounds);
+    // Purely geometric sanity bounds (no flat-plate δ99 cap).
+    let delta_cap = if case.domain.around.is_some() { 0.10 * stream } else { 0.10 * min_ext };
+    let delta_min = (0.0025 * stream).min(0.25 * delta_cap).max(1e-5);
+    let edge_thr = std::env::var("VORTEK_LOCAL_DELTA_THRESH")
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.05);
+
+    let mut all_p0 = Vec::with_capacity(cells.centres.len());
+    for root in solution_roots(dir) {
+        let t = root.join(time);
+        let volumes = read(&t.join("V"))?.internal.expand(1);
+        let n = volumes.len();
+        let u = read(&t.join("U"))?.internal.expand(n);
+        let p = read(&t.join("p"))?.internal.expand(n);
+        if u.len() != 3 * n || p.len() != n {
+            continue;
+        }
+        let u_vecs = u.as_chunks::<3>().0;
+        for i in 0..n {
+            all_p0.push(p[i] + 0.5 * (u_vecs[i][0].powi(2) + u_vecs[i][1].powi(2) + u_vecs[i][2].powi(2)));
+        }
+    }
+    let n = cells.centres.len().min(cells.volumes.len()).min(cells.grad_u.len()).min(all_p0.len());
+    if n == 0 {
+        return Ok(None);
+    }
+    let mut sorted_p0: Vec<f64> = all_p0[..n].iter().copied().filter(|x| x.is_finite()).collect();
+    sorted_p0.sort_by(f64::total_cmp);
+    let p0_ref = sorted_p0[((sorted_p0.len() - 1) as f64 * 0.98).round() as usize];
+
+    let margin = 1.5 * delta_cap;
+    let mut near_c = Vec::new();
+    let mut near_v = Vec::new();
+    let mut near_dcp0 = Vec::new();
+    let mut near_ind = Vec::new();
+    for i in 0..n {
+        let pt = cells.centres[i];
+        if pt[0] >= bounds.min[0] - margin
+            && pt[0] <= bounds.max[0] + margin
+            && pt[1] >= bounds.min[1] - margin
+            && pt[1] <= bounds.max[1] + margin
+            && pt[2] >= bounds.min[2] - margin
+            && pt[2] <= bounds.max[2] + margin
+        {
+            let dcp0 = ((p0_ref - all_p0[i]) / q_ref).clamp(0.0, 2.0);
+            near_c.push(pt);
+            near_v.push(cells.volumes[i]);
+            near_dcp0.push(dcp0);
+            near_ind.push(cells.grad_u[i]);
+        }
+    }
+    if near_c.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(LocalDelta::from_cells(near_c, &near_v, near_dcp0, near_ind, delta_min, delta_cap, edge_thr)))
+}
+
 /// The wall shear stress on the wall patches of the solution in `time`,
 /// at the face centres.
 pub fn wall_shear(project: &Project, time: &str) -> Result<WallShear, EngineError> {
@@ -428,14 +505,23 @@ pub fn refine(
         } else {
             case.physics.wall_treatment.yplus()
         };
-        Some(YPlusSizing { yplus: y, shear, source: source.clone() })
+        let local_delta = if std::env::var("VORTEK_LOCAL_DELTA").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")) {
+            build_local_delta(dir, &time, project, &cells)?
+        } else {
+            None
+        };
+        Some(YPlusSizing { yplus: y, shear, local_delta, source: source.clone() })
     } else {
         None
     };
 
     // 3. Keep the old result, 4. mesh and set up again.
     set_aside(project, &time)?;
-    let refinement = Refinement { cells, factor: options.factor, source };
+    let fixed_eps = std::env::var("VORTEK_EPS")
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|e| e.is_finite() && *e > 0.0);
+    let refinement = Refinement { cells, factor: options.factor, fixed_eps, source };
     let mesh = match mesh_with(project, observer, Some(refinement), yplus) {
         Ok(m) => m,
         Err(e) => {

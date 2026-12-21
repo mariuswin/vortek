@@ -206,10 +206,10 @@ pub fn run(default_root: &Path) -> Result<(), Box<dyn std::error::Error>> {
     options.noisy_surface = noisy_surface;
     options.optimise = !skip_optimise;
     if let Some(run) = &refine_from {
-        input.refinement = Some(Refinement { cells: CellSamples::from_run(run)?, factor: refine_factor, source: run.display().to_string() });
+        input.refinement = Some(Refinement { cells: CellSamples::from_run(run)?, factor: refine_factor, fixed_eps: None, source: run.display().to_string() });
     }
     input.yplus = match (&yplus_from, yplus) {
-        (Some(run), Some(yplus)) => Some(YPlusSizing { yplus, shear: WallShear::from_run(run)?, source: run.display().to_string() }),
+        (Some(run), Some(yplus)) => Some(YPlusSizing { yplus, shear: WallShear::from_run(run)?, local_delta: None, source: run.display().to_string() }),
         (Some(_), None) | (None, Some(_)) => return Err("--yplus-from and --yplus go together".into()),
         _ => None,
     };

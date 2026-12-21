@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use crate::bvh::TriangleBvh;
 use crate::orthotree::Orthotree;
 use crate::polymesh::{PatchKind, PolyMesh};
-use crate::refine::{CellSamples, FieldError, SizeField, WallShear};
+use crate::refine::{CellSamples, FieldError, LocalDelta, SizeField, WallShear};
 use crate::settings::{Advanced, MeshSettings, SettingsError, Sizing};
 use crate::{check, classify, dual, layers, optimize, polymesh, remesh, stl, tetfill, Aabb};
 
@@ -120,6 +120,8 @@ pub struct Refinement {
     pub cells: CellSamples,
     /// How many times more cells to aim for.
     pub factor: f64,
+    /// Optional fixed dimensionless threshold `eps` (overrides `factor` when set).
+    pub fixed_eps: Option<f64>,
     /// Where the cells come from, for the report.
     pub source: String,
 }
@@ -130,6 +132,9 @@ pub struct Refinement {
 pub struct YPlusSizing {
     pub yplus: f64,
     pub shear: WallShear,
+    /// Optional per-point local boundary-layer thickness δ99(p, n) estimated
+    /// from the previous solution's total-pressure loss field.
+    pub local_delta: Option<LocalDelta>,
     /// Where the shear comes from, for the report.
     pub source: String,
 }
@@ -453,7 +458,7 @@ pub fn mesh(input: MeshInput, workdir: &Path, obs: &mut dyn Observer) -> Result<
     }
 
     // Refinement from a solution: target sizes from a first run.
-    let field = match &refinement {
+    let mut field = match &refinement {
         Some(r) => {
             let input_part = |want: bool| {
                 TriangleBvh::build(&stl::TriSurface {
@@ -467,13 +472,18 @@ pub fn mesh(input: MeshInput, workdir: &Path, obs: &mut dyn Observer) -> Result<
             // octree. Walls without layers follow the field (the octree
             // down to them, and their triangles), except in the cells
             // touching them, whose gradient is the wall's own shear.
+            let wall_excl = if yplus.as_ref().is_some_and(|y| y.local_delta.is_some()) {
+                sizing.stack_height + 0.5 * sizing.wall_cell
+            } else {
+                sizing.keep_out + 0.5 * sizing.wall_cell
+            };
             let refinable = |p: [f64; 3], h: f64| {
                 let near = |bvh: &TriangleBvh, d: f64| bvh.closest_point_within(p, d).is_some();
-                !near(&layered_in, sizing.keep_out + 0.5 * sizing.wall_cell) && !near(&bare_in, 0.75 * h)
+                !near(&layered_in, wall_excl) && !near(&bare_in, 0.75 * h)
             };
             let core_max_level = (sizing.wall_level + 2).min(crate::octree::MORTON_BITS);
             let core_min_size = domain.size() / (1u64 << core_max_level) as f64;
-            let f = SizeField::from_samples(
+            let f = SizeField::from_samples_with_eps(
                 &r.cells,
                 domain.min,
                 domain.size(),
@@ -481,6 +491,7 @@ pub fn mesh(input: MeshInput, workdir: &Path, obs: &mut dyn Observer) -> Result<
                 core_min_size,
                 sizing.coarse_cell,
                 r.factor,
+                r.fixed_eps,
                 refinable,
             )
             .map_err(MeshError::Refinement)?;
@@ -499,9 +510,12 @@ pub fn mesh(input: MeshInput, workdir: &Path, obs: &mut dyn Observer) -> Result<
     remesh_settings.fine_near = sizing.keep_out;
     remesh_settings.noisy_input = options.noisy_surface;
     if let Some(f) = &field {
-        // Triangles as much smaller than the cells as elsewhere.
+        // Triangles as much smaller than the cells as elsewhere. Clamp layered
+        // wall size sources to >= 0.5 * surface_size so surface triangles
+        // refine smoothly (up to 1 level) under fine hex zones without exploding.
         let ratio = sizing.bare_surface_size / sizing.bare_cell;
-        remesh_settings.size_sources = f.sources.iter().map(|&(p, t)| (p, ratio * t)).collect();
+        let min_surf = 0.5 * sizing.surface_size;
+        remesh_settings.size_sources = f.sources.iter().map(|&(p, t)| (p, (ratio * t).max(min_surf))).collect();
     }
     let (mut wall, parts, rs) = remesh::remesh_parts(&input, &input_parts, &remesh_settings);
     // Layers grow along the normals: every piece of the wall faces the
@@ -539,17 +553,58 @@ pub fn mesh(input: MeshInput, workdir: &Path, obs: &mut dyn Observer) -> Result<
             let hs: Vec<f64> = wall.points.iter().map(|&p| target_h1(p)).filter(|h| h.is_finite()).collect();
             let refined = hs.iter().filter(|&&h| h < 0.999 * first).count();
             let min_h1 = hs.iter().copied().fold(first, f64::min);
-            obs.log(&format!(
-                "y+ {} from the wall shear of {} (nu {:e}): {refined} of {} wall points refine h1 locally down to {min_h1:.3e} m (smooth stack)",
-                y.yplus,
-                y.source,
-                y.shear.nu,
-                wall.points.len()
-            ));
-            layers::grow_on_first_height(&wall, &spec, &layered, &target_h1)
+            if let Some(ld) = &y.local_delta {
+                let core_max_level = (sizing.wall_level + 2).min(crate::octree::MORTON_BITS);
+                let core_min_size = domain.size() / (1u64 << core_max_level) as f64;
+                let band = layers::LayerBand::for_yplus(y.yplus);
+                obs.log(&format!(
+                    "y+ {} + volume-capped local δ99 from {} (nu {:e}, δ_min {:.1} mm, cap {:.1} mm, ΔCp0 thr {:.3}, handoff 0.75*h_core): {refined} of {} wall points refine h1 locally down to {min_h1:.3e} m",
+                    y.yplus,
+                    y.source,
+                    y.shear.nu,
+                    ld.delta_min * 1e3,
+                    ld.delta_cap * 1e3,
+                    ld.edge_threshold,
+                    wall.points.len()
+                ));
+                let target_stack = |p: [f64; 3], n: [f64; 3]| {
+                    ld.delta_at_with_field(
+                        p,
+                        n,
+                        field.as_ref(),
+                        sizing.coarse_level,
+                        core_min_size,
+                        sizing.wall_cell,
+                        settings.layers as usize,
+                        settings.growth,
+                        0.75,
+                    )
+                };
+                layers::grow_on_local(&wall, &spec, &layered, &target_h1, &target_stack, band)
+            } else {
+                obs.log(&format!(
+                    "y+ {} from the wall shear of {} (nu {:e}): {refined} of {} wall points refine h1 locally down to {min_h1:.3e} m (smooth stack)",
+                    y.yplus,
+                    y.source,
+                    y.shear.nu,
+                    wall.points.len()
+                ));
+                layers::grow_on_first_height(&wall, &spec, &layered, &target_h1)
+            }
         }
         None => layers::grow_on(&wall, &spec, &layered),
     };
+    if yplus.as_ref().is_some_and(|y| y.local_delta.is_some()) {
+        let (_, mut hs, _) = lay.layered_wall_and_heights();
+        if !hs.is_empty() {
+            hs.sort_by(f64::total_cmp);
+            let q = |f: f64| hs[((hs.len() - 1) as f64 * f).round() as usize] * 1e3;
+            obs.log(&format!(
+                "local prism stack height quantiles: min {:.1} mm, p10 {:.1} mm, median {:.1} mm, p90 {:.1} mm, max {:.1} mm",
+                q(0.0), q(0.10), q(0.50), q(0.90), q(1.0)
+            ));
+        }
+    }
     let layer_mesh = layers::layer_mesh(&lay);
     obs.step(
         Stage::Layers,
@@ -574,6 +629,34 @@ pub fn mesh(input: MeshInput, workdir: &Path, obs: &mut dyn Observer) -> Result<
     };
     let layered_bvh = TriangleBvh::build(&part_surface(true));
     let bare_bvh = TriangleBvh::build(&part_surface(false));
+    // Bidirectional layer-to-core coupling: where the outermost prism layer is
+    // thinner than 0.5 * wall_cell, refine the adjacent octree cells down to
+    // <= 2 * h_top (clamped to core_min_size) so transition polies never jump
+    // abruptly in volume above thin boundary-layer stacks.
+    if yplus.as_ref().is_some_and(|y| y.local_delta.is_some()) {
+        if let Some(ref mut f) = field {
+            let core_max_level = (sizing.wall_level + 2).min(crate::octree::MORTON_BITS);
+            let core_min_size = domain.size() / (1u64 << core_max_level) as f64;
+            let top_heights = lay.top_surface_and_last_layer_heights();
+            let mut coupled = 0usize;
+            for (q_top, h_top, e_tri) in top_heights {
+                // Keep hex cells outside thin prism tops <= 2 * h_top, while
+                // never forcing hexes finer than 0.5 * local_tri_edge (avoiding
+                // tiny hexes meeting wide prism-top triangles).
+                let min_match = core_min_size.max(0.5 * e_tri);
+                let h_core_cap = (2.0 * h_top).clamp(min_match, sizing.wall_cell);
+                if h_core_cap < 0.99 * sizing.wall_cell {
+                    f.add_target_region(q_top, h_core_cap, 2.0 * h_core_cap);
+                    coupled += 1;
+                }
+            }
+            if coupled > 0 {
+                obs.log(&format!(
+                    "bidirectional BL->core transition: {coupled} top faces refined adjacent hex core to <= 2*h_top"
+                ));
+            }
+        }
+    }
     let mut tree = classify::refine_near_surfaces(&domain, &layered_bvh, Some(&bare_bvh), field.as_ref(), &sizing);
     let cut = classify::mark_cut(&tree, &wall_bvh);
     let corner = [domain.min[0] + 0.01 * size, domain.min[1] + 0.01 * size, domain.min[2] + 0.01 * size];
@@ -587,15 +670,30 @@ pub fn mesh(input: MeshInput, workdir: &Path, obs: &mut dyn Observer) -> Result<
     // From walls without layers, a cell's distance is counted in its own
     // size: where the cells there are finer than elsewhere on those walls
     // (near the layered walls, or refined from a solution), so is the band.
-    classify::carve_gap_local(
-        &tree,
-        &[
-            (&layered_bvh, sizing.keep_out, 0.0),
-            (&bare_bvh, sizing.bare_clearance, settings.advanced.peel_layers as f64),
-            (&top_bvh, sizing.top_clearance, 0.0),
-        ],
-        &mut class,
-    );
+    if yplus.as_ref().is_some_and(|y| y.local_delta.is_some()) {
+        let (lay_wall, tri_stack, tri_edge) = lay.layered_wall_and_heights();
+        let lay_wall_bvh = TriangleBvh::build(&lay_wall);
+        let max_stack = tri_stack.iter().copied().fold(0.0f64, f64::max).max(sizing.stack_height);
+        let peel = settings.advanced.peel_layers as f64;
+        classify::carve_gap_local_wall(&tree, &lay_wall_bvh, &tri_stack, &tri_edge, max_stack, sizing.top_clearance, peel, &mut class);
+        let zero_stack = vec![0.0; tri_edge.len()];
+        classify::carve_gap_local_wall(&tree, &top_bvh, &zero_stack, &tri_edge, 0.0, sizing.top_clearance, peel, &mut class);
+        classify::carve_gap_local(
+            &tree,
+            &[(&bare_bvh, sizing.bare_clearance, peel)],
+            &mut class,
+        );
+    } else {
+        classify::carve_gap_local(
+            &tree,
+            &[
+                (&layered_bvh, sizing.keep_out, 0.0),
+                (&bare_bvh, sizing.bare_clearance, settings.advanced.peel_layers as f64),
+                (&top_bvh, sizing.top_clearance, 0.0),
+            ],
+            &mut class,
+        );
+    }
     classify::coarsen_solid(&mut tree, &mut class, sizing.balance);
     let core = polymesh::core_mesh(&tree, &Orthotree::build(&tree), &class);
     obs.step(Stage::HexCore, t.elapsed(), &format!("{} hexes", core.n_cells));

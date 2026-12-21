@@ -187,6 +187,24 @@ impl SizeField {
         factor: f64,
         refinable: impl Fn([f64; 3], f64) -> bool,
     ) -> Result<SizeField, FieldError> {
+        SizeField::from_samples_with_eps(cells, origin, root_size, max_level, min_size, max_size, factor, None, refinable)
+    }
+
+    /// Like [`SizeField::from_samples`], optionally pinning the dimensionless
+    /// threshold `fixed_eps` directly instead of solving for a cell-growth
+    /// `factor`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_samples_with_eps(
+        cells: &CellSamples,
+        origin: [f64; 3],
+        root_size: f64,
+        max_level: u32,
+        min_size: f64,
+        max_size: f64,
+        factor: f64,
+        fixed_eps: Option<f64>,
+        refinable: impl Fn([f64; 3], f64) -> bool,
+    ) -> Result<SizeField, FieldError> {
         let n = cells.volumes.len();
         if cells.centres.len() != n || cells.grad_u.len() != n {
             return Err(FieldError::Format("cell centres, volumes and velocity gradients differ in number".into()));
@@ -212,18 +230,22 @@ impl SizeField {
                 .map(|i| if usable[i] { (h[i] / target(eps, i)).powi(3) } else { 1.0 })
                 .sum::<f64>()
         };
-        let want = factor.max(0.25) * n as f64;
-        // Bisection in log space: count falls as eps grows.
-        let (mut lo, mut hi) = (1e-12f64, 1e12f64);
-        for _ in 0..200 {
-            let mid = (lo * hi).sqrt();
-            if count(mid) > want {
-                lo = mid;
-            } else {
-                hi = mid;
+        let eps = if let Some(e) = fixed_eps.filter(|e| e.is_finite() && *e > 0.0) {
+            e
+        } else {
+            let want = factor.max(0.25) * n as f64;
+            // Bisection in log space: count falls as eps grows.
+            let (mut lo, mut hi) = (1e-12f64, 1e12f64);
+            for _ in 0..200 {
+                let mid = (lo * hi).sqrt();
+                if count(mid) > want {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
             }
-        }
-        let eps = hi;
+            hi
+        };
         let mut report = RefineReport {
             samples: n,
             eps,
@@ -266,6 +288,63 @@ impl SizeField {
     pub fn min_target(&self, level: u32, centre: [f64; 3]) -> f64 {
         let Some(map) = self.levels.get(level as usize) else { return f64::INFINITY };
         key_at(self.origin, self.root_size, level, centre).and_then(|k| map.get(&k).copied()).unwrap_or(f64::INFINITY)
+    }
+
+    /// The octree cell size that the volume refinement rule will produce at `q`
+    /// (bounded above by `wall_cell`).
+    pub fn octree_cell_size_at(&self, q: [f64; 3], coarse_level: u32, wall_cell: f64) -> f64 {
+        let mut l = coarse_level.min(self.max_level);
+        let mut s = self.root_size / (1u64 << l) as f64;
+        while l < self.max_level && s > self.min_target(l, q) {
+            l += 1;
+            s *= 0.5;
+        }
+        s.min(wall_cell)
+    }
+
+    /// Lowers the target cell size inside a box of half-width `radius` around
+    /// `p` to at most `target` across all octree levels whose cell size exceeds
+    /// `target`. Used for bidirectional layer-to-core coupling so hexes and
+    /// transition polyhedra outside thin prism stacks refine smoothly down to
+    /// `<= 2 * h_top`.
+    pub fn add_target_region(&mut self, p: [f64; 3], target: f64, radius: f64) {
+        if !(target > 0.0 && target.is_finite()) {
+            return;
+        }
+        let r = radius.max(0.0);
+        for (l, map) in self.levels.iter_mut().enumerate() {
+            let cells = (1u64 << l) as f64;
+            let h_l = self.root_size / cells;
+            if h_l <= target {
+                break;
+            }
+            let mut lo = [0u32; 3];
+            let mut hi = [0u32; 3];
+            let mut ok = true;
+            for a in 0..3 {
+                let u0 = ((p[a] - r - self.origin[a]) / self.root_size * cells).floor();
+                let u1 = ((p[a] + r - self.origin[a]) / self.root_size * cells).floor();
+                if u1 < 0.0 || u0 >= cells {
+                    ok = false;
+                    break;
+                }
+                lo[a] = u0.clamp(0.0, cells - 1.0) as u32;
+                hi[a] = u1.clamp(0.0, cells - 1.0) as u32;
+            }
+            if !ok {
+                continue;
+            }
+            for ix in lo[0]..=hi[0] {
+                for iy in lo[1]..=hi[1] {
+                    for iz in lo[2]..=hi[2] {
+                        let e = map.entry([ix, iy, iz]).or_insert(f64::INFINITY);
+                        if target < *e {
+                            *e = target;
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -453,6 +532,202 @@ impl WallShear {
     }
 }
 
+/// Local boundary-layer thickness δ99(p, n) estimated from the total-pressure
+/// loss `ΔCp0 = (p0_ref - (p + 0.5 |U|^2)) / q_ref` of a previous flow run,
+/// bounded by the volume refinement rule's local cell size `h_core(q)` at the
+/// top of the layer stack rather than a brute flat-plate constant.
+#[derive(Clone, Debug)]
+pub struct LocalDelta {
+    centres: Vec<[f64; 3]>,
+    h: Vec<f64>,
+    dcp0: Vec<f64>,
+    indicator: Vec<f64>,
+    grid: HashMap<[i64; 3], Vec<u32>>,
+    cell: f64,
+    pub delta_min: f64,
+    /// Geometric safety ceiling only (e.g. 10% of body/duct extent).
+    pub delta_cap: f64,
+    pub edge_threshold: f64,
+}
+
+impl LocalDelta {
+    /// Builds a spatial index over near-wall fluid cells with precomputed
+    /// normalized total-pressure loss `dcp0` and volume refinement `indicator`.
+    pub fn from_cells(
+        centres: Vec<[f64; 3]>,
+        volumes: &[f64],
+        dcp0: Vec<f64>,
+        indicator: Vec<f64>,
+        delta_min: f64,
+        delta_cap: f64,
+        edge_threshold: f64,
+    ) -> LocalDelta {
+        let delta_cap = delta_cap.max(1e-6);
+        let delta_min = delta_min.clamp(1e-6, delta_cap);
+        let h: Vec<f64> = volumes.iter().map(|&v| v.max(1e-18).cbrt()).collect();
+        let mut h_sorted = h.clone();
+        h_sorted.sort_by(f64::total_cmp);
+        let h_p75 = h_sorted.get(((h_sorted.len().saturating_sub(1)) as f64 * 0.75).round() as usize).copied().unwrap_or(0.0);
+        let cell = (0.40 * delta_cap).max(2.5 * h_p75).max(1e-4);
+        let mut grid: HashMap<[i64; 3], Vec<u32>> = HashMap::default();
+        for (i, p) in centres.iter().enumerate() {
+            if dcp0.get(i).is_some_and(|v| v.is_finite()) {
+                grid.entry(p.map(|x| (x / cell).floor() as i64)).or_default().push(i as u32);
+            }
+        }
+        LocalDelta { centres, h, dcp0, indicator, grid, cell, delta_min, delta_cap, edge_threshold }
+    }
+
+    /// Inverse-distance-weighted `(ΔCp0, indicator)` at sample point `q`,
+    /// restricted to fluid cells on the outward side of the wall plane `(p, n)`.
+    fn sample_at(&self, p: [f64; 3], n: [f64; 3], q: [f64; 3]) -> Option<(f64, f64)> {
+        let key = q.map(|x| (x / self.cell).floor() as i64);
+        let mut w_sum = 0.0f64;
+        let mut v_sum = 0.0f64;
+        let mut ind_sum = 0.0f64;
+        let mut best_d2 = f64::INFINITY;
+        let mut best_val = (0.0f64, 0.0f64);
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    let Some(list) = self.grid.get(&[key[0] + dx, key[1] + dy, key[2] + dz]) else {
+                        continue;
+                    };
+                    for &idx in list {
+                        let i = idx as usize;
+                        let c = self.centres[i];
+                        // Stay strictly on the fluid side of the wall tangent plane.
+                        let dn = (c[0] - p[0]) * n[0] + (c[1] - p[1]) * n[1] + (c[2] - p[2]) * n[2];
+                        if dn <= 0.0 {
+                            continue;
+                        }
+                        let ind_i = self.indicator.get(i).copied().filter(|x| x.is_finite() && *x > 0.0).unwrap_or(0.0);
+                        let d2 = (c[0] - q[0]).powi(2) + (c[1] - q[1]).powi(2) + (c[2] - q[2]).powi(2);
+                        if d2 < best_d2 {
+                            best_d2 = d2;
+                            best_val = (self.dcp0[i], ind_i);
+                        }
+                        let r = (1.5 * self.h[i]).max(self.cell);
+                        if d2 <= r * r {
+                            let eps = (0.25 * self.h[i]).max(1e-6);
+                            let w = 1.0 / (d2 + eps * eps);
+                            w_sum += w;
+                            v_sum += w * self.dcp0[i];
+                            ind_sum += w * ind_i;
+                        }
+                    }
+                }
+            }
+        }
+        if w_sum > 0.0 {
+            Some((v_sum / w_sum, ind_sum / w_sum))
+        } else if best_d2.is_finite() {
+            Some(best_val)
+        } else {
+            None
+        }
+    }
+
+    /// Estimates local boundary-layer thickness at wall point `p` along unit
+    /// fluid normal `n`, stopping wherever EITHER `ΔCp0` reaches the inviscid
+    /// edge OR the outermost prism layer thickness reaches
+    /// `handoff_ratio * h_core(q)` from the volume refinement field.
+    #[allow(clippy::too_many_arguments)]
+    pub fn delta_at_with_field(
+        &self,
+        p: [f64; 3],
+        n: [f64; 3],
+        field: Option<&SizeField>,
+        coarse_level: u32,
+        core_min_size: f64,
+        wall_cell: f64,
+        n_layers: usize,
+        r_nom: f64,
+        handoff_ratio: f64,
+    ) -> f64 {
+        const N_STEPS: usize = 32;
+        let top_frac = if n_layers <= 1 {
+            1.0
+        } else if (r_nom - 1.0).abs() < 1e-12 {
+            1.0 / n_layers as f64
+        } else {
+            let r_pow = r_nom.powi((n_layers - 1) as i32);
+            let sum = (r_nom.powi(n_layers as i32) - 1.0) / (r_nom - 1.0);
+            r_pow / sum
+        };
+        let s0 = 0.5 * self.delta_min;
+        let s1 = self.delta_cap;
+        let mut s_vals = [0.0f64; N_STEPS];
+        let mut v_vals = [0.0f64; N_STEPS];
+        let mut h_core = [wall_cell; N_STEPS];
+        let mut valid = [false; N_STEPS];
+        for k in 0..N_STEPS {
+            let s = s0 + (k as f64 / (N_STEPS - 1) as f64) * (s1 - s0);
+            s_vals[k] = s;
+            let q = [p[0] + s * n[0], p[1] + s * n[1], p[2] + s * n[2]];
+            if let Some((v, _)) = self.sample_at(p, n, q) {
+                v_vals[k] = v;
+                valid[k] = true;
+            }
+            // Query h_core(q) solely from the freestream octree SizeField
+            // (which already excludes the wall-shear band via `refinable`),
+            // NOT `eps / ind` evaluated inside the boundary layer itself.
+            if let Some(f) = field {
+                h_core[k] = f.octree_cell_size_at(q, coarse_level, wall_cell).max(core_min_size);
+            }
+        }
+        let thr = self.edge_threshold;
+        // Bidirectional floor on the last prism layer: keep `h_top >= 0.35 * core_min_size`
+        // so the volume jump from last layer to the finest octree core stays smooth.
+        let floor_from_core = if field.is_some() {
+            (0.35 * core_min_size / top_frac).min(self.delta_cap)
+        } else {
+            0.0
+        };
+        let eff_min = self.delta_min.max(floor_from_core).min(self.delta_cap);
+        // Thin BL (e.g. stagnation nose): innermost stations are already inviscid.
+        if (!valid[0] || v_vals[0] < thr) && (!valid[1] || v_vals[1] < thr) {
+            return eff_min;
+        }
+        let mut s_edge = self.delta_cap;
+        for k in 1..N_STEPS {
+            // 1. Volume-field handoff ceiling: stop when top prism layer reaches
+            //    `handoff_ratio * h_core(q)` demanded by the refinement rule.
+            let h_top_k = s_vals[k] * top_frac;
+            let lim_k = handoff_ratio * h_core[k];
+            if h_top_k >= lim_k {
+                let h_top_prev = s_vals[k - 1] * top_frac;
+                let lim_prev = handoff_ratio * h_core[k - 1];
+                let d_prev = lim_prev - h_top_prev;
+                let d_curr = h_top_k - lim_k;
+                let frac = if d_prev + d_curr > 1e-12 { (d_prev / (d_prev + d_curr)).clamp(0.0, 1.0) } else { 0.0 };
+                let s_hand = s_vals[k - 1] + frac * (s_vals[k] - s_vals[k - 1]);
+                s_edge = s_edge.min(s_hand);
+                break;
+            }
+            // 2. Inviscid BL edge: ΔCp0 falls below threshold.
+            if !valid[k] {
+                continue;
+            }
+            let next_below = k + 1 >= N_STEPS || !valid[k + 1] || v_vals[k + 1] < thr;
+            if v_vals[k] < thr && next_below {
+                let v_prev = v_vals[k - 1];
+                let dv = (v_prev - v_vals[k]).max(1e-9);
+                let frac = ((v_prev - thr) / dv).clamp(0.0, 1.0);
+                let edge = s_vals[k - 1] + frac * (s_vals[k] - s_vals[k - 1]);
+                s_edge = s_edge.min(edge);
+                break;
+            }
+        }
+        s_edge.clamp(eff_min, self.delta_cap)
+    }
+
+    /// Convenience wrapper without a volume size field (uses `delta_cap` only).
+    pub fn delta_at(&self, p: [f64; 3], n: [f64; 3]) -> f64 {
+        self.delta_at_with_field(p, n, None, 0, 1e-6, self.delta_cap * 10.0, 6, 1.2, 1e6)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -495,5 +770,48 @@ mod tests {
         let quiet = field.min_target(3, [0.75, 0.5, 0.5]);
         assert!(wake < 0.1, "wake target {wake} should refine");
         assert!(quiet > 0.1, "quiet target {quiet} should coarsen");
+    }
+
+    #[test]
+    fn local_delta_distinguishes_thin_nose_from_thick_rear_bl() {
+        let mut centres = Vec::new();
+        let mut volumes = Vec::new();
+        let mut dcp0 = Vec::new();
+        // Flat plate along x in [0, 4], z = 0, fluid above z > 0.
+        // Boundary layer grows linearly from 0.015 m at x=0 to 0.085 m at x=4.
+        for ix in 0..40 {
+            let x = 0.05 + ix as f64 * 0.10;
+            let delta_true = 0.015 + 0.070 * (x / 4.0);
+            for iz in 0..25 {
+                let z = 0.004 + iz as f64 * 0.006;
+                centres.push([x, 0.0, z]);
+                volumes.push(0.01 * 0.01 * 0.006);
+                let val = if z < delta_true { (1.0 - z / delta_true).powi(2) } else { 0.0 };
+                dcp0.push(val);
+            }
+        }
+        let ind = vec![0.0; centres.len()];
+        let ld = LocalDelta::from_cells(centres, &volumes, dcp0, ind, 0.012, 0.100, 0.05);
+        let d_nose = ld.delta_at([0.1, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        let d_mid = ld.delta_at([2.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        let d_rear = ld.delta_at([3.9, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        assert!(d_nose < 0.025, "nose delta {d_nose:.4} should be thin");
+        assert!(d_mid > d_nose + 0.015, "mid delta {d_mid:.4} should exceed nose {d_nose:.4}");
+        assert!(d_rear > d_mid + 0.015, "rear delta {d_rear:.4} should exceed mid {d_mid:.4}");
+        assert!(d_rear <= 0.100, "rear delta {d_rear:.4} must respect cap");
+
+        // Separated wake (dcp0 = 1.0 everywhere) should be bounded cleanly by
+        // the volume refinement field's local cell size rather than hitting delta_cap.
+        let wake_c: Vec<[f64; 3]> = (0..25).map(|iz| [0.5, 0.5, 0.004 + iz as f64 * 0.008]).collect();
+        let wake_v = vec![0.008f64.powi(3); 25];
+        let wake_dcp0 = vec![1.0; 25];
+        // eps = 0.05, indicator = 10.0 -> h_core = 0.005 m -> h_top <= 0.75 * 0.005 = 0.00375 m -> stack ~ 0.015 m.
+        let wake_ind = vec![10.0; 25];
+        let ld_wake = LocalDelta::from_cells(wake_c.clone(), &wake_v, wake_dcp0, wake_ind.clone(), 0.004, 0.200, 0.05);
+        let samples = CellSamples { centres: wake_c, volumes: wake_v, grad_u: wake_ind };
+        let sf = SizeField::from_samples_with_eps(&samples, [0.0; 3], 1.0, 8, 0.002, 0.1, 2.0, Some(0.05), |_, _| true).unwrap();
+        let d_wake = ld_wake.delta_at_with_field([0.5, 0.5, 0.0], [0.0, 0.0, 1.0], Some(&sf), 3, 0.002, 0.02, 6, 1.2, 0.75);
+        assert!(d_wake < 0.025, "wake stack {d_wake:.4} should be capped by volume h_core (~15 mm), not 200 mm cap");
+        assert!(d_wake > 0.008, "wake stack {d_wake:.4} should stay well-proportioned");
     }
 }
