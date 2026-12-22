@@ -467,15 +467,16 @@ pub fn mesh(input: MeshInput, workdir: &Path, obs: &mut dyn Observer) -> Result<
                 })
             };
             let (layered_in, bare_in) = (input_part(true), input_part(false));
-            // Next to walls with layers the core is carved away for layers
-            // and transition; a cell there gains nothing from a finer
-            // octree. Walls without layers follow the field (the octree
-            // down to them, and their triangles), except in the cells
-            // touching them, whose gradient is the wall's own shear.
+            // Next to walls with layers, exclude cells strictly inside the
+            // prism boundary layer (whose wall-normal shear is large by
+            // definition) rather than the full global keep_out, so narrow
+            // internal constrictions (orifices, valves, underbody gaps) keep
+            // their core and free-shear flow indicators instead of discarding
+            // them.
             let wall_excl = if yplus.as_ref().is_some_and(|y| y.local_delta.is_some()) {
                 sizing.stack_height + 0.5 * sizing.wall_cell
             } else {
-                sizing.keep_out + 0.5 * sizing.wall_cell
+                sizing.stack_height
             };
             let refinable = |p: [f64; 3], h: f64| {
                 let near = |bvh: &TriangleBvh, d: f64| bvh.closest_point_within(p, d).is_some();
@@ -510,11 +511,18 @@ pub fn mesh(input: MeshInput, workdir: &Path, obs: &mut dyn Observer) -> Result<
     remesh_settings.fine_near = sizing.keep_out;
     remesh_settings.noisy_input = options.noisy_surface;
     if let Some(f) = &field {
-        // Triangles as much smaller than the cells as elsewhere. Clamp layered
-        // wall size sources to >= 0.5 * surface_size so surface triangles
-        // refine smoothly (up to 1 level) under fine hex zones without exploding.
+        // Triangles refine smoothly under refined hex zones so narrow
+        // constrictions and sharp features (e.g. orifice lips) match the
+        // refined hex core instead of meeting fine hexes with coarse wall
+        // triangles.
         let ratio = sizing.bare_surface_size / sizing.bare_cell;
-        let min_surf = 0.5 * sizing.surface_size;
+        let core_max_level = (sizing.wall_level + 2).min(crate::octree::MORTON_BITS);
+        let core_min_size = domain.size() / (1u64 << core_max_level) as f64;
+        let min_surf = if yplus.as_ref().is_some_and(|y| y.local_delta.is_some()) {
+            0.5 * sizing.surface_size
+        } else {
+            (0.25 * sizing.surface_size).max(core_min_size)
+        };
         remesh_settings.size_sources = f.sources.iter().map(|&(p, t)| (p, (ratio * t).max(min_surf))).collect();
     }
     let (mut wall, parts, rs) = remesh::remesh_parts(&input, &input_parts, &remesh_settings);
@@ -670,7 +678,7 @@ pub fn mesh(input: MeshInput, workdir: &Path, obs: &mut dyn Observer) -> Result<
     // From walls without layers, a cell's distance is counted in its own
     // size: where the cells there are finer than elsewhere on those walls
     // (near the layered walls, or refined from a solution), so is the band.
-    if yplus.as_ref().is_some_and(|y| y.local_delta.is_some()) {
+    if field.is_some() || yplus.as_ref().is_some_and(|y| y.local_delta.is_some()) {
         let (lay_wall, tri_stack, tri_edge) = lay.layered_wall_and_heights();
         let lay_wall_bvh = TriangleBvh::build(&lay_wall);
         let max_stack = tri_stack.iter().copied().fold(0.0f64, f64::max).max(sizing.stack_height);
