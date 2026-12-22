@@ -96,17 +96,23 @@ pub fn cell_samples(dir: &Path, time: &str) -> Result<CellSamples, EngineError> 
 }
 
 /// Experimental indicator selector controlled by `VORTEK_INDICATOR` (`v`, `p`,
-/// `vp`, `vp_near`, `cp0`, `h`, `l`, `g`). Defaults to `"v"` (`|grad U|`).
+/// `vp`, `vp_near`, `cp0`, `gp0`, `p0g`, `h`, `l`, `g`). Defaults to `"v"` (`|grad U| / U_ref`).
 fn cell_samples_for(dir: &Path, time: &str, project: &Project, indicator: &str) -> Result<CellSamples, EngineError> {
     let mut all = cell_samples(dir, time)?;
+    let n = all.centres.len();
+    let u_ref = crate::mesh::reference_speed(project.case()).unwrap_or(1.0).max(1e-6);
     if indicator == "v" {
+        for g in &mut all.grad_u {
+            *g /= u_ref;
+        }
         return Ok(all);
     }
-    let n = all.centres.len();
-    let need_gp = matches!(indicator, "p" | "vp" | "vp_near" | "cp0");
-    let need_up = indicator == "cp0";
+    let need_gp = matches!(indicator, "p" | "vp" | "vp_near" | "cp0" | "gp0" | "p0g");
+    let need_up = matches!(indicator, "cp0" | "gp0" | "p0g");
+    let need_grad_p0 = matches!(indicator, "gp0" | "p0g");
     let need_ko = indicator == "l";
     let mut grad_p_all = Vec::new();
+    let mut grad_p0_all = Vec::new();
     let mut u_mag2_all = Vec::new();
     let mut p_all = Vec::new();
     let mut k_all = Vec::new();
@@ -115,14 +121,32 @@ fn cell_samples_for(dir: &Path, time: &str, project: &Project, indicator: &str) 
         for root in solution_roots(dir) {
             let t = root.join(time);
             let count = read(&t.join("V"))?.internal.expand(1).len();
-            if need_gp {
-                let gp = read(&t.join("grad(p)"))?.internal.expand(count);
+            let gp_raw = if need_gp { Some(read(&t.join("grad(p)"))?.internal.expand(count)) } else { None };
+            let u_raw = if need_up { Some(read(&t.join("U"))?.internal.expand(count)) } else { None };
+            let gu_raw = if need_grad_p0 { Some(read(&t.join("grad(U)"))?.internal.expand(count)) } else { None };
+            if let Some(gp) = &gp_raw {
                 grad_p_all.extend(gp.as_chunks::<3>().0.iter().map(|p| (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt()));
             }
-            if need_up {
-                let u = read(&t.join("U"))?.internal.expand(count);
+            if let Some(u) = &u_raw {
                 u_mag2_all.extend(u.as_chunks::<3>().0.iter().map(|v| v[0] * v[0] + v[1] * v[1] + v[2] * v[2]));
-                p_all.extend(read(&t.join("p"))?.internal.expand(count));
+                if indicator == "cp0" {
+                    p_all.extend(read(&t.join("p"))?.internal.expand(count));
+                }
+            }
+            if let (Some(gp), Some(u), Some(gu)) = (&gp_raw, &u_raw, &gu_raw) {
+                // OpenFOAM grad(U) is row-major T_ij = dU_j / dx_i, so
+                // grad(p0)_i = grad(p)_i + sum_j T_ij * U_j.
+                let gp_v = gp.as_chunks::<3>().0;
+                let u_v = u.as_chunks::<3>().0;
+                let gu_t = gu.as_chunks::<9>().0;
+                for i in 0..count {
+                    let uv = u_v[i];
+                    let tv = gu_t[i];
+                    let g0 = gp_v[i][0] + tv[0] * uv[0] + tv[1] * uv[1] + tv[2] * uv[2];
+                    let g1 = gp_v[i][1] + tv[3] * uv[0] + tv[4] * uv[1] + tv[5] * uv[2];
+                    let g2 = gp_v[i][2] + tv[6] * uv[0] + tv[7] * uv[1] + tv[8] * uv[2];
+                    grad_p0_all.push((g0 * g0 + g1 * g1 + g2 * g2).sqrt());
+                }
             }
             if need_ko {
                 k_all.extend(read(&t.join("k"))?.internal.expand(count));
@@ -130,9 +154,10 @@ fn cell_samples_for(dir: &Path, time: &str, project: &Project, indicator: &str) 
             }
         }
     }
-    let u_ref = crate::mesh::reference_speed(project.case()).unwrap_or(1.0).max(1e-6);
     let q_ref = 0.5 * u_ref * u_ref;
+    let external = project.case().domain.around.is_some();
     let body_bb = crate::geometry::load(project).ok().and_then(|g| g.surface.bbox());
+    let l_char = body_bb.map_or(1.0, |bb| crate::mesh::scales(project.case(), &bb).0).max(1e-6);
     let dist_to_body = |p: [f64; 3]| -> (f64, f64) {
         match body_bb {
             Some(bb) => (bb.dist2_to_point(p).sqrt(), bb.size().max(1e-6)),
@@ -162,18 +187,51 @@ fn cell_samples_for(dir: &Path, time: &str, project: &Project, indicator: &str) 
             }
         }
         "cp0" => {
-            // Combined shear + pressure gradient + total-pressure-loss wake indicator:
-            // ΔCp0 = max(0, 1 - (p + 0.5|U|^2) / q_ref) tracks drag-producing wakes
-            // and recirculation cores where |grad U| alone drops off.
+            // Combined shear + pressure gradient + total-pressure-loss wake indicator.
+            // External flow: p0_ref = q_ref (p_inf = 0). Internal flow: p0_ref = 98th
+            // percentile of p + 0.5|U|^2 (inlet total pressure).
+            let p0_ref = if external {
+                q_ref
+            } else {
+                let mut sp0: Vec<f64> = (0..n)
+                    .map(|i| p_all[i] + 0.5 * u_mag2_all[i])
+                    .filter(|x| x.is_finite())
+                    .collect();
+                sp0.sort_by(f64::total_cmp);
+                if sp0.is_empty() { q_ref } else { sp0[((sp0.len() - 1) as f64 * 0.98).round() as usize] }
+            };
             for i in 0..n {
                 let gv = all.grad_u[i] / u_ref;
                 let gp = 2.0 * grad_p_all[i] / q_ref;
                 let p0 = p_all[i] + 0.5 * u_mag2_all[i];
-                let dcp0 = ((q_ref - p0) / q_ref).clamp(0.0, 2.0);
+                let dcp0 = ((p0_ref - p0) / q_ref).clamp(0.0, 2.0);
                 let (d, l_body) = dist_to_body(all.centres[i]);
-                let wake = 4.0 * dcp0 / l_body;
+                let l_wake = if external { l_body } else { l_char };
+                let wake = 4.0 * dcp0 / l_wake;
                 let w = 1.0 / (1.0 + (d / (2.0 * l_body)).powi(2));
                 all.grad_u[i] = gv.max(gp).max(wake) * w;
+            }
+        }
+        "gp0" => {
+            // Local total-pressure-loss gradient + shear:
+            // grad(p0) = grad(p) + (grad U) . U vanishes in inviscid acceleration AND
+            // in recovered straight-pipe flow, peaking precisely where irreversible
+            // loss and vorticity (u x omega) are active.
+            for i in 0..n {
+                let gv = all.grad_u[i] / u_ref;
+                let gp0 = 2.0 * grad_p0_all[i] / q_ref;
+                let (d, l_body) = dist_to_body(all.centres[i]);
+                let w = 1.0 / (1.0 + (d / (2.0 * l_body)).powi(2));
+                all.grad_u[i] = gv.max(gp0) * w;
+            }
+        }
+        "p0g" => {
+            // Pure local total-pressure gradient: 2 |grad(p0)| / q_ref.
+            for i in 0..n {
+                let gp0 = 2.0 * grad_p0_all[i] / q_ref;
+                let (d, l_body) = dist_to_body(all.centres[i]);
+                let w = 1.0 / (1.0 + (d / (2.0 * l_body)).powi(2));
+                all.grad_u[i] = gp0 * w;
             }
         }
         "l" => {
@@ -233,7 +291,7 @@ fn cell_samples_for(dir: &Path, time: &str, project: &Project, indicator: &str) 
                 all.grad_u[i] = (h2_max / u_ref).sqrt();
             }
         }
-        other => return Err(message(format!("unknown VORTEK_INDICATOR `{other}` (expected v, p, vp, vp_near, cp0, h, l, g)"))),
+        other => return Err(message(format!("unknown VORTEK_INDICATOR `{other}` (expected v, p, vp, vp_near, cp0, gp0, p0g, h, l, g)"))),
     }
     Ok(all)
 }
@@ -476,7 +534,7 @@ pub fn refine(
         && case.physics.turbulence != Turbulence::Laminar;
     let need_shear = options.yplus.is_some() || auto_yplus;
     let indicator = std::env::var("VORTEK_INDICATOR").unwrap_or_else(|_| "v".to_owned());
-    let need_gp = matches!(indicator.as_str(), "p" | "vp" | "vp_near" | "cp0");
+    let need_gp = matches!(indicator.as_str(), "p" | "vp" | "vp_near" | "cp0" | "gp0" | "p0g");
     let mut func_list = vec!["writeCellCentres", "writeCellVolumes", "grad(U)"];
     if need_gp {
         func_list.push("grad(p)");
